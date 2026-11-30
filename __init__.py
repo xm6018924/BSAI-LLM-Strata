@@ -42,31 +42,6 @@ def _register_routes():
             script = StrataManager._bat_for_quant(quant) if quant else None
             return web.json_response(StrataManager.start(run_script=script))
 
-        async def install(request):
-            """User-initiated install: pinned upstream commit + hash-checked engine.
-
-            Nothing is downloaded at plugin load or by any GET route; the install only
-            starts when this POST is called explicitly.
-            """
-            import threading
-
-            def _work():
-                try:
-                    install_dir = StrataManager.ensure_strata_installed()
-                    if not install_dir:
-                        log.warning("[BSAI-LLM-Strata] engine source install failed")
-                        return
-                    StrataManager.ensure_strata_venv()
-                    if StrataManager.ensure_strata_engine():
-                        log.info("[BSAI-LLM-Strata] engine install finished and verified")
-                    else:
-                        log.warning("[BSAI-LLM-Strata] engine install did not complete; see the log")
-                except Exception as exc:
-                    log.warning("[BSAI-LLM-Strata] install failed: %s", exc)
-
-            threading.Thread(target=_work, daemon=True).start()
-            return web.json_response({"ok": True, "started": True})
-
         async def nemotron_health(request):
             h = NemotronManager.health()
             return web.json_response({
@@ -91,7 +66,6 @@ def _register_routes():
         for method, path, handler in [
             ("GET", "/bsai/strata/health", health),
             ("GET", "/bsai/strata/start", start),
-            ("POST", "/bsai/strata/install", install),
             ("GET", "/bsai/nemotron/health", nemotron_health),
             ("GET", "/bsai/nemotron/start", nemotron_start),
             ("GET", "/bsai/nemotron/models", nemotron_models),
@@ -104,7 +78,7 @@ def _register_routes():
                     routes.route(method, path)(handler)
             except Exception:
                 pass
-        log.info("[BSAI-LLM-Strata] routes mounted: /bsai/strata/*, /bsai/nemotron/*")
+        log.info("[BSAI-LLM-Strata] routes mounted: /bsai/strata/health|start, /bsai/nemotron/*")
     except Exception as e:
         log.warning("[BSAI-LLM-Strata] route mount deferred: %s", e)
 

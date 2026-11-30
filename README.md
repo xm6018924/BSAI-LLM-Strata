@@ -8,6 +8,26 @@
 
 ## Latest release / 最新版本
 
+### 安装路由下线 + 每次使用前校验固定版本（2026-11-30）/ No install route, pin verified on every use
+
+**中文**：本版把引擎安装彻底移出 ComfyUI 进程，并在每次使用前校验固定版本。
+
+- **安装路由全部移除**：`POST /bsai/strata/install` 与 `GET /bsai/strata/setup` 已删除（连同 aiohttp handler）。安装只在 ComfyUI 之外执行固定版本的 `setup.py` / `START-HERE.bat`，任何可达客户端都无法再触发 pip 安装或运行 `setup.py`。
+- **每次使用前比对固定提交**：`find_install()` 不再返回缓存目录，而是每次都调用 `_verify_install_pin()`：git 克隆必须 `HEAD == a34979fc`（tag `v0.2.20`）；拷贝式安装必须带 `.bsai-pin` 标记且内容等于该提交。不符或缺失即拒绝并给出修复命令，`ensure_running()` 在拉起启动器前也会先做同一校验。
+- **模型目录的引擎文件不再使用**：`models/LLM/.../engine` 里若发现 `strata.exe`，只记录日志，不再复制到插件目录执行——未经固定版本校验的二进制不进入运行链路。
+- **解包前先校验**：运行 `setup.py` 之前，先把安装目录里残留的 release 包与 pin 表比对，不匹配立即中止。
+- **Nemotron 模型路径收敛**：`NemotronManager.resolve_model()` 只接受 `models/LLM/Nemotron` 内的显示名；绝对路径、盘符根、UNC 共享与 `..` 在触碰文件系统前即拒绝，解析后的 realpath 必须仍在该目录下。
+- **节点选项恢复校验**：`BSAI_FLUX3_PromptEnhancer` 的 `VALIDATE_INPUTS` 按 `INPUT_TYPES` 的当前选项校验 `ninfer_model` / `nemotron_model` / `strata_quant`；旧版中文控件值先映射成英文再校验，已保存工作流不受影响。
+
+**English**: this release takes engine installation out of the ComfyUI process entirely and verifies the pin before every use.
+
+- **Install routes removed**: `POST /bsai/strata/install` and `GET /bsai/strata/setup` are gone, together with their aiohttp handlers. Installation happens only outside ComfyUI via the pinned `setup.py` / `START-HERE.bat`, so no reachable client can trigger a pip install or run `setup.py`.
+- **Pin compared on every use**: `find_install()` no longer trusts its cache and calls `_verify_install_pin()` each time — a git checkout must have `HEAD == a34979fc` (tag `v0.2.20`), a copied install must carry a `.bsai-pin` marker equal to that commit. Anything else is refused, with the fix command in the message; `ensure_running()` runs the same check before launching the service.
+- **Model-dir engine files are unused**: a `strata.exe` under `models/LLM/.../engine` is only logged, never copied into the plugin or executed — a binary that no pinned digest covers stays out of the runtime path.
+- **Checked before unpacking**: leftover release archives in the install folder are compared with the pin table before `setup.py` runs; a mismatch stops the run.
+- **Nemotron model path confined**: `NemotronManager.resolve_model()` accepts only display names inside `models/LLM/Nemotron`; absolute paths, drive-rooted text, UNC shares and `..` are rejected before touching the filesystem, and the resolved realpath must still be under that directory.
+- **Node options validated again**: `BSAI_FLUX3_PromptEnhancer.VALIDATE_INPUTS` checks `ninfer_model` / `nemotron_model` / `strata_quant` against the current `INPUT_TYPES` lists; legacy Chinese widget values are mapped to English before validation, so saved workflows keep working.
+
 ### 安全加固 + 全英文界面（2026-11-24）/ Security hardening + English UI
 
 **中文**：本版收紧 `/bsai/strata/start` 与引擎安装链路，并把节点、工作台与模型管理器界面统一为英文。
@@ -18,7 +38,7 @@
 - **仓库卫生**：`build/`、`dist/` 的 PyInstaller 产物已取消跟踪并加入 `.gitignore`，本地文件保留，现有安装不受影响。
 - **界面英文化**：节点量化档（`Auto (auto)`、`Q2_0 (fastest)`…）、选项、tooltip、状态与全部报错；工作台 `serve-web-index.html` / `serve-web-app.js` 与模型管理器 `serve-bsai-model-manager.py` 的页面、对话框、加载页、报错；助手 system prompt 不再强制中文回答（按用户语言回答，默认英文）。
 - **兼容**：旧偏好里的中文量化标签由映射表在读取时转换为英文，已保存工作流无需重做。
-- **接口变化**：新增 `POST /bsai/strata/install` 作为显式安装入口；`GET /bsai/strata/start` 只接受 `quant`。
+- **接口变化**：自 2026-11-30 起不再暴露安装入口（`POST /bsai/strata/install`、`GET /bsai/strata/setup` 已移除）；`GET /bsai/strata/start` 只接受 `quant`。
 
 **English**: this release locks down `/bsai/strata/start` and the engine install path and switches the node, workbench and model-manager UI to English.
 
@@ -28,7 +48,7 @@
 - **Repo hygiene**: the PyInstaller `build/` and `dist/` output is untracked and ignored; the files stay on disk so existing installs keep working.
 - **English UI**: quant labels, node options, tooltips, status and every error string; workbench pages/dialogs/loading page and the model-manager page/errors; the assistant system prompts no longer force Chinese (reply in the user's language, English by default).
 - **Compatibility**: old Chinese quant labels are mapped on read, so saved workflows keep working.
-- **API change**: new `POST /bsai/strata/install`; `GET /bsai/strata/start` only accepts `quant`.
+- **API change**: since 2026-11-30 there is no install entry point (`POST /bsai/strata/install` and `GET /bsai/strata/setup` are removed); `GET /bsai/strata/start` only accepts `quant`.
 
 ### 引擎升级：Strata engine 0.1.60（2026-11-16）/ Engine upgrade: Strata engine 0.1.60
 

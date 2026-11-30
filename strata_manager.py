@@ -307,11 +307,16 @@ class StrataManager:
         """Install the engine source into the plugin's Strata/ folder from the official
         repository at the pinned commit, verified after checkout.
 
-        Only an explicit install action calls this (the install route / `setup`); plugin
-        load and health requests never touch the network. Returns the path or None."""
+        Only an explicit install action inside this plugin's own setup routine calls this
+        (the `setup` helper / START-HERE.bat run by the user outside the server); no web
+        route and no plugin load touches the network. Returns the path or None."""
         target = os.path.join(_PLUGIN_DIR, "Strata")
-        # Already there?
+        # Already there? Only a copy that matches the pin may be used.
         if os.path.isdir(target) and os.path.exists(os.path.join(target, "setup.py")):
+            ok_pin, msg_pin = cls._verify_install_pin(target)
+            if not ok_pin:
+                print(f"[BSAI-LLM-Strata] Refusing the existing Strata copy: {msg_pin}")
+                return None
             # Apply BSAI custom patches (video analysis, UI improvements, etc.)
             cls.apply_bsai_patches(target)
             return target
@@ -337,6 +342,7 @@ class StrataManager:
             if head != STRATA_REPO_PIN:
                 raise RuntimeError(f"checked-out commit {head} does not match the pin {STRATA_REPO_PIN}")
             print(f"[BSAI-LLM-Strata] Strata source verified at {head[:8]}.")
+            cls._write_pin_marker(target)
             cls.apply_bsai_patches(target)
             return target
         except Exception as e:
@@ -603,31 +609,14 @@ class StrataManager:
         venv_python = cls.ensure_strata_venv()
         if not venv_python:
             return False
-        # First: check if engine files exist in model directory's engine/ folder
-        # If yes, copy them to plugin's Strata/engine/
-        # Engine files can be directly in model dir's engine/ folder (simple layout)
-        # OR in Strata-data/engine/ (legacy layout)
-        model_engine_paths = [
-            os.path.join(STRATA_MODEL_DIR, "engine"),
-            os.path.join(STRATA_DATA_DIR, "engine"),
-        ]
-        plugin_engine_dir = os.path.join(install, "engine")
-        for model_engine_dir in model_engine_paths:
-            if os.path.isdir(model_engine_dir):
-                model_exe = os.path.join(model_engine_dir, "strata.exe")
-                if os.path.exists(model_exe):
-                    print(f"[BSAI-LLM-Strata] 检测到模型目录下的引擎文件: {model_engine_dir}")
-                    # Create plugin engine dir if not exists
-                    os.makedirs(plugin_engine_dir, exist_ok=True)
-                    # Copy all files from model engine dir to plugin engine dir
-                    import shutil
-                    for f in os.listdir(model_engine_dir):
-                        src = os.path.join(model_engine_dir, f)
-                        dst = os.path.join(plugin_engine_dir, f)
-                        if os.path.isfile(src):
-                            shutil.copy2(src, dst)
-                    print(f"[BSAI-LLM-Strata] 引擎文件已复制到插件目录: {plugin_engine_dir}")
-                    break
+        # Engine binaries found in the model directory are not used: they are not covered
+        # by the pinned release digest, so they are neither copied nor executed here.
+        for model_engine_dir in (os.path.join(STRATA_MODEL_DIR, "engine"),
+                                 os.path.join(STRATA_DATA_DIR, "engine")):
+            if os.path.isdir(model_engine_dir) and os.path.exists(
+                    os.path.join(model_engine_dir, "strata.exe")):
+                print(f"[BSAI-LLM-Strata] Ignoring {model_engine_dir}: engine files must come from the "
+                      f"pinned release {STRATA_RELEASE_TAG}, not from an unverified copy.")
 
         # Check if run-*.bat already exists (engine already set up)
         existing_runs = [f for f in os.listdir(install) if f.startswith("run-") and f.endswith(".bat")]
@@ -709,6 +698,12 @@ if errorlevel 1 pause
         if best_dir:
             args.extend(["--gguf-dir", best_dir])
         args.extend(["--models-dir", STRATA_MODEL_DIR])
+        # Any archive already on disk has to match the pinned digest before setup.py is
+        # allowed to unpack it; a mismatch stops the run.
+        status_pre, msg_pre = cls._verify_release_artifacts(install)
+        if status_pre == "mismatch":
+            print(f"[BSAI-LLM-Strata] Refusing to run setup.py: {msg_pre}")
+            return False
         # Run setup.py with one retry; only the pinned release URL is ever offered.
         max_retries = 2
         for attempt in range(1, max_retries + 1):
@@ -766,15 +761,75 @@ if errorlevel 1 pause
         print("[BSAI-LLM-Strata] 自动安装引擎失败，请手动运行 START-HERE.bat 完成安装。")
         return False
 
+    _PIN_MARKER_NAME = ".bsai-pin"
+
+    @classmethod
+    def _verify_install_pin(cls, install):
+        """Verify the install against the pinned commit before every use.
+
+        A git checkout has to sit on STRATA_REPO_PIN; a copied install has to carry a
+        `.bsai-pin` marker written at install time. Anything else - a checkout on another
+        commit, a stale marker, or no marker at all - is refused, so the plugin never
+        starts binaries from a directory it cannot pin."""
+        if not install:
+            return False, ("No Strata install found. Install the engine from the pinned commit "
+                           f"{STRATA_REPO_PIN[:8]} outside ComfyUI, then restart ComfyUI.")
+        if os.path.isdir(os.path.join(install, ".git")):
+            try:
+                head = subprocess.run(
+                    ["git", "-C", install, "rev-parse", "HEAD"],
+                    capture_output=True, text=True, timeout=30,
+                ).stdout.strip()
+            except Exception as e:
+                return False, f"Could not read the checkout commit of {install}: {e}"
+            if head != STRATA_REPO_PIN:
+                return False, (f"The Strata checkout at {install} is at {head or '?'} but the pinned "
+                               f"commit is {STRATA_REPO_PIN}. Run `git -C \"{install}\" fetch --depth 1 "
+                               f"origin {STRATA_REPO_PIN}` then `git -C \"{install}\" checkout --detach "
+                               f"{STRATA_REPO_PIN}` and restart ComfyUI.")
+            return True, f"pinned checkout {STRATA_REPO_PIN[:8]}"
+        marker = os.path.join(install, cls._PIN_MARKER_NAME)
+        if os.path.isfile(marker):
+            try:
+                with open(marker, "r", encoding="utf-8") as f:
+                    pin = f.read().strip()
+            except Exception as e:
+                return False, f"Could not read {cls._PIN_MARKER_NAME} in {install}: {e}"
+            if pin != STRATA_REPO_PIN:
+                return False, (f"{cls._PIN_MARKER_NAME} in {install} records {pin or '?'} but the pinned "
+                               f"commit is {STRATA_REPO_PIN}.")
+            return True, f"pinned copy {STRATA_REPO_PIN[:8]}"
+        return False, (f"The Strata copy at {install} carries no {cls._PIN_MARKER_NAME} marker, so it "
+                       f"cannot be pinned to {STRATA_REPO_PIN[:8]}. Re-install the engine from the pinned "
+                       f"commit outside ComfyUI and restart ComfyUI.")
+
+    @classmethod
+    def _write_pin_marker(cls, install):
+        """Record the verified commit next to a copied install."""
+        try:
+            with open(os.path.join(install, cls._PIN_MARKER_NAME), "w", encoding="utf-8") as f:
+                f.write(STRATA_REPO_PIN + "\n")
+        except Exception as e:
+            print(f"[BSAI-LLM-Strata] Could not write the pin marker: {e}")
+
     @classmethod
     def find_install(cls):
+        """Return an install folder verified against the pin; re-verified on every call."""
         if cls._detected_install is not None:
-            return cls._detected_install
+            ok_pin, msg_pin = cls._verify_install_pin(cls._detected_install)
+            if ok_pin:
+                return cls._detected_install
+            print(f"[BSAI-LLM-Strata] Ignoring {cls._detected_install}: {msg_pin}")
+            cls._detected_install = None
         for p in _STRATA_SEARCH_PATHS:
             if os.path.isdir(p) and (
                 os.path.exists(os.path.join(p, "START-HERE.bat"))
                 or os.path.exists(os.path.join(p, "setup.py"))
             ):
+                ok_pin, msg_pin = cls._verify_install_pin(p)
+                if not ok_pin:
+                    print(f"[BSAI-LLM-Strata] Ignoring {p}: {msg_pin}")
+                    continue
                 cls._detected_install = p
                 return p
         # Not found. Detection only: an install runs from an explicit user action
@@ -1025,6 +1080,11 @@ if errorlevel 1 pause
         h = cls.health(timeout=1.0)
         if h.get("ok"):
             return True, "already_running"
+
+        # The launcher only ever starts a pinned install.
+        ok_pin, msg_pin = cls._verify_install_pin(cls.find_install())
+        if not ok_pin:
+            return False, msg_pin
 
         # Not up — keep config fresh so the launcher starts with correct paths.
         label = normalize_quant_label(quant_label or cls.get_preferred_quant())
@@ -2045,14 +2105,40 @@ class NemotronManager:
 
     @classmethod
     def resolve_model(cls, model_path):
-        """Accept a display rel path or absolute path; return absolute path."""
+        """Resolve a display name inside models/LLM/Nemotron; anything else is refused.
+
+        Absolute paths, drive-rooted text, network shares and `..` segments are rejected
+        before any filesystem call, and the resolved realpath has to stay under
+        NEMOTRON_MODEL_DIR, so a caller can never point llama-server at an arbitrary file."""
         if not model_path:
             return cls.find_model()
-        p = str(model_path).replace("/", os.sep)
-        if os.path.isabs(p):
-            return p if os.path.exists(p) else None
-        cand = os.path.join(NEMOTRON_MODEL_DIR, p)
-        return cand if os.path.exists(cand) else None
+        raw = str(model_path).strip()
+        if not raw:
+            return cls.find_model()
+        norm = raw.replace("/", os.sep)
+        low = norm.lower()
+        blocked = (
+            norm.startswith(("\\", "/"))          # UNC share or rooted path
+            or low.startswith("\\\\")
+            or (len(low) > 1 and low[1] == ":")   # drive-rooted
+            or ".." in norm.split(os.sep)         # traversal
+            or os.path.isabs(norm)
+        )
+        if blocked:
+            print(f"[BSAI-LLM-Strata] Nemotron model {raw!r} rejected: only a name inside "
+                  f"models/LLM/Nemotron may be selected.")
+            return None
+        cand = os.path.join(NEMOTRON_MODEL_DIR, norm)
+        try:
+            base = os.path.realpath(NEMOTRON_MODEL_DIR)
+            real = os.path.realpath(cand)
+            if os.path.commonpath([base, real]) != base:
+                print(f"[BSAI-LLM-Strata] Nemotron model {raw!r} rejected: it resolves outside "
+                      f"{NEMOTRON_MODEL_DIR}.")
+                return None
+        except Exception:
+            return None
+        return real if os.path.isfile(real) else None
 
     # ---------- ensure running (auto-start + wait) ----------
     @classmethod
@@ -2938,31 +3024,11 @@ async def _web_start(request):
     return web.json_response(r)
 
 
-async def _web_install(request):
-    """User-initiated engine install: official repo at the pinned commit, hash-checked."""
-    from aiohttp import web
-    install = StrataManager.ensure_strata_installed()
-    if not install:
-        return web.json_response({"ok": False, "error": "engine source install failed, see the ComfyUI log"})
-    python = StrataManager.ensure_strata_venv()
-    ok = bool(python) and StrataManager.ensure_strata_engine()
-    return web.json_response({"ok": ok, "install_dir": install, "python": python})
-
-
 async def _web_set_quant(request):
     from aiohttp import web
     label = request.query.get("quant", "")
     ok = StrataManager.set_preferred_quant(label)
     return web.json_response({"ok": ok, "preferred": StrataManager.get_preferred_quant()})
-
-
-async def _web_setup(request):
-    from aiohttp import web
-    quant = request.query.get("quant", "Q2_0")
-    context = int(request.query.get("context", "65536"))
-    kv = request.query.get("kv", "q4_0")
-    r = StrataManager.setup(quant=quant, context=context, kv=kv)
-    return web.json_response(r)
 
 
 async def _web_ninfer_health(request):
@@ -3020,9 +3086,7 @@ async def _web_nemotron_stop(request):
 def setup_web_routes(app):
     app.router.add_get("/bsai/strata/health", _web_health)
     app.router.add_get("/bsai/strata/start", _web_start)
-    app.router.add_post("/bsai/strata/install", _web_install)
     app.router.add_get("/bsai/strata/set_quant", _web_set_quant)
-    app.router.add_get("/bsai/strata/setup", _web_setup)
     app.router.add_get("/bsai/ninfer/health", _web_ninfer_health)
     app.router.add_get("/bsai/ninfer/start", _web_ninfer_start)
     app.router.add_get("/bsai/ninfer/models", _web_ninfer_models)
