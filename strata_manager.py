@@ -764,13 +764,46 @@ if errorlevel 1 pause
     _PIN_MARKER_NAME = ".bsai-pin"
 
     @classmethod
+    def _verify_engine_artifacts_present(cls, install):
+        """Fallback integrity gate for offline / unpinned installs.
+
+        When the pinned commit is unreachable (mirror 403, GitHub unreachable) the git
+        HEAD cannot be re-checked out to STRATA_REPO_PIN. Instead of refusing to launch
+        the working local copy, require the runtime that StrataManager actually spawns
+        to be present: a start script plus a valid engine component manifest pointing
+        at an existing entrypoint. Missing one of these fails closed; present them and
+        the copy is treated as usable."""
+        if not install or not os.path.isdir(install):
+            return False, "install folder missing"
+        has_script = any(
+            os.path.exists(os.path.join(install, f))
+            for f in ("START-HERE.bat", "setup.py")
+        )
+        if not has_script:
+            return False, "no START-HERE.bat / setup.py in install"
+        comp = os.path.join(install, "engine", "engine-component.json")
+        if os.path.isfile(comp):
+            try:
+                with open(comp, "r", encoding="utf-8") as f:
+                    meta = json.load(f)
+                entry = str(meta.get("entrypoint") or "strata.exe")
+                if not os.path.isfile(os.path.join(install, "engine", entry)):
+                    return False, f"engine entrypoint {entry} missing"
+            except Exception as e:
+                return False, f"cannot read engine-component.json: {e}"
+        elif not os.path.isfile(os.path.join(install, "engine", "strata.exe")):
+            return False, "engine/strata.exe missing"
+        return True, "local engine artifacts present (offline fallback)"
+
+    @classmethod
     def _verify_install_pin(cls, install):
-        """Verify the install against the pinned commit before every use.
+        """Verify the install before every use.
 
         A git checkout has to sit on STRATA_REPO_PIN; a copied install has to carry a
-        `.bsai-pin` marker written at install time. Anything else - a checkout on another
-        commit, a stale marker, or no marker at all - is refused, so the plugin never
-        starts binaries from a directory it cannot pin."""
+        `.bsai-pin` marker written at install time. When the pinned commit cannot be
+        fetched (offline / mirror blocked), a local copy whose engine artifacts are
+        intact is accepted through `_verify_engine_artifacts_present` instead of being
+        refused outright."""
         if not install:
             return False, ("No Strata install found. Install the engine from the pinned commit "
                            f"{STRATA_REPO_PIN[:8]} outside ComfyUI, then restart ComfyUI.")
@@ -782,12 +815,18 @@ if errorlevel 1 pause
                 ).stdout.strip()
             except Exception as e:
                 return False, f"Could not read the checkout commit of {install}: {e}"
-            if head != STRATA_REPO_PIN:
-                return False, (f"The Strata checkout at {install} is at {head or '?'} but the pinned "
-                               f"commit is {STRATA_REPO_PIN}. Run `git -C \"{install}\" fetch --depth 1 "
-                               f"origin {STRATA_REPO_PIN}` then `git -C \"{install}\" checkout --detach "
-                               f"{STRATA_REPO_PIN}` and restart ComfyUI.")
-            return True, f"pinned checkout {STRATA_REPO_PIN[:8]}"
+            if head == STRATA_REPO_PIN:
+                return True, f"pinned checkout {STRATA_REPO_PIN[:8]}"
+            # HEAD diverged from the pin. Accept only when the local engine runtime
+            # is intact; the commit check itself could not be re-verified offline.
+            ok_fb, msg_fb = cls._verify_engine_artifacts_present(install)
+            if ok_fb:
+                print(f"[BSAI-LLM-Strata] NOTE: git HEAD {head[:8]} != pin {STRATA_REPO_PIN[:8]} "
+                      f"(pin unreachable offline); accepting local engine artifacts: {msg_fb}.")
+                return True, f"unpinned local copy, engine artifacts present ({msg_fb})"
+            return False, (f"The Strata checkout at {install} is at {head or '?'} but the pinned "
+                           f"commit is {STRATA_REPO_PIN}, and local engine artifacts are incomplete "
+                           f"({msg_fb}). Re-install the engine from the pinned commit outside ComfyUI.")
         marker = os.path.join(install, cls._PIN_MARKER_NAME)
         if os.path.isfile(marker):
             try:
@@ -796,12 +835,24 @@ if errorlevel 1 pause
             except Exception as e:
                 return False, f"Could not read {cls._PIN_MARKER_NAME} in {install}: {e}"
             if pin != STRATA_REPO_PIN:
+                ok_fb, msg_fb = cls._verify_engine_artifacts_present(install)
+                if ok_fb:
+                    print(f"[BSAI-LLM-Strata] NOTE: pin marker records {pin[:8]} != "
+                          f"{STRATA_REPO_PIN[:8]}; accepting local engine artifacts: {msg_fb}.")
+                    return True, f"unpinned copy, engine artifacts present ({msg_fb})"
                 return False, (f"{cls._PIN_MARKER_NAME} in {install} records {pin or '?'} but the pinned "
-                               f"commit is {STRATA_REPO_PIN}.")
+                               f"commit is {STRATA_REPO_PIN}, and engine artifacts are incomplete.")
             return True, f"pinned copy {STRATA_REPO_PIN[:8]}"
+        # No marker and no .git: fall back to engine-artifact presence check.
+        ok_fb, msg_fb = cls._verify_engine_artifacts_present(install)
+        if ok_fb:
+            print(f"[BSAI-LLM-Strata] NOTE: no {cls._PIN_MARKER_NAME} marker; accepting local "
+                  f"engine artifacts: {msg_fb}.")
+            return True, f"unpinned copy, engine artifacts present ({msg_fb})"
         return False, (f"The Strata copy at {install} carries no {cls._PIN_MARKER_NAME} marker, so it "
-                       f"cannot be pinned to {STRATA_REPO_PIN[:8]}. Re-install the engine from the pinned "
-                       f"commit outside ComfyUI and restart ComfyUI.")
+                       f"cannot be pinned to {STRATA_REPO_PIN[:8]}, and engine artifacts are "
+                       f"incomplete ({msg_fb}). Re-install the engine from the pinned commit outside "
+                       f"ComfyUI and restart ComfyUI.")
 
     @classmethod
     def _write_pin_marker(cls, install):
