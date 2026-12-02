@@ -1123,10 +1123,17 @@ if errorlevel 1 pause
 
     # ---------- ensure running (manual launcher mode: never auto-spawn) ----------
     @classmethod
-    def ensure_running(cls, wait_timeout=240.0, poll_interval=3.0, quant_label=None):
+    def ensure_running(cls, wait_timeout=420.0, poll_interval=3.0, quant_label=None):
         """Block until Strata is reachable, auto-starting the service when needed.
 
         Returns (ok, message). Called by any BSAI node before hitting /v1.
+
+        wait_timeout defaults to 420s: a 125B MoE cold start after another big engine
+        (e.g. DeepSeek V4.1) has just released VRAM/RAM can take 3-4 minutes
+        (profile prefill + pinned RAM copy + vision warm-up), so the old 240s window
+        reported a spurious timeout while the engine was still loading in the
+        background. The internal model-manager wait_for_engine allows 600s, so 420s
+        stays well within it.
         """
         h = cls.health(timeout=1.0)
         if h.get("ok"):
@@ -1147,9 +1154,9 @@ if errorlevel 1 pause
         launcher = os.path.join(cls._package_root() or "", cls._LAUNCHER_BAT_NAME)
         if not (launcher and os.path.exists(launcher)):
             return False, "Strata is not running and the BSAI_Strata service launcher was not found. Please check the plugin install."
-        # v2.9.3: the launcher used to be a manual double-click only; now the node
-        # starts it and polls until the service is ready (a 125B MoE load takes 1-3 min,
-        # hence wait_timeout).
+        # The launcher starts the manager, which spawns server.py + strata.exe. A cold
+        # 125B MoE load after another big engine released VRAM/RAM can exceed 240s;
+        # poll until wait_timeout (see the default in the signature).
         if not (cls._proc is not None and cls._proc.poll() is None):
             import subprocess as _sp
             flags = _sp.CREATE_NEW_CONSOLE if sys.platform == "win32" else 0
@@ -1169,7 +1176,11 @@ if errorlevel 1 pause
             _t.sleep(poll_interval)
             if cls.health(timeout=1.0).get("ok"):
                 return True, "auto_started"
-        return False, "Strata was auto-started but did not become ready in time (the model may still be loading; retry this node in a moment)."
+        return False, ("Strata was auto-started but did not become ready within "
+                        f"{int(wait_timeout)}s. The engine is still loading in the background "
+                        "(a 125B MoE cold start after another large engine can take 3-4 min); "
+                        "do not restart it — wait a moment and re-run this node once the "
+                        "8080 service reports /v1/models as loaded.")
 
     # ---------- spawn ----------
     @classmethod
