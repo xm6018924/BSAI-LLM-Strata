@@ -2265,6 +2265,9 @@ class StrataEngine:
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
             head = "GEN 0 prefill=1"
+        if os.environ.get("BSAI_VISION_DEBUG"):
+            print(f"[bsai-vision-dbg] run head={head.split(' ')[0]} embeddings={embeddings!r} ids={len(ids)}",
+                  flush=True)
         try:
             self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
             self.proc.stdin.flush()
@@ -5126,6 +5129,14 @@ class Service:
             # (an encoder restart, the cache's eviction) with other bits still matches its checkpoints
             self.embeddings.keys = [Path(p).stem[:16] for p, _ in encoded]
             write_temporary(combined, [p for p, _ in encoded])
+            if os.environ.get("BSAI_VISION_DEBUG"):
+                try:
+                    _sz = os.path.getsize(combined)
+                except OSError:
+                    _sz = -1
+                print(f"[bsai-vision-dbg] images={len(images)} image_tokens={[n for _, n in encoded]} "
+                      f"combined={combined} bytes={_sz} keys={self.embeddings.keys} "
+                      f"ids_with_pad={len(ids)}", flush=True)
         if self.family == "deepseek41" and req is not None and req.get("strata_prefix") is None and not images and not ds_pics:
             lead = self.deepseek_shared_start(messages)
             if lead:
