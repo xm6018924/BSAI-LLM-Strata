@@ -8,6 +8,26 @@
 
 ## Latest release / 最新版本
 
+### Qwen4 引擎接入（2026-12-05）/ Qwen4 backend
+
+**中文**：新增 `Qwen4Manager`，把 **Qwen4-35B-A3B（qwen4exp）** 作为第六个本地引擎接入，API 在 `http://127.0.0.1:8084/v1`。
+
+- **引擎**：复用 `custom_nodes/BSAI-llama.cpp/llama-server.exe`，要求 **b12977 及以上**（更早的 build 不认 `qwen4exp`，会报 unknown architecture）。
+- **MTP 默认开启**：`--spec-type draft-mtp --spec-draft-n-max 2`。关掉或不加这个开关时，`blk.40.nextn.*` 会被判成 unused 直接丢弃。
+- **显存策略**：24 GB 卡跑 32 GB 权重，默认 `-ngl 99 --n-cpu-moe 14 -t 20`（14 层专家留 CPU、线程开满，投机才是正收益）。
+- **可调环境变量**：`BSAI_QWEN4_NCMOE`（默认 14）、`BSAI_QWEN4_THREADS`（20）、`BSAI_QWEN4_MTP`（1）、`BSAI_QWEN4_DRAFT_MAX`（2）、`BSAI_QWEN4_CTX`（32768）、`BSAI_QWEN4_PORT`（8084）。
+- **模型发现**：扫 `models/LLM` 下文件名含 `qwen4` 的 `*.gguf`，自动跳过 mmproj 与 `-00002-of-` 分片。
+- **在节点里用**：`BSAI Qwen Model Loader` 的 `backend` 多了 `BSAI Qwen4 HTTP (Qwen4-35B-A3B @127.0.0.1:8084)`，配套 `qwen4_model` 下拉；切换引擎时会先停掉其它 HTTP 引擎释放显存。
+
+**English**: adds `Qwen4Manager`, wiring **Qwen4-35B-A3B (qwen4exp)** in as the sixth local engine at `http://127.0.0.1:8084/v1`.
+
+- **Engine**: reuses `custom_nodes/BSAI-llama.cpp/llama-server.exe`, **b12977 or newer** (older builds do not know `qwen4exp`).
+- **MTP on by default**: `--spec-type draft-mtp --spec-draft-n-max 2`; without it `blk.40.nextn.*` is treated as unused and dropped.
+- **VRAM plan**: 32 GB of weights on a 24 GB card — `-ngl 99 --n-cpu-moe 14 -t 20` by default, which is what makes speculation a net win.
+- **Environment knobs**: `BSAI_QWEN4_NCMOE` (14), `BSAI_QWEN4_THREADS` (20), `BSAI_QWEN4_MTP` (1), `BSAI_QWEN4_DRAFT_MAX` (2), `BSAI_QWEN4_CTX` (32768), `BSAI_QWEN4_PORT` (8084).
+- **Discovery**: any `*.gguf` under `models/LLM` whose name contains `qwen4`, skipping mmproj and `-00002-of-` shards.
+- **In nodes**: `BSAI Qwen Model Loader` gains a `BSAI Qwen4 HTTP (Qwen4-35B-A3B @127.0.0.1:8084)` backend plus a `qwen4_model` dropdown; switching backends stops the other HTTP engines first.
+
 ### 安装路由下线 + 每次使用前校验固定版本（2026-11-30）/ No install route, pin verified on every use
 
 **中文**：本版把引擎安装彻底移出 ComfyUI 进程，并在每次使用前校验固定版本。

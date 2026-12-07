@@ -175,6 +175,21 @@
         border-radius: 6px; padding: 6px 8px; color: #c4b5fd; font-size: 11px;
         cursor: pointer; text-align: center; grid-column: 1 / -1;
       ">🧠 DeepSeek V4.1</button>
+      <button class="bsai-quick-model" data-model="qwen4" style="
+        background: rgba(52,211,153,0.12); border: 1px solid rgba(52,211,153,0.35);
+        border-radius: 6px; padding: 6px 8px; color: #6ee7b7; font-size: 11px;
+        cursor: pointer; text-align: center; grid-column: 1 / -1;
+      ">🧠 Qwen4-35B GGUF</button>
+      <button class="bsai-quick-model" data-model="qwen4s" style="
+        background: rgba(251,191,36,0.12); border: 1px solid rgba(251,191,36,0.35);
+        border-radius: 6px; padding: 6px 8px; color: #fcd34d; font-size: 11px;
+        cursor: pointer; text-align: center; grid-column: 1 / -1;
+      ">⚡ Qwen4-35B Strata</button>
+      <button class="bsai-quick-model" data-model="basalt" style="
+        background: rgba(167,139,250,0.12); border: 1px solid rgba(167,139,250,0.35);
+        border-radius: 6px; padding: 6px 8px; color: #c4b5fd; font-size: 11px;
+        cursor: pointer; text-align: center; grid-column: 1 / -1;
+      ">🪨 Basalt (.basalt)</button>
     </div>
   </div>
 </aside>
@@ -709,6 +724,18 @@
           <div style="padding:12px;background:rgba(124,77,255,0.10);border-radius:8px;cursor:pointer;" class="model-item" data-model="deepseek">
             <div style="font-weight:bold;margin-bottom:4px;">🧠 DeepSeek V4.1 (reasoning)</div>
             <div class="muted small">DeepSeek-V4.1-Flash IST-DAS-2.00bpw · strata-dsv41 engine · 8K context</div>
+          </div>
+          <div style="padding:12px;background:rgba(52,211,153,0.10);border-radius:8px;cursor:pointer;" class="model-item" data-model="qwen4">
+            <div style="font-weight:bold;margin-bottom:4px;">🧠 Qwen4-35B-A3B GGUF</div>
+            <div class="muted small">Qwen4-35B-A3B UD-Q4_K_S · llama.cpp + MTP · 8084 · 32K context</div>
+          </div>
+          <div style="padding:12px;background:rgba(251,191,36,0.10);border-radius:8px;cursor:pointer;" class="model-item" data-model="qwen4s">
+            <div style="font-weight:bold;margin-bottom:4px;">⚡ Qwen4-35B-A3B .strata（无审查）</div>
+            <div class="muted small">Compact 11.5 GB / Balanced 22.6 GB / Ultra 28.1 GB · strata-q4-lite 引擎 · 8086</div>
+          </div>
+          <div style="padding:12px;background:rgba(167,139,250,0.10);border-radius:8px;cursor:pointer;" class="model-item" data-model="basalt">
+            <div style="font-weight:bold;margin-bottom:4px;">🪨 Basalt 0.7.1（Blackwell 专属）</div>
+            <div class="muted small">只读自有 .basalt 包（Qwen4 / Qwen3.8-Flash-Next / Qwen3.6 / Qwen3.8-27B / Gemma4 / DeepSeek）· 8087 · 比 .strata 快</div>
           </div>
         </div>
         <div id="model-status" class="muted small" style="margin-top:12px;"></div>

@@ -2578,6 +2578,1011 @@ class FlintManager:
 
 
 # ---------------------------------------------------------------------------
+# Qwen4-35B-A3B: 第六个本地 LLM 引擎（llama.cpp 原生，qwen4exp 架构 + MTP）。
+#
+#   - 模型: ComfyUI/models/LLM 下的 Qwen4 *.gguf（分片只扫 00001-of-）
+#   - 引擎: BSAI-llama.cpp 的 llama-server.exe，必须是 b12977 及以上
+#           （b12969 之后才合并 qwen4exp 的 chat template / 混合 SSM 图）
+#   - 端口: 127.0.0.1:8084
+#   - MTP: --spec-type draft-mtp --spec-draft-n-max 2（n-max 3 在 CPU 专家
+#          下沉时会多验一个 token，实测负优化）
+# 所有 BSAI 插件必须通过 Qwen4Manager (ensure_running / chat / base_url) 调用。
+# ---------------------------------------------------------------------------
+QWEN4_HOST = "127.0.0.1"
+QWEN4_PORT = int(os.environ.get("BSAI_QWEN4_PORT", "8084"))
+QWEN4_BASE_URL = f"http://{QWEN4_HOST}:{QWEN4_PORT}/v1"
+QWEN4_LLM_DIR = os.path.join(folder_paths.models_dir, "LLM")
+QWEN4_DEFAULT_ALIAS = "Qwen4-35B-A3B"
+QWEN4_DEFAULT_CONTEXT = int(os.environ.get("BSAI_QWEN4_CTX", "32768"))
+# 32 GB 权重放进 24 GB 卡：留 14 层专家在 CPU，线程开满，MTP 才能翻正收益
+QWEN4_NGL = int(os.environ.get("BSAI_QWEN4_NGL", "99"))
+QWEN4_NCMOE = int(os.environ.get("BSAI_QWEN4_NCMOE", "14"))
+QWEN4_THREADS = int(os.environ.get("BSAI_QWEN4_THREADS", "20"))
+QWEN4_MTP = os.environ.get("BSAI_QWEN4_MTP", "1") not in ("0", "false", "False", "off")
+QWEN4_DRAFT_MAX = int(os.environ.get("BSAI_QWEN4_DRAFT_MAX", "2"))
+# 8084 的页面必须是 BSAI 工作台，而不是 llama.cpp 自带的 Chat UI：
+# 用 --path 指到同一套 BSAI 皮肤，/v1 仍由 llama-server 原生提供
+QWEN4_WEB_DIR = os.path.join(_PLUGIN_DIR, "Strata", "serve", "web")
+# llama-server 的 --path 只能把目录挂在站点根上，而工作台的 index.html / app.js
+# 里资源都写成 "web/xxx"（那是给 Strata 引擎 /web/ 挂载点用的）。直接指过去
+# /web/tokens.css 就会 404，页面变成没有样式的裸 HTML。这里生成一份去掉前缀的副本。
+QWEN4_LLAMA_WEB_DIR = os.path.join(_PLUGIN_DIR, "Strata", "serve", "web_llama")
+# 8084 上的页面读不到 llama-server 的 /health 里有没有视觉能力，
+# 启动时把状态写成 bsai-capabilities.json 放进静态目录，页面读它
+QWEN4_VISION_STATE = {"images": False, "model": ""}
+
+
+def build_llama_web_dir(force=False):
+    """从 serve/web 生成 llama-server 专用静态目录（资源前缀去掉 'web/'）。"""
+    src, dst = QWEN4_WEB_DIR, QWEN4_LLAMA_WEB_DIR
+    if not os.path.isdir(src):
+        return None
+    need = force or not os.path.isdir(dst)
+    if not need:
+        for root, _dirs, files in os.walk(src):
+            for fn in files:
+                s = os.path.join(root, fn)
+                d = os.path.join(dst, os.path.relpath(s, src))
+                if not os.path.isfile(d) or os.path.getmtime(s) > os.path.getmtime(d):
+                    need = True
+                    break
+            if need:
+                break
+    if need:
+        import shutil
+        os.makedirs(dst, exist_ok=True)
+        for name in os.listdir(src):
+            s, d = os.path.join(src, name), os.path.join(dst, name)
+            try:
+                if os.path.isdir(s):
+                    shutil.copytree(s, d, dirs_exist_ok=True)
+                else:
+                    shutil.copy2(s, d)
+            except OSError as e:
+                print(f"[strata] copy {name} -> web_llama failed: {e}")
+        for name in ("index.html", "app.js", "monitor.html", "chats-ui.js"):
+            p = os.path.join(dst, name)
+            if not os.path.isfile(p):
+                continue
+            try:
+                with open(p, "r", encoding="utf-8") as fh:
+                    txt = fh.read()
+            except OSError:
+                continue
+            new = txt.replace('"web/', '"').replace("'web/", "'")
+            if new != txt:
+                try:
+                    with open(p, "w", encoding="utf-8", newline="") as fh:
+                        fh.write(new)
+                except OSError as e:
+                    print(f"[strata] rewrite {name} failed: {e}")
+        print(f"[strata] llama web dir ready: {dst}")
+    try:
+        import json as _json
+        with open(os.path.join(dst, "bsai-capabilities.json"), "w", encoding="utf-8") as fh:
+            _json.dump({"images": bool(QWEN4_VISION_STATE.get("images")),
+                        "model": QWEN4_VISION_STATE.get("model") or ""}, fh)
+    except OSError:
+        pass
+    return dst
+
+
+class Qwen4Manager:
+    """Auto-discover llama-server.exe + Qwen4 GGUF, start it on 127.0.0.1:8084
+    with MTP speculative decoding enabled, health-check /v1/models."""
+
+    # ---------- discovery ----------
+    @classmethod
+    def find_mmproj(cls, model=None):
+        """Qwen4 的视觉投影 mmproj-*.gguf：先看模型同目录，再看
+        models/LLM/Qwen4-35B-A3B-Strata/，最后才是 LLM 根（优先文件名带 qwen4 的）。"""
+        env = os.environ.get("BSAI_QWEN4_MMPROJ")
+        if env:
+            return env if os.path.isfile(env) else None
+        roots = []
+        md = os.path.dirname(model or cls._active_model_path or "")
+        if md:
+            roots.append(md)
+        roots += [os.path.join(QWEN4_LLM_DIR, "Qwen4-35B-A3B-Strata"), QWEN4_LLM_DIR]
+        for root in roots:
+            if not root or not os.path.isdir(root):
+                continue
+            try:
+                cands = [f for f in os.listdir(root)
+                         if f.lower().startswith("mmproj") and f.lower().endswith(".gguf")]
+            except OSError:
+                continue
+            # 名字里带 qwen4 的排前面，别拿别的模型的视觉塔硬套
+            cands.sort(key=lambda f: (0 if "qwen4" in f.lower() else 1, len(f)))
+            if cands:
+                return os.path.join(root, cands[0])
+        return None
+
+    _lock = threading.Lock()
+    _proc = None
+    _detected_engine = None
+    _detected_model = None
+    _model_ids = []
+    _active_model_path = None
+    _active_ctx = None
+    _adopted = False          # 引擎是别的进程拉起来的，本进程只借用、不负责杀
+
+    # ---------- discovery ----------
+    @classmethod
+    def llama_dir(cls):
+        """Directory that contains llama-server.exe.
+
+        Lookup order:
+          1) models/LLM/UD-Q4_K_S/llama.cpp/   (next to the model files)
+          2) custom_nodes/BSAI-llama.cpp/      (整合包共享引擎，应已是 b12977+)
+          3) custom_nodes/llama.cpp/
+          4) <integration root>/BSAI-llama.cpp/
+          5) <integration root>/llama.cpp/
+        """
+        model_side = os.path.join(QWEN4_LLM_DIR, "UD-Q4_K_S", "llama.cpp")
+        if os.path.isdir(model_side):
+            return model_side
+        for rel in ("BSAI-llama.cpp", "llama.cpp"):
+            cand = os.path.join(_CUSTOM_NODES_ROOT, rel)
+            if os.path.isdir(cand):
+                return _bsai_engine_dir(cand)
+        integration_root = os.path.dirname(os.path.dirname(os.path.dirname(_PLUGIN_DIR)))
+        for rel in ("BSAI-llama.cpp", "llama.cpp"):
+            cand = os.path.join(integration_root, rel)
+            if os.path.isdir(cand):
+                return _bsai_engine_dir(cand)
+        return os.path.join(_CUSTOM_NODES_ROOT, "BSAI-llama.cpp")
+
+    @classmethod
+    def find_engine(cls):
+        """Return the llama-server.exe path, or None."""
+        if cls._detected_engine:
+            return cls._detected_engine
+        exe = os.path.join(cls.llama_dir(), "llama-server.exe")
+        if os.path.exists(exe):
+            cls._detected_engine = exe
+            return exe
+        return None
+
+    @classmethod
+    def list_models(cls):
+        """models/LLM 下所有 Qwen4 主模型（排除 mmproj 与 00002-of- 分片）。"""
+        out = []
+        if not os.path.isdir(QWEN4_LLM_DIR):
+            return out
+        for root, _dirs, files in os.walk(QWEN4_LLM_DIR):
+            # .strata pack 目录是给 8086 的（strata-q4-lite），里面的 PLE/MTP gguf 不是主模型
+            if any(f.lower().endswith(".strata") for f in files):
+                _dirs[:] = []
+                continue
+            for f in sorted(files):
+                low = f.lower()
+                if not low.endswith(".gguf") or "mmproj" in low:
+                    continue
+                if any(k in low for k in ("ple", "mtp", "vision", "loop")):
+                    continue
+                if "qwen4" not in low:
+                    continue
+                # 分片只列第一片，llama.cpp 会自动顺着 index 找下一片
+                if "-00002-of-" in low or "-00003-of-" in low:
+                    continue
+                abs_p = os.path.join(root, f)
+                rel = os.path.relpath(abs_p, QWEN4_LLM_DIR).replace("\\", "/")
+                out.append((rel, abs_p))
+        return out
+
+    @classmethod
+    def find_model(cls):
+        """Return the first Qwen4 GGUF model, or None."""
+        if cls._detected_model:
+            return cls._detected_model
+        for _rel, abs_p in cls.list_models():
+            cls._detected_model = abs_p
+            return abs_p
+        return None
+
+    # ---------- health ----------
+    @classmethod
+    def health(cls, timeout=1.5):
+        url = f"http://{QWEN4_HOST}:{QWEN4_PORT}/v1/models"
+        try:
+            status, body = _blocking_get_json(url, timeout=timeout)
+            data = json.loads(body)
+            cls._model_ids = [m.get("id", "?") for m in data.get("data", [])]
+            return {"ok": True, "models": cls._model_ids}
+        except Exception as e:
+            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+    @classmethod
+    def models(cls):
+        h = cls.health(timeout=1.0)
+        return h.get("models") or cls._model_ids
+
+    @classmethod
+    def base_url(cls):
+        return QWEN4_BASE_URL
+
+    @classmethod
+    def resolve_model(cls, model_path):
+        """Accept a display rel path or absolute path; return absolute path."""
+        if not model_path:
+            return cls.find_model()
+        p = str(model_path).replace("/", os.sep)
+        if os.path.isabs(p):
+            return p if os.path.exists(p) else None
+        cand = os.path.join(QWEN4_LLM_DIR, p)
+        return cand if os.path.exists(cand) else None
+
+    @classmethod
+    def spec_flags(cls):
+        """MTP 参数；纯 CPU（NGL=0）时不开，投机只会更慢。"""
+        if not QWEN4_MTP or QWEN4_NGL == 0:
+            return []
+        return ["--spec-type", "draft-mtp", "--spec-draft-n-max", str(max(1, QWEN4_DRAFT_MAX))]
+
+    # ---------- ensure running (auto-start + wait) ----------
+    @classmethod
+    def ensure_running(cls, wait_timeout=600.0, poll_interval=2.0, model_path=None, n_ctx=None):
+        """n_ctx：节点里填的 context_length。传了就按它启动（变了会重启引擎），
+        否则用 BSAI_QWEN4_CTX / 32768。此前这个值完全没被使用，用户调大上下文是无效的。"""
+        # 切到 GGUF 前同样要清掉 Strata 残骸 + 等显存回收（18.5 GB 权重，抢显存就会起不来）
+        clear_orphan_engines()
+        try:
+            want_ctx = int(n_ctx) if n_ctx and int(n_ctx) >= 512 else None
+        except (TypeError, ValueError):
+            want_ctx = None
+        target = cls.resolve_model(model_path)
+        if target is None:
+            target = cls.find_model()
+        _h = cls.health(timeout=1.0)
+        # 端口上已经有引擎（通常是另一个 ComfyUI 进程/另一个脚本拉起来的）就直接复用。
+        # 以前这里不管有没有外人，照旧往下走 -> 新进程绑不上端口秒退，然后靠 health
+        # 误判成"启动成功"，最后 stop() 又把别人的引擎杀掉，对方请求直接 ConnectionReset。
+        if (cls._proc is None and _h.get("ok") and _h.get("models")
+                and (cls._active_model_path in (None, target))):
+            if not cls._adopted:
+                cls._adopted = True
+                cls._active_model_path = target
+                cls._active_ctx = want_ctx
+                print(f"[BSAI-LLM-Strata] 复用已在运行的 Qwen4 引擎 @{QWEN4_PORT}"
+                      f"（非本进程启动；本进程停止时不会杀它）")
+            return True, "already_running (external)"
+        if (cls._proc is not None and cls._proc.poll() is None
+                and cls._active_model_path == target
+                and (want_ctx is None or cls._active_ctx == want_ctx)
+                and _h.get("ok") and _h.get("models")):
+            return True, f"already_running ({os.path.basename(target or '?')})"
+        with cls._lock:
+            _h2 = cls.health(timeout=1.0)
+            if (cls._proc is not None and cls._proc.poll() is None
+                    and cls._active_model_path == target
+                    and (want_ctx is None or cls._active_ctx == want_ctx)
+                    and _h2.get("ok") and _h2.get("models")):
+                return True, f"already_running ({os.path.basename(target or '?')})"
+            engine = cls.find_engine()
+            if not engine:
+                return False, ("llama-server.exe not found. Put the llama.cpp runtime into "
+                               "custom_nodes/BSAI-llama.cpp/ (b12977 or newer) or "
+                               "models/LLM/UD-Q4_K_S/llama.cpp/.")
+            model = target or cls.find_model()
+            if not model:
+                return False, ("No Qwen4 GGUF found. Download Qwen4-35B-A3B into "
+                               "ComfyUI/models/LLM/UD-Q4_K_S/ (Q4_K_S shards).")
+            ctx = want_ctx or QWEN4_DEFAULT_CONTEXT
+            # 视觉塔：Qwen4-35B-A3B 自带 mmproj（models/LLM/Qwen4-35B-A3B-Strata/ 或 LLM 根下），
+            # 有就挂上 --mmproj，8084 才真的能读图
+            mmproj = cls.find_mmproj(model)
+            QWEN4_VISION_STATE["images"] = bool(mmproj)
+            QWEN4_VISION_STATE["model"] = os.path.basename(model or "")
+            if cls._proc is not None and cls._proc.poll() is None:
+                if cls._active_model_path != model or cls._active_ctx != ctx:
+                    print(f"[BSAI-LLM-Strata] Qwen4 重启引擎: "
+                          f"{os.path.basename(cls._active_model_path or '?')}@{cls._active_ctx} -> "
+                          f"{os.path.basename(model)}@{ctx}")
+                    cls._stop()
+                    time.sleep(2)
+            command = [
+                engine,
+                "-m", model,
+                "--host", QWEN4_HOST,
+                "--port", str(QWEN4_PORT),
+                "-c", str(ctx),
+                "-ngl", str(QWEN4_NGL),
+                "-t", str(QWEN4_THREADS),
+                "--n-cpu-moe", str(QWEN4_NCMOE),
+                "--jinja",
+                "--parallel", "1",
+                "--path", (build_llama_web_dir() or QWEN4_WEB_DIR),
+                "--alias", QWEN4_DEFAULT_ALIAS,
+            ]
+            command += cls.spec_flags()
+            if mmproj:
+                command += ["--mmproj", mmproj]
+            cls._active_model_path = model
+            cls._active_ctx = ctx
+            env = os.environ.copy()
+            env["PATH"] = (os.path.dirname(engine) + os.pathsep + env.get("PATH", ""))
+            log_path = os.path.join(_PLUGIN_DIR, "qwen4-startup.log")
+            try:
+                with open(log_path, "a", encoding="utf-8") as lf:
+                    lf.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} BSAI Qwen4 start @{QWEN4_PORT} "
+                             f"model={os.path.basename(model)} mtp={bool(cls.spec_flags())} ---\n")
+                    cls._proc = subprocess.Popen(command, cwd=os.path.dirname(engine), env=env,
+                                                 stdout=lf, stderr=subprocess.STDOUT)
+            except Exception as e:
+                return False, f"failed to start llama-server: {type(e).__name__}: {e}"
+            deadline = time.time() + wait_timeout
+            while time.time() < deadline:
+                time.sleep(poll_interval)
+                h = cls.health(timeout=2.0)
+                if h.get("ok") and h.get("models"):
+                    print(f"[BSAI-LLM-Strata] Qwen4 引擎就绪 @{QWEN4_PORT}: {h.get('models')} "
+                          f"(MTP {'on' if cls.spec_flags() else 'off'})")
+                    return True, f"started_and_ready @{QWEN4_PORT}"
+                if cls._proc.poll() is not None:
+                    try:
+                        tail = open(log_path, encoding="utf-8", errors="replace").read().splitlines()[-15:]
+                    except Exception:
+                        tail = []
+                    return False, ("The llama-server process exited. Engine log:\n" + "\n".join(tail) +
+                                   "\n(Qwen4 需要 b12977 及以上的 llama.cpp；旧引擎会报 unknown architecture qwen4exp)")
+            return False, f"timed out waiting for Qwen4 to start ({wait_timeout:.0f}s). See qwen4-startup.log."
+
+    @classmethod
+    def _stop(cls, timeout=15.0):
+        if cls._adopted:
+            # 引擎不是本进程拉起来的：只断开引用、绝不杀，否则会把别的 ComfyUI
+            # 会话正在跑的请求打断成 ConnectionReset。
+            print(f"[BSAI-LLM-Strata] Qwen4 引擎由其他进程持有，只释放引用、不终止进程 @{QWEN4_PORT}")
+            cls._adopted = False
+            cls._proc = None
+            cls._active_model_path = None
+            cls._active_ctx = None
+            return
+        proc = cls._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(timeout)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+            if proc.poll() is None:
+                try:
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                                   capture_output=True, timeout=10)
+                except Exception:
+                    pass
+        cls._proc = None
+        cls._active_model_path = None
+
+    @classmethod
+    def stop(cls):
+        cls._stop()
+        return {"ok": True}
+
+    # ---------- HTTP call ----------
+    @staticmethod
+    def chat(messages, model=None, max_tokens=4096, temperature=0.7, timeout=600,
+             enable_thinking=False):
+        """POST /v1/chat/completions to the local Qwen4 server (OpenAI-compatible)."""
+        if not model:
+            mids = Qwen4Manager.models()
+            model = mids[0] if mids else QWEN4_DEFAULT_ALIAS
+        url = f"{QWEN4_BASE_URL}/chat/completions"
+        payload = {
+            "model": model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "stream": False,
+        }
+        if not enable_thinking:
+            # Qwen4 默认会先吐一屏思考链，可能把 max_tokens 全吃掉、正文为空
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+        body = json.dumps(payload).encode("utf-8")
+        status, raw = _blocking_post_json(url, body, timeout=timeout)
+        if status >= 400:
+            raise RuntimeError(f"Qwen4 HTTP {status}: {raw[:300]}")
+        return json.loads(raw)
+
+
+# ---------------------------------------------------------------------------
+# Qwen4-35B-A3B 「无审查」Strata 版（.strata v1.2 三个档位 + strata-q4-lite 引擎）。
+#
+# 和上面 8084 那套（GGUF + llama.cpp）是两条完全独立的链路：
+#   - 模型: models/LLM/<任意目录>/Qwen4-35B-A3B-{Compact,Balanced,Ultra}.strata
+#            + PLE-Q4.gguf 或 PLE-Q8_0.gguf（必需）
+#            + MTP.strata / Vision.strata / Loop.safetensors（可选）+ tokenizer/
+#   - 引擎: strata-q4-lite.exe（Strata 0.2.26 起 q4_lite 组件，版本号 0.1.74）
+#   - 服务: Strata Control 的 serve/server.py --config <run config>，
+#           由它用 `strata-q4-lite --serve` 拉起引擎并暴露 OpenAI /v1
+#   - 端口: 127.0.0.1:8086（8084 是 GGUF，别混）
+#   - 能力: 文本 + MTP 投机（--mtp X --spec 2）+ Loop（可选，慢 1/3）；
+#           Vision 目前引擎还没实现（--features 没有 vision=1），
+#           视觉节点会自动降级成纯文本并打一行日志。
+#
+# 所有 BSAI 插件必须通过 StrataQ4Manager (ensure_running / chat / base_url) 调用。
+# ---------------------------------------------------------------------------
+QWEN4S_HOST = "127.0.0.1"
+QWEN4S_PORT = int(os.environ.get("BSAI_QWEN4S_PORT", "8086"))
+QWEN4S_BASE_URL = f"http://{QWEN4S_HOST}:{QWEN4S_PORT}/v1"
+QWEN4S_LLM_DIR = QWEN4_LLM_DIR
+QWEN4S_DIRNAME = os.environ.get("BSAI_QWEN4S_DIR", "Qwen4-35B-A3B 无审查 Strata版")
+QWEN4S_DEFAULT_CTX = int(os.environ.get("BSAI_QWEN4S_CTX", "32768"))
+QWEN4S_MAX_CTX = int(os.environ.get("BSAI_QWEN4S_MAX_CTX", "262144"))
+QWEN4S_DEFAULT_ALIAS = "qwen4-35b-a3b-balanced"
+QWEN4S_TIERS = ("Compact", "Balanced", "Ultra")
+QWEN4S_TIER_GB = {"Compact": 11.49, "Balanced": 22.64, "Ultra": 28.08}
+QWEN4S_PLE_FILES = {"Q4": "Qwen4-35B-A3B-PLE-Q4.gguf", "Q8_0": "Qwen4-35B-A3B-PLE-Q8_0.gguf"}
+QWEN4S_MTP_FILE = "Qwen4-35B-A3B-MTP.strata"
+QWEN4S_VISION_FILE = "Qwen4-35B-A3B-Vision.strata"
+QWEN4S_LOOP_FILE = "Qwen4-35B-A3B-Loop.safetensors"
+# ASCII sibling junction for a pack whose folder name has non-ASCII characters.  The native
+# strata-q4-lite engine opens the PLE/MTP files through a narrow ANSI argv and cannot resolve a
+# Chinese / spaced parent path (Windows error 3, path-not-found); a same-folder junction keeps the
+# full file names and extensions intact and survives a package move (recreated if dangling).
+QWEN4S_ASCII_ALIAS = "Qwen4-35B-A3B-Strata"
+QWEN4S_ENGINE_MIN = "0.1.74"
+
+
+def _is_ascii_text(text):
+    try:
+        str(text).encode("ascii")
+        return True
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return False
+
+
+def _ascii_pack_path(pack_dir):
+    """Return an ASCII-only path for the pack, via a sibling junction when the name has non-ASCII
+    characters.  Falls back to the original path if the junction cannot be created."""
+    if not pack_dir or _is_ascii_text(pack_dir):
+        return pack_dir
+    parent = os.path.dirname(pack_dir.rstrip(os.sep))
+    alias = os.path.join(parent, QWEN4S_ASCII_ALIAS)
+    if os.path.isdir(alias):
+        return alias
+    try:
+        subprocess.run(["cmd", "/c", "mklink", "/J", alias, pack_dir],
+                       capture_output=True, timeout=15)
+        if os.path.isdir(alias):
+            return alias
+    except Exception:
+        pass
+    return pack_dir
+
+
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+
+
+def _is_reparse_point(path):
+    """判断目录是否为联接/符号链接（重解析点）。
+
+    普通真实目录即使目录名等于 ASCII 别名也应被当作独立 pack；
+    只有真正的 junction/link 才需要在枚举时跳过，避免重复条目。
+    """
+    try:
+        attrs = os.stat(path).st_file_attributes
+        return bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+    except (OSError, AttributeError):
+        return False
+
+
+def _qwen4s_tier_file(tier):
+    return f"Qwen4-35B-A3B-{tier}.strata"
+
+
+def _qwen4s_find_tier_file(pack_dir, tier):
+    """在 pack 目录里找该档位的 .strata。
+
+    官方名是 Qwen4-35B-A3B-Balanced.strata，无审查版实际叫
+    Qwen4-35B-A3B-Balanced-abliterated.strata，所以按前缀匹配，
+    并排除还在下载的 *.qkdownloading。
+    """
+    if not pack_dir or not os.path.isdir(pack_dir):
+        return None
+    pref = f"qwen4-35b-a3b-{tier.lower()}".lower()
+    best = None
+    for f in os.listdir(pack_dir):
+        low = f.lower()
+        if not low.endswith(".strata") or low.endswith(".qkdownloading"):
+            continue
+        if not low.startswith(pref):
+            continue
+        # "Balanced" 的匹配不能把 "Balanced-foo" 之外的档位带进来；
+        # 前缀后面必须是 "-"、"." 或结尾，避免 Compact 匹配到 CompactX
+        rest = low[len(pref):]
+        if rest and not (rest.startswith("-") or rest.startswith(".")):
+            continue
+        p = os.path.join(pack_dir, f)
+        if best is None or os.path.getsize(p) > os.path.getsize(best):
+            best = p
+    return best
+
+
+def _qwen4s_gpu_vram_gb():
+    """显卡显存（GB）：能问 torch 就问，问不到返回 0（Auto 档就退回 Balanced）。"""
+    try:
+        import torch
+        if torch.cuda.is_available():
+            return torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+    except Exception:
+        pass
+    return 0.0
+
+
+class StrataQ4Manager:
+    """Qwen4-35B-A3B 的 .strata 版：自动找 pack / Control / strata-q4-lite，
+    写 run config，起 Control 的 serve/server.py，健康检查 /v1/models。"""
+
+    _lock = threading.Lock()
+    _proc = None
+    _adopted = False          # Control 是别的进程拉起来的：只借用，不杀
+    _active_key = None        # pack|tier|ple|mtp|loop|ctx
+    _model_ids = []
+    _control = None
+    _engine = None
+
+    # ---------- discovery ----------
+    @classmethod
+    def list_packs(cls):
+        """models/LLM 下凡是带 Qwen4-35B-A3B-{Tier}.strata 的目录，返回 [(名字, 绝对路径)]。"""
+        out = []
+        if not os.path.isdir(QWEN4S_LLM_DIR):
+            return out
+        for name in sorted(os.listdir(QWEN4S_LLM_DIR)):
+            d = os.path.join(QWEN4S_LLM_DIR, name)
+            if not os.path.isdir(d):
+                continue
+            # 仅当别名条目是真正的联接/链接时才跳过；若真实包本身就用
+            # ASCII 别名命名（去中文改名后的布局），不能把它误判成重复条目。
+            if name == QWEN4S_ASCII_ALIAS and _is_reparse_point(d):
+                continue
+            if any(_qwen4s_find_tier_file(d, t) for t in QWEN4S_TIERS):
+                out.append((name, d))
+        return out
+
+    @classmethod
+    def resolve_pack(cls, label=None):
+        packs = cls.list_packs()
+        if not packs:
+            return None
+        if not label or str(label).startswith("(Auto"):
+            prefer = os.path.join(QWEN4S_LLM_DIR, QWEN4S_DIRNAME)
+            raw = prefer if os.path.isdir(prefer) else packs[0][1]
+        else:
+            s = str(label).replace("/", os.sep)
+            raw = None
+            for name, d in packs:
+                if s in (name, d):
+                    raw = d
+                    break
+            if raw is None:
+                cand = os.path.join(QWEN4S_LLM_DIR, s)
+                raw = cand if os.path.isdir(cand) else packs[0][1]
+        return _ascii_pack_path(raw)
+
+    @classmethod
+    def pack_info(cls, pack_dir):
+        """一个 pack 目录里有什么、还缺什么（含“正在下载”的 qkdownloading 占位）。"""
+        info = {"dir": pack_dir or "", "name": os.path.basename(pack_dir or ""),
+                "tiers": {}, "ple": {}, "mtp": None, "vision": None, "loop": None,
+                "tokenizer": None, "downloading": [], "missing": []}
+        if not pack_dir or not os.path.isdir(pack_dir):
+            info["missing"].append("pack 目录不存在")
+            return info
+        for t in QWEN4S_TIERS:
+            p = _qwen4s_find_tier_file(pack_dir, t)
+            if p:
+                info["tiers"][t] = p
+        for k, f in QWEN4S_PLE_FILES.items():
+            p = os.path.join(pack_dir, f)
+            if os.path.isfile(p):
+                info["ple"][k] = p
+        for key, f in (("mtp", QWEN4S_MTP_FILE), ("vision", QWEN4S_VISION_FILE),
+                       ("loop", QWEN4S_LOOP_FILE)):
+            p = os.path.join(pack_dir, f)
+            if os.path.isfile(p):
+                info[key] = p
+        tok = os.path.join(pack_dir, "tokenizer")
+        if os.path.isfile(os.path.join(tok, "tokenizer.json")):
+            info["tokenizer"] = tok
+        for f in os.listdir(pack_dir):
+            if f.lower().endswith(".qkdownloading"):
+                info["downloading"].append(f)
+        if not info["tiers"]:
+            info["missing"].append("三个 .strata 档位都还没有")
+        if not info["ple"]:
+            info["missing"].append("PLE 表（PLE-Q4.gguf / PLE-Q8_0.gguf）还没有")
+        if not info["tokenizer"]:
+            info["missing"].append("tokenizer/ 目录缺失")
+        return info
+
+    @classmethod
+    def pick_tier(cls, info, tier="Auto"):
+        """Auto：显存 ≥20 GB 且有 Balanced 就 Balanced，否则 Compact（再不行第一个能用的）。"""
+        tiers = info.get("tiers") or {}
+        if not tiers:
+            return None
+        t = str(tier or "Auto")
+        if t in tiers:
+            return t
+        vram = _qwen4s_gpu_vram_gb()
+        # 权重之外还要留 KV cache / 计算区 / WDDM 预留（约 5 GB）：
+        # Ultra 28.1 GB -> 40 GB 卡，Balanced 22.6 GB -> 32 GB 卡，
+        # Compact 11.5 GB -> 16 GB 卡。25.6 GB 的 5090 Laptop 走 Compact 才稳。
+        if "Ultra" in tiers and vram >= 40:
+            return "Ultra"
+        if "Balanced" in tiers and vram >= 32:
+            return "Balanced"
+        if "Compact" in tiers:
+            return "Compact"
+        for cand in ("Balanced", "Ultra"):
+            if cand in tiers:
+                return cand
+        return sorted(tiers)[0]
+
+    @classmethod
+    def pick_ple(cls, info, ple="Auto"):
+        have = info.get("ple") or {}
+        if not have:
+            return None, None
+        key = str(ple or "Auto")
+        if key in have:
+            return key, have[key]
+        for cand in ("Q8_0", "Q4"):
+            if cand in have:
+                return cand, have[cand]
+        k = sorted(have)[0]
+        return k, have[k]
+
+    @classmethod
+    def find_control(cls):
+        """找能跑 .strata 的 Control（0.1.75+：serve/server.py 里认得 q4s）。
+
+        顺序：环境变量 -> 插件目录下任意带 serve/server.py 的子目录（优先认得 q4s 的）
+              -> pack 目录里的 Strata/。
+        """
+        if cls._control and os.path.isfile(os.path.join(cls._control, "serve", "server.py")):
+            return cls._control
+        cands = []
+        env = os.environ.get("BSAI_QWEN4S_CONTROL")
+        if env:
+            cands.append(env)
+        try:
+            for name in sorted(os.listdir(_PLUGIN_DIR)):
+                d = os.path.join(_PLUGIN_DIR, name)
+                if os.path.isdir(d) and os.path.isfile(os.path.join(d, "serve", "server.py")):
+                    cands.append(d)
+        except OSError:
+            pass
+        for _n, d in cls.list_packs():
+            for sub in ("Strata", "control", "Strata-control"):
+                p = os.path.join(d, sub)
+                if os.path.isfile(os.path.join(p, "serve", "server.py")):
+                    cands.append(p)
+        good, any_ok = None, None
+        for d in cands:
+            srv = os.path.join(d, "serve", "server.py")
+            if not os.path.isfile(srv):
+                continue
+            any_ok = any_ok or d
+            try:
+                with open(srv, encoding="utf-8", errors="ignore") as fh:
+                    head = fh.read(400000)
+            except OSError:
+                continue
+            if "q4s_engine" in head or "qwen4_kind" in head:
+                good = d
+                break
+        cls._control = good or any_ok
+        return cls._control
+
+    @classmethod
+    def find_engine(cls, control=None):
+        """strata-q4-lite.exe：环境变量 -> Control 目录 -> pack/engine -> 插件 engines/。"""
+        if cls._engine and os.path.isfile(cls._engine):
+            return cls._engine
+        env = os.environ.get("BSAI_QWEN4S_ENGINE")
+        if env and os.path.isfile(env):
+            cls._engine = env
+            return env
+        roots = []
+        if control:
+            roots.append(control)
+        for _n, d in cls.list_packs():
+            roots.append(os.path.join(d, "engine"))
+        roots.append(os.path.join(_PLUGIN_DIR, "engines"))
+        candidates = []
+        for root in roots:
+            if not os.path.isdir(root):
+                continue
+            base_depth = root.rstrip("\\/").count(os.sep)
+            for cur, dirs, files in os.walk(root):
+                if cur.count(os.sep) - base_depth > 4:
+                    dirs[:] = []
+                    continue
+                for f in files:
+                    if f.lower() == "strata-q4-lite.exe":
+                        candidates.append(os.path.join(cur, f))
+        if not candidates:
+            return None
+
+        def _ver_key(exe):
+            mf = os.path.join(os.path.dirname(exe), "engine-component.json")
+            try:
+                with open(mf, encoding="utf-8") as fh:
+                    v = str(json.load(fh).get("version", "0.0.0"))
+                return tuple(int(x) if x.isdigit() else 0 for x in v.split("."))
+            except Exception:
+                return (0, 0, 0)
+
+        candidates.sort(key=_ver_key, reverse=True)
+        cls._engine = candidates[0]
+        return cls._engine
+
+    @classmethod
+    def find_tokenizer_fallback(cls):
+        """pack 里没 tokenizer/ 时，用 HF 同名仓库那份（用户机器上可能已经补过）。"""
+        for _n, d in cls.list_packs():
+            tok = os.path.join(d, "tokenizer")
+            if os.path.isfile(os.path.join(tok, "tokenizer.json")):
+                return tok
+        return None
+
+    # ---------- health ----------
+    @classmethod
+    def health(cls, timeout=1.5):
+        url = f"http://{QWEN4S_HOST}:{QWEN4S_PORT}/v1/models"
+        try:
+            status, body = _blocking_get_json(url, timeout=timeout)
+            data = json.loads(body)
+            cls._model_ids = [m.get("id", "?") for m in data.get("data", [])]
+            return {"ok": True, "models": cls._model_ids}
+        except Exception as e:
+            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+    @classmethod
+    def models(cls):
+        h = cls.health(timeout=1.0)
+        return h.get("models") or cls._model_ids
+
+    @classmethod
+    def base_url(cls):
+        return QWEN4S_BASE_URL
+
+    # ---------- run config ----------
+    @classmethod
+    def _lib_dirs(cls, control, engine):
+        dirs = [os.path.dirname(engine)]
+        for rel in ("cuda/bin", "cuda/x64", "lib", "runtime"):
+            p = os.path.join(os.path.dirname(engine), rel)
+            if os.path.isdir(p):
+                dirs.append(p)
+        if control:
+            for rel in (r"python\Lib\site-packages\nvidia\cu13\bin\x86_64", "lib"):
+                p = os.path.join(control, rel)
+                if os.path.isdir(p):
+                    dirs.append(p)
+        return dirs
+
+    @classmethod
+    def build_config(cls, pack_dir, tier, ple_path, ctx, use_mtp=True, use_loop=False, gpu=0):
+        """按 Strata 的 run config 规范拼一份（serve/server.py --config 读它）。"""
+        info = cls.pack_info(pack_dir)
+        control = cls.find_control()
+        engine = cls.find_engine(control)
+        if not engine:
+            return None, "找不到 strata-q4-lite.exe（需要 Strata 0.2.26+ 的 q4_lite 组件）"
+        tokenizer = info.get("tokenizer") or cls.find_tokenizer_fallback()
+        if not tokenizer:
+            return None, "pack 目录里没有 tokenizer/（Qwen4 的 tokenizer.json 等 4 个文件）"
+        args = ["--model", info["tiers"][tier],
+                "--ple-gguf", ple_path,
+                "--max-ctx", str(int(ctx)),
+                "--device", str(int(gpu))]
+        if info.get("vision"):
+            args += ["--vision", info["vision"]]
+        cfg = {
+            "exe": engine,
+            "args": args,
+            "cwd": os.path.dirname(engine),
+            "tokenizer": tokenizer,
+            "model_name": f"qwen4-35b-a3b-{tier.lower()}",
+            "log": os.path.join(_PLUGIN_DIR, "strata-q4-engine.log").replace("\\", "/"),
+            "lib_dirs": cls._lib_dirs(control, engine),
+            "port": QWEN4S_PORT,
+            "backend": "cuda",
+            "fit_max_tokens": True,
+        }
+        if use_mtp and info.get("mtp"):
+            cfg["qwen4_mtp"] = info["mtp"]
+            cfg["qwen4_mtp_mode"] = "auto"
+        if use_loop and info.get("loop"):
+            cfg["qwen4_loop"] = info["loop"]
+        return cfg, None
+
+    # ---------- ensure running ----------
+    @classmethod
+    def ensure_running(cls, wait_timeout=1200.0, poll_interval=2.0, model_label=None,
+                       tier="Auto", ple="Auto", ctx=None, use_mtp=True, use_loop=False, gpu=0):
+        try:
+            want_ctx = int(ctx) if ctx and int(ctx) >= 512 else QWEN4S_DEFAULT_CTX
+        except (TypeError, ValueError):
+            want_ctx = QWEN4S_DEFAULT_CTX
+        want_ctx = max(2048, min(want_ctx, QWEN4S_MAX_CTX))
+
+        pack = cls.resolve_pack(model_label)
+        info = cls.pack_info(pack)
+        chosen = cls.pick_tier(info, tier)
+        ple_key, ple_path = cls.pick_ple(info, ple)
+        key = f"{pack}|{chosen}|{ple_key}|{bool(use_mtp)}|{bool(use_loop)}|{want_ctx}"
+
+        _h = cls.health(timeout=1.2)
+        if cls._proc is None and _h.get("ok") and _h.get("models") and cls._active_key in (None, key):
+            if not cls._adopted:
+                cls._adopted = True
+                cls._active_key = key
+                print(f"[BSAI-LLM-Strata] 复用已在运行的 Qwen4 Strata 服务 @{QWEN4S_PORT}"
+                      f"（非本进程启动；本进程停止时不会杀它）")
+            return True, "already_running (external)"
+        if (cls._proc is not None and cls._proc.poll() is None
+                and cls._active_key == key and _h.get("ok") and _h.get("models")):
+            return True, f"already_running ({chosen})"
+
+        with cls._lock:
+            _h2 = cls.health(timeout=1.2)
+            if (cls._proc is not None and cls._proc.poll() is None
+                    and cls._active_key == key and _h2.get("ok") and _h2.get("models")):
+                return True, f"already_running ({chosen})"
+
+            if not pack:
+                return False, (f"没找到 Qwen4-35B-A3B 的 .strata 模型。请把 "
+                               f"Compact/Balanced/Ultra.strata + PLE 表放到 "
+                               f"models/LLM/{QWEN4S_DIRNAME}/ 下。")
+            if not chosen:
+                extra = ""
+                if info.get("downloading"):
+                    extra = "（还在下载：" + ", ".join(info["downloading"][:5]) + "）"
+                return False, ("这个 pack 里还没有可用的 .strata 档位" + extra)
+            if not ple_path:
+                extra = ""
+                if info.get("downloading"):
+                    extra = "（还在下载：" + ", ".join(info["downloading"][:5]) + "）"
+                return False, "缺少 PLE 表（PLE-Q4.gguf 或 PLE-Q8_0.gguf）" + extra
+            control = cls.find_control()
+            if not control:
+                return False, ("找不到 Strata Control（需要 0.2.28 的 strata-control 包，"
+                               "serve/server.py 里要认得 q4s）。设 BSAI_QWEN4S_CONTROL 指过去。")
+            cfg, err = cls.build_config(pack, chosen, ple_path, want_ctx, use_mtp, use_loop, gpu)
+            if err:
+                return False, err
+
+            cfg_path = os.path.join(_PLUGIN_DIR, f"strata-q4-run-{QWEN4S_PORT}.json")
+            try:
+                with open(cfg_path, "w", encoding="utf-8") as fh:
+                    json.dump(cfg, fh, ensure_ascii=False, indent=2)
+            except OSError as e:
+                return False, f"写 run config 失败: {type(e).__name__}: {e}"
+
+            if cls._proc is not None and cls._proc.poll() is None:
+                print(f"[BSAI-LLM-Strata] Qwen4 Strata 切换: {cls._active_key} -> {key}")
+                cls._stop()
+                time.sleep(2)
+
+            py = os.path.join(control, "python", "python.exe")
+            if not os.path.isfile(py):
+                py = sys.executable
+            server_py = os.path.join(control, "serve", "server.py")
+            env = os.environ.copy()
+            path_parts = list(cfg.get("lib_dirs") or []) + [env.get("PATH", "")]
+            env["PATH"] = os.pathsep.join([p for p in path_parts if p])
+            env.setdefault("STRATA_ARENA_PIN_GIB", "auto")
+            env.setdefault("STRATA_PIN_BY_NEED", "1")
+            env.setdefault("STRATA_PCIE_MIN1", "1")
+            env.setdefault("STRATA_COMPONENTS_DIR", os.path.join(_PLUGIN_DIR, "engines"))
+            log_path = os.path.join(_PLUGIN_DIR, "strata-q4-startup.log")
+            try:
+                with open(log_path, "a", encoding="utf-8") as lf:
+                    lf.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} BSAI Qwen4-Strata start "
+                             f"@{QWEN4S_PORT} tier={chosen} ple={ple_key} ctx={want_ctx} "
+                             f"mtp={bool(use_mtp and info.get('mtp'))} loop={bool(use_loop and info.get('loop'))} ---\n")
+                    cls._proc = subprocess.Popen([py, server_py, "--engine", "strata",
+                                                  "--config", cfg_path,
+                                                  "--port", str(QWEN4S_PORT)],
+                                                 cwd=control, env=env,
+                                                 stdout=lf, stderr=subprocess.STDOUT)
+            except Exception as e:
+                return False, f"启动 Strata Control 失败: {type(e).__name__}: {e}"
+
+            cls._active_key = key
+            deadline = time.time() + wait_timeout
+            while time.time() < deadline:
+                time.sleep(poll_interval)
+                h = cls.health(timeout=3.0)
+                if h.get("ok") and h.get("models"):
+                    print(f"[BSAI-LLM-Strata] Qwen4 Strata 就绪 @{QWEN4S_PORT}: {h.get('models')} "
+                          f"({chosen}/{ple_key}, ctx={want_ctx})")
+                    return True, f"started_and_ready @{QWEN4S_PORT}"
+                if cls._proc.poll() is not None:
+                    tail = []
+                    for lp in (log_path, cfg.get("log")):
+                        try:
+                            tail += open(lp, encoding="utf-8", errors="replace").read().splitlines()[-12:]
+                        except Exception:
+                            pass
+                    return False, ("Strata Control 进程退出了。日志尾部：\n" + "\n".join(tail)
+                                   + "\n（常见原因：引擎版本低于 0.1.74 / 显存不够 / pack 或 PLE 还在下载）")
+            return False, (f"等待 Qwen4 Strata 启动超时（{wait_timeout:.0f}s）。"
+                           f"看 strata-q4-startup.log 与 strata-q4-engine.log。")
+
+    @classmethod
+    def _stop(cls, timeout=20.0):
+        if cls._adopted:
+            print(f"[BSAI-LLM-Strata] Qwen4 Strata 服务由其他进程持有，只释放引用、不终止 @{QWEN4S_PORT}")
+            cls._adopted = False
+            cls._proc = None
+            cls._active_key = None
+            return
+        proc = cls._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(timeout)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+            if proc.poll() is None:
+                try:
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                                   capture_output=True, timeout=10)
+                except Exception:
+                    pass
+        cls._proc = None
+        cls._active_key = None
+
+    @classmethod
+    def stop(cls):
+        cls._stop()
+        return {"ok": True}
+
+    # ---------- HTTP call ----------
+    @staticmethod
+    def chat(messages, model=None, max_tokens=4096, temperature=0.7, timeout=1200,
+             enable_thinking=False):
+        """POST /v1/chat/completions（Strata Control 的 OpenAI 兼容口）。"""
+        if not model:
+            mids = StrataQ4Manager.models()
+            model = mids[0] if mids else QWEN4S_DEFAULT_ALIAS
+        url = f"{QWEN4S_BASE_URL}/chat/completions"
+        payload = {
+            "model": model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "stream": False,
+        }
+        if not enable_thinking:
+            # Strata 的 Qwen4 模板：reasoning_effort=none 才是真关思考
+            payload["reasoning_effort"] = "none"
+        body = json.dumps(payload).encode("utf-8")
+        status, raw = _blocking_post_json(url, body, timeout=timeout)
+        if status >= 400 and not enable_thinking:
+            # 老一点的 Control 不认 reasoning_effort：去掉重试一次
+            payload.pop("reasoning_effort", None)
+            body = json.dumps(payload).encode("utf-8")
+            status, raw = _blocking_post_json(url, body, timeout=timeout)
+        if status >= 400:
+            raise RuntimeError(f"Qwen4-Strata HTTP {status}: {raw[:300]}")
+        return json.loads(raw)
+
+
+# ---------------------------------------------------------------------------
 # DeepSeek-V4.1-Flash: the fifth local LLM engine option (Strata-based).
 #
 # DeepSeek-V4.1-Flash-1017 GGUF 不支持 llama.cpp，但 Strata 引擎原生支持
@@ -3173,8 +4178,509 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "BSAI_LLM_PromptEnhance": "BSAI LLM Prompt Enhance (Strata)",
 }
 
+# ---------------------------------------------------------------------------
+# Basalt 0.7.x — Blackwell-only (sm_120) 引擎，Strata 的 fork
+#
+#   - 只认 .basalt 打包（HF 上的 jesdga/*-Basalt 仓库），不读 .gguf / .strata；
+#   - 自己一套二进制：engines/basalt-0.7.1/bin/basalt.exe + serve/server.py，
+#     启动 `basalt.exe serve --config x.json --python <venv python>`；
+#   - 端口 8087（避开 8080 Strata / 8081 管理器 / 8082 Flint / 8083 DeepSeek /
+#     8084 Qwen4 GGUF / 8085 Nemotron / 8086 Qwen4 .strata）；
+#   - 配置是 version 2 结构：models[{model,alias,kv,gpu}] + engine{} + server{}。
+#
+# 与 Strata 的关系：同一个作者谱系（Basalt fork 自 Strata），但模型包、引擎、
+# 配置格式都不通用，所以这里单独一个 manager，和 StrataQ4Manager 并列。
+# ---------------------------------------------------------------------------
+BASALT_HOST = "127.0.0.1"
+BASALT_PORT = int(os.environ.get("BSAI_BASALT_PORT", "8087"))
+# 引擎自己跑在 8088，8087 留给 BSAI 工作台代理（basalt_ui_proxy.py）：
+# 浏览器要看到的是 BSAI 那套皮肤，不是 basalt 自带的监控面板。
+BASALT_ENGINE_PORT = int(os.environ.get("BSAI_BASALT_ENGINE_PORT", str(BASALT_PORT + 1)))
+BASALT_BASE_URL = f"http://{BASALT_HOST}:{BASALT_PORT}/v1"
+BASALT_ENGINE_URL = f"http://{BASALT_HOST}:{BASALT_ENGINE_PORT}/v1"
+BASALT_LLM_DIR = os.path.join(folder_paths.models_dir, "LLM")
+BASALT_ENGINE_ENV = "BSAI_BASALT_ENGINE"
+BASALT_DEFAULT_CTX = 16384
+BASALT_MAX_CTX = 262144
+BASALT_DEFAULT_ALIAS = "basalt-local"
+
+# 文件名关键字 → (家族 id, 默认别名, 建议 KV 类型)
+_BASALT_FAMILIES = (
+    ("qwen4", "qwen4-35b-a3b", "int8"),
+    ("qwen3.8-fn", "qwen3.8-flash-next", "int8"),
+    ("qwen3.8-flash-next", "qwen3.8-flash-next", "int8"),
+    ("qwen3.6", "qwen3.6-35b-a3b", "int8"),
+    ("qwen3.8-27b", "qwen3.8-27b", "int8"),
+    ("gemma", "gemma-4", "fp16"),
+    ("deepseek", "deepseek-v4.1-flash", "fp8"),
+    ("inkling", "inkling-2-mini", "int8"),
+    ("hy4", "hy4-flash", "fp16"),
+    ("ernie", "ernie-5.5-flash", "fp8"),
+    ("glm", "glm-5.3-flash", "fp16"),
+)
+
+
+def clear_orphan_engines(wait=True, need_free_mib=12000, timeout=90):
+    """清掉没人管的 Strata 引擎残骸，并等显存真正回收。
+
+    切模型时管理器只按端口杀进程，strata.exe / strata-vision.exe 有时会变成孤儿：
+    端口已经没了，但显存还被它们攥着（实测能占 19 GB）。下一个引擎再要 16 GB 时
+    就会 alloc 失败 —— 表现为「点了模型没反应」或
+    「the KV pool's 0 MiB do not hold one conversation」。
+    """
+    import subprocess as _sp
+    names = ("strata.exe", "strata-vision.exe")
+    killed = 0
+    try:
+        out = _sp.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True,
+                      text=True, timeout=20).stdout
+    except Exception:
+        out = ""
+    for line in out.splitlines():
+        parts = [p.strip('"') for p in line.split('","')]
+        if len(parts) < 2 or parts[0].lower() not in names:
+            continue
+        try:
+            _sp.run(["taskkill", "/F", "/T", "/PID", parts[1]], capture_output=True, timeout=15)
+            killed += 1
+        except Exception:
+            pass
+    if killed:
+        print(f"[strata] cleared {killed} orphan engine process(es) holding VRAM")
+    if not wait:
+        return killed
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            q = _sp.run(["nvidia-smi", "--query-gpu=memory.used,memory.total",
+                         "--format=csv,noheader,nounits"],
+                        capture_output=True, text=True, timeout=10).stdout.strip()
+            used, total = [int(x) for x in q.splitlines()[0].split(",")]
+        except Exception:
+            return killed
+        if total - used >= need_free_mib:
+            return killed
+        time.sleep(4)
+    print("[strata] VRAM still tight after waiting, starting anyway")
+    return killed
+
+
+class BasaltManager:
+    """Basalt（Blackwell 专属）引擎：找引擎 / 找 .basalt 包 / 写 config / 起服务。"""
+
+    _lock = threading.Lock()
+    _proc = None
+    _proxy_proc = None
+    _active_key = None
+    _model_ids = []
+
+    # ---------- discovery ----------
+    @classmethod
+    def engines_dir(cls):
+        return os.path.join(_PLUGIN_DIR, "engines")
+
+    @classmethod
+    def engine_root(cls):
+        env = os.environ.get(BASALT_ENGINE_ENV, "").strip()
+        if env:
+            return _bsai_engine_dir(env) if os.path.isdir(env) else env
+        base = cls.engines_dir()
+        if not os.path.isdir(base):
+            return None
+        cands = [d for d in os.listdir(base)
+                 if d.lower().startswith("basalt-") and os.path.isdir(os.path.join(base, d))]
+        if not cands:
+            return None
+
+        def _ver(name):
+            out = []
+            for part in name.split("-", 1)[-1].split("."):
+                out.append(int(part) if part.isdigit() else 0)
+            return out
+        cands.sort(key=_ver, reverse=True)
+        return os.path.join(base, cands[0])
+
+    @classmethod
+    def engine_exe(cls):
+        root = cls.engine_root()
+        if not root:
+            return None
+        for rel in (os.path.join("bin", "basalt.exe"), os.path.join("bin", "basalt")):
+            p = os.path.join(root, rel)
+            if os.path.isfile(p):
+                return p
+        return None
+
+    @classmethod
+    def find_engine(cls):
+        return cls.engine_exe()
+
+    @classmethod
+    def server_py(cls):
+        root = cls.engine_root()
+        if not root:
+            return None
+        p = os.path.join(root, "serve", "server.py")
+        return p if os.path.isfile(p) else None
+
+    @classmethod
+    def python(cls):
+        """Basalt 的 HTTP 服务端是 Python 3.12+，用引擎自带的 venv。"""
+        root = cls.engine_root()
+        if root:
+            for rel in (os.path.join("python", "Scripts", "python.exe"),
+                        os.path.join("python", "python.exe"),
+                        os.path.join("python", "bin", "python")):
+                p = os.path.join(root, rel)
+                if os.path.isfile(p):
+                    return p
+        return sys.executable
+
+    @classmethod
+    def version(cls):
+        exe = cls.engine_exe()
+        if not exe:
+            return None
+        try:
+            out = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=20)
+            txt = (out.stdout or out.stderr or "").strip().splitlines()
+            return txt[-1].strip() if txt else None
+        except Exception:
+            return None
+
+    @classmethod
+    def list_packs(cls):
+        """models/LLM 下所有 *.basalt，返回 [(相对路径用 / 分隔, 绝对路径)]。"""
+        out = []
+        if not os.path.isdir(BASALT_LLM_DIR):
+            return out
+        for root, _dirs, files in os.walk(BASALT_LLM_DIR):
+            for f in sorted(files):
+                low = f.lower()
+                if not low.endswith(".basalt") or low.endswith(".qkdownloading"):
+                    continue
+                abs_p = os.path.join(root, f)
+                rel = os.path.relpath(abs_p, BASALT_LLM_DIR).replace("\\", "/")
+                out.append((rel, abs_p))
+        return out
+
+    @classmethod
+    def resolve_pack(cls, label=None):
+        packs = cls.list_packs()
+        if not packs:
+            return None
+        if not label or str(label).startswith("(Auto"):
+            return packs[0][1]
+        s = str(label).replace("\\", "/")
+        for rel, abs_p in packs:
+            if s in (rel, abs_p, os.path.basename(abs_p)):
+                return abs_p
+        cand = os.path.join(BASALT_LLM_DIR, s.replace("/", os.sep))
+        if os.path.isfile(cand):
+            return cand
+        return packs[0][1]
+
+    @classmethod
+    def family_of(cls, pack_path):
+        name = os.path.basename(str(pack_path or "")).lower()
+        for key, alias, kv in _BASALT_FAMILIES:
+            if key in name:
+                return alias, kv
+        return BASALT_DEFAULT_ALIAS, ""
+
+    @classmethod
+    def support_matrix(cls):
+        """本机哪些家族已经有 .basalt 包 -> [(家族别名, 相对路径)]。"""
+        seen = []
+        for rel, abs_p in cls.list_packs():
+            alias, _kv = cls.family_of(abs_p)
+            seen.append((alias, rel))
+        return seen
+
+    # ---------- health ----------
+    @classmethod
+    def health(cls, timeout=1.5):
+        url = f"{BASALT_BASE_URL}/models"
+        try:
+            status, body = _blocking_get_json(url, timeout=timeout)
+            data = json.loads(body)
+            cls._model_ids = [m.get("id", "?") for m in data.get("data", [])]
+            return {"ok": True, "models": cls._model_ids}
+        except Exception as e:
+            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+    @classmethod
+    def models(cls):
+        h = cls.health(timeout=1.0)
+        return h.get("models") or cls._model_ids
+
+    @classmethod
+    def base_url(cls):
+        return BASALT_BASE_URL
+
+    # ---------- run config ----------
+    @classmethod
+    def build_config(cls, pack_path, ctx, kv="Auto", gpu=0, alias=None):
+        if not pack_path or not os.path.isfile(pack_path):
+            return None, f".basalt 包不存在: {pack_path}"
+        fam_alias, fam_kv = cls.family_of(pack_path)
+        entry = {"model": pack_path, "alias": alias or fam_alias, "gpu": str(gpu)}
+        kv_val = (kv or "Auto")
+        if kv_val and str(kv_val).lower() != "auto":
+            entry["kv"] = str(kv_val)
+        elif fam_kv:
+            entry["kv"] = fam_kv
+        cfg = {
+            "version": 2,
+            "models": [entry],
+            "engine": {
+                "max-context": int(ctx),
+                "expert-cache": "auto",
+                # 700 MiB 的保留在 24 GB 卡上会把 KV 池挤到 751 MiB，
+                # 16K 上下文需要 938 MiB 而直接拒载；降到 256 MiB 让 KV 池够用
+                "vram-reserve-mib": 256,
+                # 默认会按模型上限开 64 个 slot、每个都能吃满 16384 ctx，
+                # KV 池要 2466 MiB；别的引擎占着显存时直接拒载。
+                # 限到 2 个并发后只需 ~77 MiB，显存紧张也能起来。
+                "max-running": 2,
+                "fit-max-tokens": True,
+            },
+            "server": {"host": BASALT_HOST, "port": int(BASALT_ENGINE_PORT)},
+        }
+        return cfg, None
+
+    # ---------- process control ----------
+    @staticmethod
+    def _kill_port(port):
+        try:
+            out = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True,
+                                 text=True, timeout=20).stdout
+        except Exception:
+            return
+        pids = set()
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 5 and parts[1].endswith(f":{port}") and parts[3].upper() == "LISTENING":
+                pids.add(parts[4])
+        for pid in pids:
+            try:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", pid],
+                               capture_output=True, timeout=15)
+            except Exception:
+                pass
+
+    @classmethod
+    def ensure_running(cls, wait_timeout=1800.0, poll_interval=3.0, model_label=None,
+                       ctx=None, kv="Auto", gpu=0, vision=False):
+        # 先把上一轮切走时留下的 Strata 引擎残骸（strata.exe / strata-vision.exe）
+        # 清掉并等显存真正回收：WDDM 下它们退出后显存要几十秒才释放，
+        # 不清就会出现 "the KV pool's 0 MiB do not hold one conversation" 或引擎直接不起。
+        clear_orphan_engines()
+        try:
+            want_ctx = int(ctx) if ctx and int(ctx) >= 512 else BASALT_DEFAULT_CTX
+        except (TypeError, ValueError):
+            want_ctx = BASALT_DEFAULT_CTX
+        want_ctx = max(2048, min(want_ctx, BASALT_MAX_CTX))
+
+        pack = cls.resolve_pack(model_label)
+        key = f"{pack}|{want_ctx}|{kv}|{bool(vision)}"
+        mock = os.environ.get("BSAI_BASALT_MOCK", "") == "1"
+
+        _h = cls.health(timeout=1.2)
+        if (cls._proc is not None and cls._proc.poll() is None
+                and cls._active_key == key and _h.get("ok") and _h.get("models")):
+            return True, f"already_running ({os.path.basename(pack or "mock")})"
+        if cls._proc is None and _h.get("ok") and _h.get("models"):
+            cls._active_key = key
+            return True, "already_running (external)"
+
+        with cls._lock:
+            if not pack and not mock:
+                return False, ("没有找到 .basalt 模型包。Basalt 只吃自有 .basalt 格式（不是 .gguf / .strata），"
+                               "从 https://huggingface.co/jesdga 下对应 -Basalt 仓库，放进 "
+                               "ComfyUI/models/LLM/<任意子目录>/ 即可。")
+            exe = cls.engine_exe()
+            if not exe:
+                return False, ("找不到 basalt 引擎。需要 engines/basalt-<版本>/bin/basalt.exe"
+                               "（或设 BSAI_BASALT_ENGINE 指向解包目录）。")
+            if mock:
+                cfg = {"version": 2,
+                       "models": [{"model": "mock.basalt", "alias": "mock"}],
+                       "engine": {"max-context": want_ctx},
+                       "server": {"host": BASALT_HOST, "port": int(BASALT_ENGINE_PORT)}}
+            else:
+                cfg, err = cls.build_config(pack, want_ctx, kv, gpu)
+                if err:
+                    return False, err
+            cfg_path = os.path.join(_PLUGIN_DIR, f"basalt-run-{BASALT_PORT}.json")
+            try:
+                with open(cfg_path, "w", encoding="utf-8") as fh:
+                    json.dump(cfg, fh, ensure_ascii=False, indent=2)
+            except OSError as e:
+                return False, f"写 basalt config 失败: {type(e).__name__}: {e}"
+
+            if cls._proc is not None and cls._proc.poll() is None:
+                print(f"[BSAI-LLM-Strata] Basalt 切换: {cls._active_key} -> {key}")
+                cls._stop()
+                time.sleep(2)
+            else:
+                # 端口上可能躺着上一次会话留下的 orphan
+                cls._kill_port(BASALT_PORT)
+                cls._kill_port(BASALT_ENGINE_PORT)
+
+            root = cls.engine_root()
+            args = [exe, "serve", "--config", cfg_path, "--python", cls.python()]
+            if vision:
+                # --vision 需要一个值：off / dynamic / cpu / GPU 序号。
+                # True 时用 dynamic（按需加载编码器，平时不吃显存）
+                args += ["--vision", vision if isinstance(vision, str) else "dynamic"]
+            if mock:
+                args.append("--mock-engine")
+            log_path = os.path.join(_PLUGIN_DIR, "basalt-startup.log")
+            try:
+                with open(log_path, "a", encoding="utf-8") as lf:
+                    lf.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} BSAI Basalt start "
+                             f"@{BASALT_PORT} pack={os.path.basename(pack or "mock")} ctx={want_ctx} "
+                             f"kv={kv} vision={bool(vision)} ---\n")
+                    cls._proc = subprocess.Popen(args, cwd=root, stdout=lf,
+                                                 stderr=subprocess.STDOUT)
+            except Exception as e:
+                return False, f"启动 basalt 失败: {type(e).__name__}: {e}"
+
+            cls._active_key = key
+            deadline = time.time() + wait_timeout
+            engine_ready = False
+            while time.time() < deadline:
+                time.sleep(poll_interval)
+                h = cls._health_at(BASALT_ENGINE_PORT, timeout=3.0)
+                if h.get("ok") and h.get("models"):
+                    engine_ready = True
+                    break
+                if cls._proc.poll() is not None:
+                    try:
+                        tail = open(log_path, encoding="utf-8", errors="replace").read().splitlines()[-15:]
+                    except Exception:
+                        tail = []
+                    return False, ("basalt 进程退出了。日志尾部：\n" + "\n".join(tail)
+                                   + "\n（常见原因：显卡不是 Blackwell sm_120 / venv 缺依赖 / 包不完整）")
+            if not engine_ready:
+                return False, (f"等待 Basalt 启动超时（{wait_timeout:.0f}s），看 basalt-startup.log。")
+
+            # 引擎就绪：再把 BSAI 工作台代理挂到 8087 上（浏览器看到的是 BSAI 皮肤）
+            if not cls._start_ui_proxy():
+                return False, "basalt 引擎已就绪，但 BSAI 工作台代理没起来（看 basalt-ui.log）"
+            deadline2 = time.time() + 60
+            while time.time() < deadline2:
+                time.sleep(1.0)
+                if cls.health(timeout=3.0).get("ok"):
+                    print(f"[BSAI-LLM-Strata] Basalt 就绪 @{BASALT_PORT}（BSAI 工作台页）: "
+                          f"{cls._model_ids} ({os.path.basename(pack or 'mock')}, ctx={want_ctx})")
+                    return True, f"started_and_ready @{BASALT_PORT}"
+            return False, "BSAI 工作台代理 60 s 内没就绪（看 basalt-ui.log）"
+
+    # ---------- helpers ----------
+    @classmethod
+    def _health_at(cls, port, timeout=1.5):
+        try:
+            _status, body = _blocking_get_json(f"http://{BASALT_HOST}:{port}/v1/models",
+                                               timeout=timeout)
+            data = json.loads(body)
+            return {"ok": True, "models": [m.get("id", "?") for m in data.get("data", [])]}
+        except Exception as e:
+            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+    @classmethod
+    def _start_ui_proxy(cls):
+        """8087 上挂 BSAI 工作台静态页 + /v1 反代到引擎（8088）。"""
+        if cls._proxy_proc is not None and cls._proxy_proc.poll() is None:
+            return True
+        script = os.path.join(_PLUGIN_DIR, "basalt_ui_proxy.py")
+        if not os.path.isfile(script):
+            print(f"[BSAI-LLM-Strata] 缺 {script}，8087 只能直连引擎原生页面")
+            return False
+        env = os.environ.copy()
+        env["BSAI_BASALT_ENGINE_PORT"] = str(BASALT_ENGINE_PORT)
+        env["BSAI_BASALT_UI_PORT"] = str(BASALT_PORT)
+        env["BSAI_BASALT_WEB"] = os.path.join(_PLUGIN_DIR, "Strata", "serve", "web")
+        logf = os.path.join(_PLUGIN_DIR, "basalt-ui.log")
+        try:
+            with open(logf, "a", encoding="utf-8") as lf:
+                lf.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} BSAI basalt-ui @{BASALT_PORT} "
+                         f"-> engine @{BASALT_ENGINE_PORT} ---\n")
+                cls._proxy_proc = subprocess.Popen([cls.python(), script], cwd=_PLUGIN_DIR,
+                                                   env=env, stdout=lf, stderr=subprocess.STDOUT)
+            return True
+        except Exception as e:
+            print(f"[BSAI-LLM-Strata] 启动 basalt-ui 失败: {type(e).__name__}: {e}")
+            return False
+
+    @classmethod
+    def _stop(cls, timeout=20.0):
+        proc = cls._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(timeout)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+            if proc.poll() is None:
+                try:
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                                   capture_output=True, timeout=15)
+                except Exception:
+                    pass
+        cls._proc = None
+        cls._active_key = None
+        proxy = cls._proxy_proc
+        if proxy is not None and proxy.poll() is None:
+            try:
+                proxy.terminate()
+                proxy.wait(8)
+            except Exception:
+                pass
+        cls._proxy_proc = None
+        cls._kill_port(BASALT_PORT)
+        cls._kill_port(BASALT_ENGINE_PORT)
+
+    @classmethod
+    def stop(cls):
+        cls._stop()
+        return {"ok": True}
+
+    # ---------- HTTP call ----------
+    @staticmethod
+    def chat(messages, model=None, max_tokens=4096, temperature=0.7, timeout=1800,
+             enable_thinking=False):
+        if not model:
+            mids = BasaltManager.models()
+            model = mids[0] if mids else BASALT_DEFAULT_ALIAS
+        url = f"{BASALT_BASE_URL}/chat/completions"
+        payload = {
+            "model": model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "stream": False,
+        }
+        if not enable_thinking:
+            payload["reasoning_effort"] = "none"
+        body = json.dumps(payload).encode("utf-8")
+        status, raw = _blocking_post_json(url, body, timeout=timeout)
+        if status >= 400 and not enable_thinking and "reasoning_effort" in raw:
+            payload.pop("reasoning_effort", None)
+            status, raw = _blocking_post_json(url, json.dumps(payload).encode("utf-8"),
+                                              timeout=timeout)
+        if status >= 400:
+            raise RuntimeError(f"Basalt HTTP {status}: {raw[:300]}")
+        return json.loads(raw)
+
+
 __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "StrataManager",
            "NInferManager", "NemotronManager", "FlintManager", "DeepSeekManager",
+           "StrataQ4Manager", "BasaltManager",
            "setup_web_routes",
            "DEFAULT_STRATA_BASE_URL", "DEFAULT_STRATA_MODEL", "NINFER_BASE_URL",
            "NINFER_PORT", "NEMOTRON_BASE_URL", "NEMOTRON_PORT",

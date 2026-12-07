@@ -101,6 +101,17 @@ let health = {model: "strata", images: false, max_context: 0};
 async function loadHealth() {
   try {
     health = await (await fetch("health")).json();
+    // llama-server（8084）的 /health 只回 {"status":"ok"}，没有 images 字段：
+    // 这时读启动时写下的 bsai-capabilities.json，才知道有没有挂 --mmproj 视觉塔
+    if (typeof health.images !== "boolean") {
+      try {
+        const cap = await (await fetch("bsai-capabilities.json", {cache: "no-store"})).json();
+        if (typeof cap.images === "boolean") {
+          health.images = cap.images;
+          if (!health.model && cap.model) health.model = cap.model;
+        }
+      } catch (e) { health.images = false; }
+    }
     $("attach-btn").title = health.images ? "Attach a text file, picture, or video (or drop it here)"
                                           : "Attach a text file or video (or drop it here)";
     $("chat-empty-sub").textContent = `${health.model} runs on this PC. Nothing leaves it.`;
@@ -568,6 +579,7 @@ let busy = null;                      // {controller, msg}
 
 function saveChat() {
   store.set("chat", messages.map((m) => ({...m, images: (m.images || []).map((i) => ({name: i.name})),
+                                           videos: (m.videos || []).map((v) => ({name: v.name})),
                                            files: (m.files || []).map((f) => ({name: f.name}))})));
 }
 function timeStr(t) { return new Date(t).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"}); }
@@ -589,14 +601,39 @@ function msgEl(m, i) {
       }
       el.appendChild(wrap);
     }
+    if (m.videos && m.videos.length) {
+      const wrap = document.createElement("div");
+      wrap.className = "msg-images";
+      for (const v of m.videos) {
+        const c = document.createElement("span");
+        c.className = "chip";
+        c.innerHTML = icon("attach", "st-icon st-icon--sm");
+        c.append(v.name || "video");
+        if (v.url) { c.style.cursor = "zoom-in"; c.title = "Click to play"; c.onclick = () => openMedia(v.url, v.name, "video"); }
+        wrap.appendChild(c);
+      }
+      el.appendChild(wrap);
+    }
     if (m.images && m.images.length) {
       const wrap = document.createElement("div");
       wrap.className = "msg-images";
       for (const im of m.images) {
-        if (im.url) { const img = document.createElement("img"); img.src = im.url; img.alt = im.name || "image"; wrap.appendChild(img); }
-        else { const c = document.createElement("span"); c.className = "chip"; c.innerHTML = icon("image", "st-icon st-icon--sm"); c.append(im.name || "image"); wrap.appendChild(c); }
+        if (im.url) {
+          const img = document.createElement("img");
+          img.src = im.url; img.alt = im.name || "image";
+          img.style.cursor = "zoom-in"; img.title = "Click to open";
+          img.onclick = () => openMedia(im.url, im.name, "image");
+          wrap.appendChild(img);
+        } else { const c = document.createElement("span"); c.className = "chip"; c.innerHTML = icon("image", "st-icon st-icon--sm"); c.append(im.name || "image"); wrap.appendChild(c); }
       }
       el.appendChild(wrap);
+    }
+    if (m.notice) {
+      const nt = document.createElement("div");
+      nt.textContent = m.notice;
+      nt.style.cssText = "margin:6px 0;padding:8px 12px;border-radius:8px;font-size:13px;line-height:1.5;"
+        + "background:rgba(255,196,0,.12);border:1px solid rgba(255,196,0,.4);color:#f0c674;max-width:520px;margin-left:auto";
+      el.appendChild(nt);
     }
     const b = document.createElement("div");
     b.className = "st-bubble";
@@ -743,8 +780,13 @@ function apiMessages() {
 If the user needs the latest news, the newest technology, or anything from the past week, you may emit a single line: SEARCH: keywords (short keywords), and the system will run a Bing search and hand you the results to base your answer on. Never invent last-week information - when unsure, use SEARCH.`});
   for (const m of messages) {
     if (m.role === "user") {
-      const imgs = (m.images || []).filter((i) => i.url);
-      const text = userText(m);
+      const imgs = health.images ? (m.images || []).filter((i) => i.url) : [];
+      let text = userText(m);
+      // 纯文本引擎上挂过图：告诉模型"图没送到你这里"，免得它张口就说用户没上传
+      if (!health.images && (m.images || []).length) {
+        text += `\n\n[System note: the user attached ${m.images.length} image(s), but this engine is text only, so the images were NOT delivered to you. `
+          + `Do not claim the user sent no image; say plainly that you cannot see them unless a vision model is loaded.]`;
+      }
       out.push({role: "user", content: imgs.length ? [{type: "text", text},
         ...imgs.map((i) => ({type: "image_url", image_url: {url: i.url}}))] : text});
     } else if (!(busy && busy.msg === m)) {            // the answer being asked for now is not history yet
@@ -792,8 +834,17 @@ async function send(autoText, searchDepth = 0) {
   const auto = autoText != null;
   const text = (auto ? String(autoText) : $("input").value).trim();
   if ((!text && !attachments.length) || busy) return;
-  messages.push({role: "user", text, images: attachments.filter((a) => a.kind !== "file"),
-                 files: attachments.filter((a) => a.kind === "file"), time: Date.now()});
+  messages.push({role: "user", text,
+                 images: attachments.filter((a) => a.kind === "image"),
+                 videos: attachments.filter((a) => a.kind === "video"),
+                 files: attachments.filter((a) => a.kind === "file"),
+                 notice: (!health.images && attachments.some((a) => a.kind === "image"))
+                   ? `⚠️ 当前引擎（${health.model || "this model"}）是纯文本模型，不能接受图片输入：这张图只在这里显示，没有发送给模型。模型看不到图不是它说谎，是它真的没收到。`
+                   : "",
+                 time: Date.now()});
+  if (!health.images && attachments.some((a) => a.kind === "image")) {
+    toast("warn", "Picture not sent", "This model is text only, so only the text of your message went to the model.");
+  }
   attachments = [];
   if (!auto) {
     renderAttachments();
@@ -962,16 +1013,18 @@ function isTextFile(f) {
 function addFiles(files) {
   for (const f of files) {
     if (f.type.startsWith("image/")) {
-      if (!health.images) { toast("warn", "Pictures are off", "This model was set up for text only."); continue; }
+      // 纯文本模型也允许挂图（能预览、能点开放大），只是发请求时不带 image_url
+      if (!health.images) toast("info", "Preview only", "This model is text only: the picture is attached for viewing and will not be sent.");
       if (f.size > 20e6) { toast("warn", "Picture too large", `${f.name} is over 20 MB.`); continue; }
       const r = new FileReader();
       r.onload = () => { attachments.push({kind: "image", name: f.name || "pasted image", url: r.result}); renderAttachments(); };
       r.readAsDataURL(f);
       continue;
     }
-    // Video files: extract keyframes in browser using Canvas
+    // Video files: keep a playable handle for preview + extract keyframes in browser using Canvas
     if (f.type.startsWith("video/")) {
       if (f.size > 500e6) { toast("warn", "Video too large", `${f.name} is over 500 MB.`); continue; }
+      try { attachments.push({kind: "video", name: f.name, url: URL.createObjectURL(f)}); renderAttachments(); } catch (e) {}
       toast("info", "Processing video", `Extracting keyframes from ${f.name}...`);
       extractVideoFrames(f).then(result => {
         if (result.frames && result.frames.length) {
@@ -1197,6 +1250,38 @@ function userText(m) {
   const files = (m.files || []).filter((f) => f.text != null);
   return [m.text, ...files.map(fileBlock)].filter((s) => s).join("\n\n");
 }
+// ---------- media lightbox: 点缩略图/图片全屏查看（图片和视频都能放大播放）----------
+function closeMedia() {
+  const box = document.getElementById("bsai-media-lb");
+  if (box) { box.style.display = "none"; box.innerHTML = ""; }
+}
+function openMedia(url, name, kind) {
+  if (!url) return;
+  let box = document.getElementById("bsai-media-lb");
+  if (!box) {
+    box = document.createElement("div");
+    box.id = "bsai-media-lb";
+    box.style.cssText = "position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,.88);"
+      + "display:flex;align-items:center;justify-content:center;padding:24px;cursor:zoom-out";
+    box.addEventListener("click", (e) => { if (e.target === box) closeMedia(); });
+    document.body.appendChild(box);
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeMedia(); });
+  }
+  const isVideo = kind === "video" || /^data:video\//.test(url) || /^blob:/.test(url)
+    || /\.(mp4|webm|mov|mkv|avi|m4v)$/i.test(String(name || ""));
+  box.innerHTML = "";
+  const el = document.createElement(isVideo ? "video" : "img");
+  el.src = url;
+  el.style.cssText = "max-width:92vw;max-height:86vh;border-radius:10px;box-shadow:0 12px 48px rgba(0,0,0,.65)";
+  if (isVideo) { el.controls = true; el.autoplay = true; el.style.cursor = "default"; }
+  box.appendChild(el);
+  const bar = document.createElement("div");
+  bar.style.cssText = "position:absolute;bottom:16px;left:0;right:0;text-align:center;color:#9aa;font-size:13px";
+  bar.textContent = (name || "") + (isVideo ? "  (click the backdrop or press Esc to close)" : "  (click the backdrop or press Esc to close)");
+  box.appendChild(bar);
+  box.style.display = "flex";
+}
+
 function renderAttachments() {
   const box = $("attachments");
   box.hidden = !attachments.length;
@@ -1204,13 +1289,28 @@ function renderAttachments() {
   attachments.forEach((a, i) => {
     const c = document.createElement("span");
     c.className = "chip";
-    c.innerHTML = icon(a.kind === "file" ? "attach" : "image", "st-icon st-icon--sm");
-    c.append(a.name);
+    const isMedia = (a.kind === "image" || a.kind === "video") && a.url;
+    if (isMedia) {
+      const th = document.createElement(a.kind === "video" ? "video" : "img");
+      th.src = a.url;
+      th.className = "chip-thumb";
+      th.style.cssText = "width:34px;height:34px;object-fit:cover;border-radius:6px;margin-right:6px;vertical-align:middle;display:inline-block";
+      if (a.kind === "video") { th.muted = true; th.preload = "metadata"; th.style.background = "#000"; }
+      c.appendChild(th);
+      c.style.cursor = "zoom-in";
+      c.title = "Click to open";
+    } else {
+      const ic = document.createElement("span");
+      ic.innerHTML = icon("attach", "st-icon st-icon--sm");
+      c.appendChild(ic);
+    }
+    c.append(" " + a.name);
     const x = document.createElement("button");
     x.type = "button"; x.className = "st-btn st-btn--icon"; x.setAttribute("aria-label", "Remove");
     x.innerHTML = icon("trash");
-    x.onclick = () => { attachments.splice(i, 1); renderAttachments(); };
+    x.onclick = (e) => { e.stopPropagation(); attachments.splice(i, 1); renderAttachments(); };
     c.appendChild(x);
+    if (isMedia) c.onclick = (e) => { if (e.target.closest("button")) return; openMedia(a.url, a.name, a.kind); };
     box.appendChild(c);
   });
 }
@@ -1460,6 +1560,9 @@ const BS_MODELS = {
   "IQ3_S": "💎 IQ3_S best",
   "flint": "🔧 Flint 40B coding",
   "deepseek": "🧠 DeepSeek V4.1 reasoning",
+  "qwen4": "🧠 Qwen4-35B-A3B GGUF",
+  "qwen4s": "⚡ Qwen4-35B-A3B Strata",
+  "basalt": "🪨 Basalt (.basalt)",
 };
 
 // Global: load current running model from manager service

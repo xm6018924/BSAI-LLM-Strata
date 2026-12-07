@@ -7,6 +7,7 @@ import os
 import sys
 import json
 import time
+import mimetypes
 import subprocess
 import threading
 import http.server
@@ -16,36 +17,45 @@ from pathlib import Path
 
 # Config
 MANAGER_PORT = 8081
-STRATA_PORT = 8080   # BSAI Strata engine / BSAI web UI (restarted in place when switching models, port kept)
-FLINT_PORT = 8082    # Flint 40B standalone llama.cpp engine (runs beside Strata on its own port)
-DEEPSEEK_PORT = 8083 # DeepSeek V4.1 standalone strata-dsv41 engine (runs beside Strata on its own port)
+STRATA_PORT = 8080   # BSAI Strata 引擎 / BSAI 网页（切换模型时原地重启，保持占用）
+FLINT_PORT = 8082    # Flint 40B 独立 llama.cpp 引擎（与 Strata 并行，互不占用端口）
+DEEPSEEK_PORT = 8083 # DeepSeek V4.1 独立 strata-dsv41 引擎（与 Strata 并行，互不占用端口）
+QWEN4_PORT = 8084    # Qwen4-35B-A3B GGUF，llama.cpp（llama-server）
+QWEN4S_PORT = 8086   # Qwen4-35B-A3B .strata，strata-q4-lite 引擎（Strata Control 拉起）
+BASALT_PORT = 8087   # Basalt 0.7.x（Blackwell 专属），读自有 .basalt 包
 INSTALL_DIR = Path(__file__).parent
 PYTHON_EXE = sys.executable
+# BSAI 工作台静态页（与引擎 8080 同一套皮肤），由常驻管理器 8081 兜底托管，
+# 这样任何引擎没起来时，"返回 BSAI 工作台"都有页面可回。
+WEB_DIR = INSTALL_DIR / "serve" / "web"
 
 # Model options
 MODELS = {
-    "Q2_0": {"json": "strata-q2_0.json", "desc": "fastest"},
-    "IQ2_XS": {"json": "strata-iq2_xs.json", "desc": "better"},
-    "IQ3_XXS": {"json": "strata-iq3_xxs.json", "desc": "good"},
-    "IQ3_S": {"json": "strata-iq3_s.json", "desc": "best quality"},
-    "flint": {"json": None, "desc": "Flint 40B coding model"},
+    "Q2_0": {"json": "strata-q2_0.json", "desc": "最快 / fastest"},
+    "IQ2_XS": {"json": "strata-iq2_xs.json", "desc": "略好 / better"},
+    "IQ3_XXS": {"json": "strata-iq3_xxs.json", "desc": "更好 / good"},
+    "IQ3_S": {"json": "strata-iq3_s.json", "desc": "最好质量 / best quality"},
+    "flint": {"json": None, "desc": "Flint 40B 编程模型 / coding"},
     "deepseek": {"json": "strata-deepseek-v4.1-flash-ist-das-2.00bpw.json",
-                 "desc": "DeepSeek V4.1 reasoning"},
+                 "desc": "DeepSeek V4.1 推理 / reasoning"},
+    "qwen4": {"json": None, "desc": "Qwen4-35B-A3B GGUF（llama.cpp 8084）"},
+    "qwen4s": {"json": None, "desc": "Qwen4-35B-A3B .strata（strata-q4-lite 8086）"},
+    "basalt": {"json": None, "desc": "Basalt（.basalt 包 · Blackwell 8087）"},
 }
 
-# Flint 40B: standalone llama.cpp engine (not Strata), fixed port FLINT_PORT=8082, never touches 8080
+# Flint 40B: 独立 llama.cpp 引擎（非 Strata），固定端口 FLINT_PORT=8082，不占用 8080
 FLINT_MODEL_CANDIDATES = ("flint-UD-Q3_K_XL.gguf", "flint-UD-Q4_K_XL.gguf")
 FLINT_ALIAS = "Flint-40B"
 
 
 def _integration_root():
-    """Portable package root (next to the launcher exe) - resolved relatively so it works across drives."""
+    """整合包根（绘世启动器.exe 同级）——相对路径探测，跨盘符可移植。"""
     p = Path(__file__).resolve().parents[4]
     return p
 
 
 def _pick_engine_dir(base):
-    """BSAI-llama.cpp subfolder picked for the GPU compute capability / driver (CUDA 13 and CUDA 12.4 builds)."""
+    """BSAI-llama.cpp 按显卡算力/驱动选出的子目录（CUDA 13 / CUDA 12.4 双构建）。"""
     sel = base / "engine-selection.json"
     if not sel.is_file():
         return base
@@ -61,9 +71,13 @@ def _pick_engine_dir(base):
 
 
 def _find_llama_server():
-    """Look for a portable llama-server.exe under the package root (BSAI-llama.cpp first)."""
+    """在整合包根下寻找移植的 llama-server.exe（优先 BSAI-llama.cpp）。"""
     root = _integration_root()
-    for rel in ("BSAI-llama.cpp", "llama.cpp"):
+    # 本体也可能装在 custom_nodes 下（BSAI-llama.cpp 插件自带 llama-server.exe），
+    # 整合包根下没有就直接去插件目录找，否则 Flint 启动线程会抛 FileNotFoundError
+    for rel in ("BSAI-llama.cpp", "llama.cpp",
+                "ComfyUI/custom_nodes/BSAI-llama.cpp",
+                "ComfyUI/custom_nodes/llama.cpp"):
         base = root / rel
         if not base.exists():
             continue
@@ -71,11 +85,11 @@ def _find_llama_server():
         if cand.exists():
             return str(cand)
     raise FileNotFoundError(
-        "llama-server.exe not found (package root/BSAI-llama.cpp or /llama.cpp): %s" % root)
+        "llama-server.exe 未找到（整合包根/BSAI-llama.cpp 或 /llama.cpp）: %s" % root)
 
 
 def _find_flint_model():
-    """Find the Flint GGUF under models/LLM/flint/ (Q3_K_XL preferred)."""
+    """在 models/LLM/flint/ 下寻找 Flint GGUF（优先 Q3_K_XL）。"""
     try:
         import folder_paths
         base = Path(folder_paths.models_dir)
@@ -86,12 +100,184 @@ def _find_flint_model():
         if cand.exists():
             return str(cand)
     raise FileNotFoundError(
-        "Flint GGUF not found (%s under %s)" % (base / "LLM" / "flint",
+        "Flint GGUF 未找到（%s 下 %s）" % (base / "LLM" / "flint",
                                      " / ".join(FLINT_MODEL_CANDIDATES)))
 
-# ------------------------------------------------------------------ BSAI web search
-# The SEARCH: flow in the web page calls GET /api/websearch?q=...; the backend scrapes
-# Bing (reachable from mainland China; DuckDuckGo/Google time out), stdlib only, 8s timeout, empty result on failure.
+
+# --------- Qwen4 家族：复用插件根目录的 strata_manager（Qwen4Manager / StrataQ4Manager） ----------
+_qwen_mgr = None
+
+
+def _import_strata_manager():
+    """把插件里的 strata_manager 导进来——Qwen4 的启动/健康检查逻辑都写在那儿，别在这里重写一份。"""
+    global _qwen_mgr
+    if _qwen_mgr is not None:
+        return _qwen_mgr
+    plugin = INSTALL_DIR.parent                 # ...\BSAI-LLM-Strata
+    comfyui = INSTALL_DIR.parents[2]            # ...\ComfyUI（folder_paths 在这里）
+    for p in (str(plugin), str(comfyui)):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+    import strata_manager as sm
+    _qwen_mgr = sm
+    return sm
+
+
+def _stop_qwen4_engines():
+    """切回 8080/8083 之前把 8084/8086 放掉，否则它们占着显存，新的引擎起不来。"""
+    try:
+        sm = _import_strata_manager()
+    except Exception as e:
+        print(f"[BSAI Manager] Qwen4 管理器导入失败（跳过释放）: {e}")
+        return
+    for label, mgr, port in (("Qwen4 GGUF", getattr(sm, "Qwen4Manager", None), QWEN4_PORT),
+                             ("Qwen4 Strata", getattr(sm, "StrataQ4Manager", None), QWEN4S_PORT),
+                             ("Basalt", getattr(sm, "BasaltManager", None), BASALT_PORT)):
+        if mgr is None:
+            continue
+        try:
+            if mgr.health(timeout=1.0).get("ok"):
+                mgr.stop()
+                print(f"[BSAI Manager] 已停止 {label} @{port}")
+        except Exception:
+            pass
+        try:
+            free_port(port)
+        except Exception:
+            pass
+
+
+# --------- 自动生成缺失的 strata-*.json 配置 ----------
+_DEEPSEEK_BUILD_PATTERNS = [
+    ("GSQ-RCO-IQ2_XXS", "IST-DAS-2.00bpw"),
+    ("GSQ-RCO-IQ2_XS",  "IST-DAS-2.25bpw"),
+    ("GSQ-RCO-IQ1_M",   "IST-DAS-1.75bpw"),
+    ("UD-Q8_K_XL",      "UD-Q8_K_XL"),
+]
+
+
+def _find_models_base():
+    """找到 ComfyUI/models/ 根目录。优先 import folder_paths, 失败用相对路径探测。"""
+    try:
+        import folder_paths
+        return Path(folder_paths.models_dir)
+    except Exception:
+        # bat 直接启动时没 ComfyUI 环境，用相对路径: Strata/ -> custom_nodes/ -> ComfyUI/ -> models/
+        cand = Path(__file__).resolve().parents[2] / "models"
+        if cand.is_dir():
+            return cand
+        # 再 fallback: 整合包根下的 ComfyUI/models/
+        cand2 = Path(__file__).resolve().parents[4] / "ComfyUI" / "models"
+        return cand2
+
+
+def _detect_deepseek_target():
+    """从 models/LLM/DeepSeek 下探测可用的 DeepSeek build label (如 IST-DAS-2.00bpw)。"""
+    base = _find_models_base() / "LLM" / "DeepSeek"
+    if not base.is_dir():
+        return None
+    found = set()
+    for root, _dirs, files in os.walk(str(base)):
+        for f in files:
+            low = f.lower()
+            if not low.endswith(".gguf"):
+                continue
+            for pat, label in _DEEPSEEK_BUILD_PATTERNS:
+                if pat.lower() in low and "engram" not in low and "mmproj" not in low and "dspark" not in low:
+                    found.add(label)
+                    break
+    order = {"IST-DAS-2.00bpw": 0, "IST-DAS-2.25bpw": 1, "IST-DAS-1.75bpw": 2, "UD-Q8_K_XL": 3}
+    if not found:
+        return None
+    return sorted(found, key=lambda x: order.get(x, 99))[0]
+
+
+def _find_venv_python():
+    """找到 Strata 自带 venv 的 python.exe (venv 里已预装 numpy/pyyaml 等 setup.py 依赖)。"""
+    venv_py = INSTALL_DIR / ".venv" / "Scripts" / "python.exe"
+    if venv_py.is_file():
+        return str(venv_py)
+    return sys.executable  # fallback
+
+
+def _ensure_setup_json(model_name, json_file):
+    """若 strata-*.json 缺失, 自动调 setup.py 生成。成功返回 True, 失败抛异常。"""
+    if json_file.exists():
+        return True
+
+    venv_py = _find_venv_python()
+    setup_py = INSTALL_DIR / "setup.py"
+    if not setup_py.exists():
+        raise FileNotFoundError(
+            f"Config file not found: {json_file}\n"
+            f"setup.py also missing at {setup_py} — cannot auto-generate.")
+
+    models_base = _find_models_base()
+    log_path = INSTALL_DIR / f"setup-autogen-{model_name}.log"
+
+    if model_name == "deepseek":
+        target = _detect_deepseek_target()
+        if not target:
+            raise FileNotFoundError(
+                f"Config file not found: {json_file}\n"
+                f"且在 {models_base / 'LLM' / 'DeepSeek'} 下未探测到任何 DeepSeek GGUF 分片, "
+                f"setup.py 无法自动生成。请先下载模型。")
+        gguf_dir = str(models_base / "LLM" / "DeepSeek")
+        args = [
+            venv_py, str(setup_py),
+            "--family", "deepseek41",
+            "--model", target,
+            "--gguf-dir", gguf_dir,
+            "--port", str(DEEPSEEK_PORT),
+            "--no-browser",
+            "--no-start", "--yes",
+        ]
+        print(f"[BSAI Manager] json 缺失, 自动调 setup.py 生成 DeepSeek 配置 (target={target}) ...")
+    else:
+        # 普通 Strata 模型: Q2_0 / IQ2_XS / IQ3_XXS / IQ3_S
+        gguf_dir = str(models_base / "LLM" / "Qwen3.8-Flash-Next")
+        args = [
+            venv_py, str(setup_py),
+            "--yes", "--no-start",
+            "--model", model_name,
+            "--gguf-dir", gguf_dir,
+            "--models-dir", str(models_base),
+        ]
+        print(f"[BSAI Manager] json 缺失, 自动调 setup.py 生成 Strata 配置 (model={model_name}) ...")
+
+    print(f"[BSAI Manager] setup.py: {' '.join(args)}")
+    with open(str(log_path), "a", encoding="utf-8", errors="replace") as lf:
+        lf.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} autogen model={model_name} ---\n")
+        try:
+            proc = subprocess.Popen(
+                args, cwd=str(INSTALL_DIR),
+                stdout=lf, stderr=subprocess.STDOUT,
+            )
+            proc.wait(timeout=300)
+            rc = proc.returncode
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"setup.py 超时 (300s), 日志: {log_path}")
+
+    if rc != 0:
+        try:
+            tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-30:]
+        except Exception:
+            tail = []
+        raise RuntimeError(
+            f"setup.py 失败 (rc={rc}), 无法生成 {json_file.name}\n"
+            f"{'--- 日志末尾 ---'}\n" + "\n".join(tail))
+
+    if not json_file.exists():
+        raise FileNotFoundError(
+            f"setup.py 跑完了但 {json_file} 仍未出现! 请查看 {log_path}")
+
+    print(f"[BSAI Manager] setup.py 成功, 已生成 {json_file.name}")
+    return True
+
+
+# ------------------------------------------------------------------ BSAI 联网搜索
+# 网页里的 SEARCH: 流程调用 GET /api/websearch?q=...；后端抓 Bing（国内可达，
+# DuckDuckGo/Google 直连会超时），只用标准库，8 秒超时，失败就返回空结果。
 SEARCH_TIMEOUT = 8
 SEARCH_HOSTS = ("cn.bing.com", "www.bing.com")
 SEARCH_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -99,7 +285,7 @@ SEARCH_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 
 
 class _BingParser(HTMLParser):
-    """Pull title / link / snippet from the <li class="b_algo"> entries on the Bing results page."""
+    """从 Bing 结果页的 <li class="b_algo"> 里取 标题 / 链接 / 摘要。"""
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
@@ -147,7 +333,7 @@ class _BingParser(HTMLParser):
 
 
 def bing_search(query, count=6):
-    """Bing scrape, no API key; cn.bing.com first, then www.bing.com."""
+    """Bing 抓取，无 API Key；cn.bing.com 优先，失败再试 www.bing.com。"""
     import urllib.parse
     import urllib.request
     count = max(1, min(int(count or 6), 10))
@@ -164,7 +350,7 @@ def bing_search(query, count=6):
                 html = resp.read().decode("utf-8", "replace")
         except Exception as e:
             last = e
-            print(f"[BSAI Manager] websearch {host} failed: {e}")
+            print(f"[BSAI Manager] websearch {host} 失败: {e}")
             continue
         p = _BingParser()
         try:
@@ -180,23 +366,23 @@ def bing_search(query, count=6):
                 break
         if out:
             return out
-    raise RuntimeError("search failed: %s" % (last or "no results parsed"))
+    raise RuntimeError("搜索失败: %s" % (last or "没有解析到结果"))
 
 
-strata_process = None   # Strata engine on 8080
-flint_process = None     # Flint llama.cpp engine on 8082 (separate process)
-deepseek_process = None  # DeepSeek strata-dsv41 engine on 8083 (separate process)
+strata_process = None   # 跑在 8080 的 Strata 引擎
+flint_process = None     # 跑在 8082 的 Flint llama.cpp 引擎（独立进程）
+deepseek_process = None  # 跑在 8083 的 DeepSeek strata-dsv41 引擎（独立进程）
 current_model = None
 lock = threading.Lock()
 
 
 def _pids_listening_on(port):
-    """Return the set of PIDs LISTENING on the given TCP port."""
+    """返回正在 LISTEN 指定 TCP 端口的 PID 集合。"""
     pids = set()
     try:
-        # netstat on Chinese Windows writes GBK/OEM; with PYTHONUTF8=1 text=True decodes as UTF-8
-        # and raises UnicodeDecodeError (then stdout becomes None in the reader thread -> AttributeError).
-        # So pass encoding + errors="replace" explicitly: OEM code page on Windows, locale elsewhere.
+        # 中文 Windows 的 netstat 以 GBK/OEM 输出；本机 PYTHONUTF8=1 时 text=True 会按 UTF-8
+        # 解码而抛 UnicodeDecodeError（读取线程异常后 stdout 变成 None，进而 AttributeError）。
+        # 这里显式给 encoding + errors="replace"：Windows 用 OEM 代码页，其余用 locale。
         enc = "oem" if os.name == "nt" else "utf-8"
         out = subprocess.run(["netstat", "-ano", "-p", "TCP"],
                              capture_output=True, text=True,
@@ -222,11 +408,11 @@ def _pids_listening_on(port):
 
 
 def free_port(port, timeout=15):
-    """Kill leftover processes holding the port and wait until the port is released.
+    """杀掉占用指定端口的残留进程并等待端口释放。
 
-    A manager restart drops in-memory state such as deepseek_process/flint_process, so old
-    instances cannot be found that way; a leftover instance still holding the fixed port makes
-    server.py exit with "port already in use". Cleaning by port before launch removes that error.
+    管理器重启后 deepseek_process/flint_process 等内存变量会丢失，无法据此杀旧实例；
+    上一实例/孤儿进程仍占着固定端口时，server.py 会直接报
+    "port already in use" 退出。启动前统一按端口清理可根治该报错。
     """
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -243,10 +429,10 @@ def free_port(port, timeout=15):
 
 
 def restore_ui_patches():
-    """After an engine update overwrites the install folder, restore the BSAI workbench UI at start-up.
+    """Strata 引擎目录被更新覆盖后，启动时自动把 BSAI 工作台界面补回来。
 
-    Patch sources live in the plugin root bsai-patches/ (same as strata_manager.apply_bsai_patches).
-    Only the web UI files are restored; serve/server.py keeps the engine-updated version.
+    补丁源在插件根 bsai-patches/（strata_manager.apply_bsai_patches 同源）。
+    只补 web 界面文件；serve/server.py 保留引擎更新后的版本。
     """
     patches_dir = INSTALL_DIR.parent / "bsai-patches"
     if not patches_dir.is_dir():
@@ -259,20 +445,20 @@ def restore_ui_patches():
         dst = INSTALL_DIR / rel
         if src.is_file() and (not dst.exists() or dst.stat().st_size != src.stat().st_size):
             shutil.copy2(src, dst)
-            print(f"[BSAI Manager] UI patch restored: {name}")
+            print(f"[BSAI Manager] UI 补丁已恢复: {name}")
 
 
 def start_strata(model_name):
-    """Start engine. Strata always takes 8080; Flint takes 8082; DeepSeek takes 8083."""
+    """Start engine. Strata 固定占用 8080；Flint 独立占用 8082；DeepSeek 独立占用 8083。"""
     global strata_process, flint_process, deepseek_process, current_model
 
     if model_name not in MODELS:
         raise ValueError(f"Unknown model: {model_name}")
 
-    # --- Flint 40B: standalone llama.cpp engine on port 8082, leaves Strata on 8080 alone ---
+    # --- Flint 40B：独立 llama.cpp 引擎，端口 8082，不影响 8080 上的 Strata ---
     if model_name == "flint":
         with lock:
-            # Only restart the old Flint process; the Strata engine keeps running
+            # 只重启旧的 Flint 进程；Strata 引擎保持运行
             if flint_process:
                 try:
                     # Kill entire process tree on Windows
@@ -294,7 +480,7 @@ def start_strata(model_name):
                     "--alias", FLINT_ALIAS, "--temp", "0.6", "--top-p", "0.95",
                     "--top-k", "20", "--repeat-penalty", "1.05", "-ngl", "99",
                     "-n", "65536"]
-            # Release the port first: kill a leftover llama-server, otherwise the new instance cannot bind 8082
+            # 启动前先释放端口: 杀掉残留的 llama-server, 否则新实例无法绑定 8082
             free_port(FLINT_PORT)
 
             flint_process = subprocess.Popen(
@@ -308,10 +494,10 @@ def start_strata(model_name):
         print(f"[BSAI Manager] Model flint is now active on port {FLINT_PORT}!")
         return
 
-    # --- DeepSeek V4.1: standalone strata-dsv41 engine on port 8083; stops Strata on 8080 to free VRAM ---
+    # --- DeepSeek V4.1：独立 strata-dsv41 引擎，端口 8083，停掉 8080 的 Strata 以释放显存 ---
     if model_name == "deepseek":
         with lock:
-            # Stop Strata on 8080 (DeepSeek and Qwen both need large VRAM, so they do not run together)
+            # 停掉 8080 上的 Strata（DeepSeek 与 Qwen 同占大显存，不并行）
             if strata_process:
                 try:
                     subprocess.run(["taskkill", "/f", "/t", "/pid", str(strata_process.pid)],
@@ -327,7 +513,7 @@ def start_strata(model_name):
                 subprocess.run(["taskkill", "/f", "/im", "strata.exe"], capture_output=True)
             except:
                 pass
-            # Restart the old DeepSeek process
+            # 重启旧的 DeepSeek 进程
             if deepseek_process:
                 try:
                     subprocess.run(["taskkill", "/f", "/t", "/pid", str(deepseek_process.pid)],
@@ -341,15 +527,15 @@ def start_strata(model_name):
             time.sleep(3)
 
             json_file = INSTALL_DIR / MODELS[model_name]["json"]
-            if not json_file.exists():
-                raise FileNotFoundError(f"Config file not found: {json_file}")
+            _ensure_setup_json(model_name, json_file)
 
-            # Release the port first: kill the previous instance/orphan (possibly not started by this manager), otherwise server.py reports port already in use
+            # 启动前先释放端口: 杀掉上一实例/孤儿进程(可能不是本管理器启动的), 否则 server.py 报 port already in use
             free_port(DEEPSEEK_PORT)
 
             server_py = INSTALL_DIR / "serve" / "server.py"
+            _vp = _find_venv_python()
             deepseek_process = subprocess.Popen(
-                [PYTHON_EXE, str(server_py), "--engine", "strata", "--config", str(json_file),
+                [_vp, str(server_py), "--engine", "strata", "--config", str(json_file),
                  "--port", str(DEEPSEEK_PORT)],
                 cwd=str(INSTALL_DIR),
                 creationflags=subprocess.CREATE_NEW_CONSOLE
@@ -361,9 +547,101 @@ def start_strata(model_name):
         print(f"[BSAI Manager] Model {model_name} is now active on port {DEEPSEEK_PORT}!")
         return
 
-    # --- Strata model: restart the Strata engine on 8080 in place; stop DeepSeek (8083) to free VRAM; Flint (8082) unaffected ---
+    # --- Qwen4-35B-A3B：8084 GGUF（llama.cpp）或 8086 .strata（strata-q4-lite） ---
+    # 两者都是 35B 级，必须独占显存：切过来先把 8080 的 Strata 和 8083 的 DeepSeek 关掉。
+    if model_name in ("qwen4", "qwen4s"):
+        with lock:
+            if strata_process:
+                try:
+                    subprocess.run(["taskkill", "/f", "/t", "/pid", str(strata_process.pid)],
+                                 capture_output=True)
+                    strata_process.wait(timeout=5)
+                except Exception:
+                    try:
+                        strata_process.kill()
+                    except Exception:
+                        pass
+                strata_process = None
+            try:
+                subprocess.run(["taskkill", "/f", "/im", "strata.exe"], capture_output=True)
+            except Exception:
+                pass
+            if deepseek_process:
+                try:
+                    subprocess.run(["taskkill", "/f", "/t", "/pid", str(deepseek_process.pid)],
+                                 capture_output=True)
+                    deepseek_process.wait(timeout=5)
+                except Exception:
+                    pass
+                deepseek_process = None
+            if flint_process:
+                try:
+                    subprocess.run(["taskkill", "/f", "/t", "/pid", str(flint_process.pid)],
+                                 capture_output=True)
+                    flint_process.wait(timeout=5)
+                except Exception:
+                    pass
+                flint_process = None
+            time.sleep(3)
+
+        sm = _import_strata_manager()
+        if model_name == "qwen4":
+            ok, msg = sm.Qwen4Manager.ensure_running(wait_timeout=1800)
+            port = QWEN4_PORT
+        else:
+            ok, msg = sm.StrataQ4Manager.ensure_running(tier="Compact", ple="Auto",
+                                                       use_mtp=True, wait_timeout=1800)
+            port = QWEN4S_PORT
+        print(f"[BSAI Manager] {model_name} -> {ok} / {msg}")
+        if not ok:
+            raise RuntimeError(f"{model_name} 启动失败: {msg}")
+        wait_for_engine(port, timeout=1800)
+        current_model = model_name
+        print(f"[BSAI Manager] Model {model_name} is now active on port {port}!")
+        return
+
+    # --- Basalt（Blackwell 专属，8087）：独立引擎，自己一套 .basalt 包 ---
+    if model_name == "basalt":
+        with lock:
+            for proc_attr in ("strata_process", "deepseek_process", "flint_process"):
+                proc = globals().get(proc_attr)
+                if proc:
+                    try:
+                        subprocess.run(["taskkill", "/f", "/t", "/pid", str(proc.pid)],
+                                       capture_output=True)
+                        proc.wait(timeout=5)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                    globals()[proc_attr] = None
+            try:
+                subprocess.run(["taskkill", "/f", "/im", "strata.exe"], capture_output=True)
+            except Exception:
+                pass
+            # 8084 Qwen4 GGUF / 8086 Qwen4 .strata 常驻会占 18~33 GB 内存，
+            # Basalt 需要一次性把 19.7 GB 权重规划进 RAM，必须先让位
+            _stop_qwen4_engines()
+            time.sleep(3)
+
+        sm = _import_strata_manager()
+        ok, msg = sm.BasaltManager.ensure_running(
+            model_label=os.environ.get("BSAI_BASALT_PACK") or None,
+            ctx=16384, kv="Auto", wait_timeout=1800)
+        print(f"[BSAI Manager] basalt -> {ok} / {msg}")
+        if not ok:
+            raise RuntimeError(f"basalt 启动失败: {msg}")
+        wait_for_engine(BASALT_PORT + 1, timeout=1800)
+        current_model = model_name
+        print(f"[BSAI Manager] Model basalt is now active on port {BASALT_PORT}!")
+        return
+
+    # --- Strata 模型：原地重启 8080 上的 Strata 引擎；停掉 DeepSeek(8083) 释放显存；Flint(8082) 不受影响 ---
     with lock:
-        # Stop DeepSeek on 8083 (Qwen and DeepSeek both need large VRAM, so they do not run together)
+        # 8084/8086 的 Qwen4 也要让位
+        _stop_qwen4_engines()
+        # 停掉 8083 上的 DeepSeek（Qwen 与 DeepSeek 同占大显存，不并行）
         if deepseek_process:
             try:
                 subprocess.run(["taskkill", "/f", "/t", "/pid", str(deepseek_process.pid)],
@@ -399,42 +677,72 @@ def start_strata(model_name):
         time.sleep(3)
 
         json_file = INSTALL_DIR / MODELS[model_name]["json"]
-        if not json_file.exists():
-            raise FileNotFoundError(f"Config file not found: {json_file}")
+        _ensure_setup_json(model_name, json_file)
         
-        # BSAI: self-contained web-search MCP injection - no external shim needed.
-        # When the run-card json has no mcp_servers, add a Bing websearch tool with the current python;
-        # any machine with the plugin installed (tools/ddg_websearch_mcp.py present) can search the web.
+        # BSAI: C 盘独立 —— models\LLM_C 下有同量化副本时，把配置里的模型路径切到 C，
+        # 这样即使 ComfyUI 侧旧代码把配置刷回 models\LLM，启动前也会自动纠正。
+        try:
+            _mb = _find_models_base()
+            _q = json_file.stem.replace("strata-", "").upper()
+            _c_quant = _mb / "LLM_C" / "Qwen3.8-Flash-Next" / _q
+            if _c_quant.is_dir():
+                _txt = json_file.read_text(encoding="utf-8-sig")
+                _old = r"..\\..\\..\\models\\LLM\\Qwen3.8-Flash-Next"
+                _new = r"..\\..\\..\\models\\LLM_C\\Qwen3.8-Flash-Next"
+                if _old in _txt and _new not in _txt:
+                    json_file.write_text(_txt.replace(_old, _new), encoding="utf-8")
+                    print("[BSAI Manager] 配置模型路径已切到 C 盘 LLM_C")
+        except Exception as e:
+            print(f"[BSAI Manager] C 路径切换跳过: {e}")
+
+        # BSAI: 联网搜索 MCP 自包含注入 —— 不依赖任何外部 shim。
+        # 运行卡 json 无 mcp_servers 时，用当前 python 补一个 Bing websearch 工具；
+        # 任何电脑装好插件后（tools/ddg_websearch_mcp.py 就位）即可联网搜索。
         try:
             cfg_m = json.loads(json_file.read_text(encoding="utf-8-sig"))
-            if not isinstance(cfg_m.get("mcp_servers"), dict) or not cfg_m.get("mcp_servers"):
-                ws = INSTALL_DIR / "tools" / "ddg_websearch_mcp.py"
-                if ws.is_file():
-                    _py = sys.executable
-                    try:
-                        _py = os.path.relpath(_py, str(INSTALL_DIR))
-                    except Exception:
-                        pass
-                    cfg_m["mcp_servers"] = {"websearch": {
-                        "command": _py,
-                        "args": ["-u", os.path.join("tools", ws.name)],
-                        "env": {},
-                        "cwd": ".",
-                    }}
-                    json_file.write_text(
-                        json.dumps(cfg_m, indent=4, ensure_ascii=False),
-                        encoding="utf-8")
-                    print(f"[BSAI Manager] websearch MCP injected: {ws.name}")
+            mcp_now = cfg_m.get("mcp_servers")
+            if not isinstance(mcp_now, dict) or not mcp_now:
+                mcp_now = {}
+                cfg_m["mcp_servers"] = mcp_now
+            _py = sys.executable
+            try:
+                _py = os.path.relpath(_py, str(INSTALL_DIR))
+            except Exception:
+                pass
+            _added = []
+            for _key, _fname in (("websearch", "ddg_websearch_mcp.py"),
+                                 ("web-fetch", "web_fetch_mcp.py")):
+                if _key in mcp_now:
+                    continue
+                _tool = INSTALL_DIR / "tools" / _fname
+                if not _tool.is_file():
+                    continue
+                _entry = {
+                    "command": _py,
+                    "args": ["-u", os.path.join("tools", _fname)],
+                    "env": {},
+                    "cwd": ".",
+                }
+                if _key == "web-fetch":
+                    _entry["env"] = {"WEB_FETCH_SKILL": os.path.join("skills", "web-fetch")}
+                mcp_now[_key] = _entry
+                _added.append(_key)
+            if _added:
+                json_file.write_text(
+                    json.dumps(cfg_m, indent=4, ensure_ascii=False),
+                    encoding="utf-8")
+                print(f"[BSAI Manager] MCP 已注入: {', '.join(_added)}")
         except Exception as e:
-            print(f"[BSAI Manager] MCP injection skipped: {e}")
+            print(f"[BSAI Manager] MCP 注入跳过: {e}")
         
-        # Release the port first: kill leftover/orphan instances, otherwise server.py reports port already in use
+        # 启动前先释放端口: 杀掉残留/孤儿实例, 否则 server.py 报 port already in use
         free_port(STRATA_PORT)
 
         server_py = INSTALL_DIR / "serve" / "server.py"
+        _vp = _find_venv_python()
 
         strata_process = subprocess.Popen(
-            [PYTHON_EXE, str(server_py), "--engine", "strata", "--config", str(json_file), "--port", str(STRATA_PORT)],
+            [_vp, str(server_py), "--engine", "strata", "--config", str(json_file), "--port", str(STRATA_PORT)],
             cwd=str(INSTALL_DIR),
             creationflags=subprocess.CREATE_NEW_CONSOLE
         )
@@ -445,6 +753,21 @@ def start_strata(model_name):
     # Only set current_model after engine is fully ready
     current_model = model_name
     print(f"[BSAI Manager] Model {model_name} is now active!")
+
+
+def engine_ready(port, timeout=2.5):
+    """服务端探测引擎是否真的就绪（/v1/models 返回 200）。
+
+    等待页由浏览器直接探测会被 no-cors 的 opaque 响应骗过（503 也会当成功），
+    所以统一走这里，由 8081 同源转发。
+    """
+    import urllib.request
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/models")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
 
 
 def wait_for_engine(port, timeout=600):
@@ -478,23 +801,74 @@ class ManagerHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.end_headers()
         self.wfile.write(html.encode("utf-8"))
+
+    def _serve_web_file(self, rel):
+        """安全吐出 WEB_DIR 下的 BSAI 工作台静态资源（/workbench 与 /web/<rel>）。"""
+        if any(c in rel for c in ("\\", ":", "%", "\0")) or ".." in rel:
+            self.send_json({"error": "forbidden"}, 403)
+            return
+        web_root = WEB_DIR.resolve()
+        full = (WEB_DIR / rel).resolve()
+        if not str(full).startswith(str(web_root)):
+            self.send_json({"error": "forbidden"}, 403)
+            return
+        if full.is_dir():
+            full = full / "index.html"
+        if not full.is_file():
+            self.send_json({"error": "not found"}, 404)
+            return
+        ctype = mimetypes.guess_type(str(full))[0] or "application/octet-stream"
+        if full.suffix == ".js":
+            ctype = "application/javascript; charset=utf-8"
+        elif full.suffix == ".css":
+            ctype = "text/css; charset=utf-8"
+        elif full.suffix in (".html", ".svg"):
+            ctype = "text/html; charset=utf-8" if full.suffix == ".html" else "image/svg+xml"
+        try:
+            raw = full.read_bytes()
+        except OSError:
+            self.send_json({"error": "read error"}, 500)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
     
     def do_GET(self):
         from urllib.parse import urlparse, parse_qs
         parsed = urlparse(self.path)
         qs = parse_qs(parsed.query)
         target_model = qs.get("model", [""])[0]
-        # Flint -> wait for 8082; DeepSeek -> wait for 8083; everything else (Strata) -> wait for 8080
+        # 常驻管理器兜底托管 BSAI 工作台静态页（引擎全挂时也能回得来）
+        if parsed.path == "/workbench":
+            self._serve_web_file("index.html")
+            return
+        if parsed.path.startswith("/web/"):
+            self._serve_web_file(parsed.path[len("/web/"):])
+            return
+        # Flint -> 等 8082；DeepSeek -> 等 8083；其余（Strata）-> 等 8080
         if target_model == "flint":
             wait_port = FLINT_PORT
         elif target_model == "deepseek":
             wait_port = DEEPSEEK_PORT
+        elif target_model == "qwen4":
+            wait_port = QWEN4_PORT
+        elif target_model == "qwen4s":
+            wait_port = QWEN4S_PORT
+        elif target_model == "basalt":
+            wait_port = BASALT_PORT
         else:
             wait_port = STRATA_PORT
         if parsed.path == "/" or parsed.path == "/wait":
             # Waiting page: auto-redirect when target engine is ready
-            check_url = f"http://127.0.0.1:{wait_port}/v1/models"
-            # Cache buster: every redirect carries a timestamp so the browser always gets the latest BSAI workbench page
+            # 8087 是 basalt 的代理页，引擎没起来它也回 200，
+            # 所以探测要打真正的引擎端口（BASALT_ENGINE_PORT，默认 8088）
+            probe_port = (BASALT_PORT + 1) if target_model == "basalt" else wait_port
+            check_url = f"http://127.0.0.1:{probe_port}/v1/models"
+            # 破缓存：每次跳转带时间戳，确保浏览器拿到最新的 BSAI 工作台页面
             redirect_url = f"http://127.0.0.1:{wait_port}/?_={int(time.time() * 1000)}"
             html = '''<!DOCTYPE html>
 <html>
@@ -511,22 +885,35 @@ class ManagerHandler(http.server.BaseHTTPRequestHandler):
 </head>
 <body>
   <img src="/logo.png" class="logo" alt="BSAI Logo">
-  <div class="title">BSAI Strata is loading...</div>
-  <div class="sub">The first start takes 1-2 minutes; the page redirects automatically</div>
+  <div class="title">BSAI Strata 正在加载...</div>
+  <div class="sub" id="sub">首次启动需要 1-2 分钟，请耐心等待，页面会自动跳转</div>
   <script>
+    let n = 0;
     async function checkReady() {
-      try {
-        const r = await fetch("__CHECK_URL__", {mode: "no-cors"});
-        window.location.href = "__REDIRECT_URL__";
-      } catch (e) {
-        setTimeout(checkReady, 2000);
+      n++;
+      // 300 次 × 2 秒 ≈ 10 分钟还没起来：多半是模型包缺失/引擎报错，给条回工作台的路，别让人干等
+      if (n > 300) {
+        const s = document.getElementById("sub");
+        s.innerHTML = '仍然没有就绪。可能是 .basalt / .strata 模型包缺失或引擎启动失败，'
+          + '看插件目录下的 *-startup.log。<br><a style="color:#6ee7b7" href="http://127.0.0.1:8081/workbench">← 返回 BSAI 工作台</a>';
+        return;
       }
+      try {
+        // 由 8081 同源转发探测，避免浏览器 no-cors 把 503 当成“已就绪”提前跳转
+        const r = await fetch('/api/ready?port=__PORT__', {cache: 'no-store'});
+        const j = await r.json();
+        if (j && j.ready) {
+          window.location.href = "__REDIRECT_URL__";
+          return;
+        }
+      } catch (e) {}
+      setTimeout(checkReady, 2000);
     }
     checkReady();
   </script>
 </body>
 </html>'''
-            html = html.replace("__CHECK_URL__", check_url).replace("__REDIRECT_URL__", redirect_url)
+            html = html.replace("__PORT__", str(probe_port)).replace("__REDIRECT_URL__", redirect_url)
             self.send_html(html)
         elif self.path == "/logo.png":
             # Serve BSAI logo
@@ -542,6 +929,15 @@ class ManagerHandler(http.server.BaseHTTPRequestHandler):
             else:
                 self.send_response(404)
                 self.end_headers()
+        elif parsed.path == "/api/ready":
+            try:
+                port = int(qs.get("port", ["0"])[0])
+            except ValueError:
+                port = 0
+            if port <= 0:
+                self.send_json({"ready": False, "error": "bad port"}, 400)
+                return
+            self.send_json({"port": port, "ready": engine_ready(port)})
         elif self.path == "/api/models":
             self.send_json({
                 "current": current_model,
@@ -552,12 +948,12 @@ class ManagerHandler(http.server.BaseHTTPRequestHandler):
         elif parsed.path == "/api/websearch":
             q = (qs.get("q", [""])[0] or "").strip()
             if not q:
-                self.send_json({"error": "missing q parameter", "results": []}, 400)
+                self.send_json({"error": "缺少 q 参数", "results": []}, 400)
                 return
             try:
                 self.send_json({"query": q, "results": bing_search(q, 6)})
             except Exception as e:
-                print(f"[BSAI Manager] websearch failed: {e}")
+                print(f"[BSAI Manager] websearch 失败: {e}")
                 self.send_json({"query": q, "results": [], "error": str(e)})
         else:
             self.send_json({"error": "Not found"}, 404)
@@ -602,14 +998,16 @@ def main():
     print(f"[BSAI Manager] Web UI will open automatically when ready")
     
     # Start HTTP manager server first (so waiting page is available)
-    # Threaded: a web search can take up to 8 seconds and must not block model switching / status polling
+    # 线程化：联网搜索最长 8 秒，不能把模型切换 / 状态轮询一起堵住
+    # 先清理占用管理器端口的残留/孤儿进程，否则重启时绑定会报 WinError 10048。
+    free_port(MANAGER_PORT)
     httpd = socketserver.ThreadingTCPServer(("127.0.0.1", MANAGER_PORT), ManagerHandler)
     httpd.daemon_threads = True
     httpd.allow_reuse_address = True
     manager_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     manager_thread.start()
     
-    # Open the waiting page immediately (carrying the target model: Flint jumps to 8082, Strata to 8080)
+    # Open waiting page immediately（带目标模型参数：Flint 会跳 8082，Strata 跳 8080）
     import webbrowser
     webbrowser.open(f"http://127.0.0.1:{MANAGER_PORT}/wait?model={initial_model}")
     

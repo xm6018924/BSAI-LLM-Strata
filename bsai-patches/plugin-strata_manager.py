@@ -1,0 +1,4687 @@
+"""BSAI-LLM-Strata: local Strata (Qwen3.8-Flash-Next 125B MoE) integration for ComfyUI.
+
+Exposes:
+  - StrataManager: process lifecycle + health probe (auto-detect running Strata at 127.0.0.1:8080)
+  - BSAI_LLM_Call: chat completion node
+  - BSAI_LLM_VisionDescribe: image -> text (uses mmproj)
+  - BSAI_LLM_PromptEnhance: prompt enhancement
+  - Web routes: /bsai/strata/health, /bsai/strata/config
+"""
+import os
+import sys
+import json
+import time
+import shutil
+import socket as _socket
+import http.client as _http_client
+import subprocess
+import urllib.request
+import urllib.error
+from urllib.parse import urlparse as _urlparse
+import threading
+
+import folder_paths
+
+
+# ---------------------------------------------------------------------------
+# Blocking-socket HTTP helper (avoids WinError 10035 under Python 3.14 asyncio)
+# ---------------------------------------------------------------------------
+def _blocking_get_json(url, timeout=5.0, headers=None):
+    """GET a JSON URL using an explicit blocking socket (bypasses urllib)."""
+    p = _urlparse(url)
+    host, port = p.hostname, p.port or 80
+    s = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    s.setblocking(True)
+    s.connect((host, port))
+    try:
+        conn = _http_client.HTTPConnection(host, port, timeout=timeout)
+        conn.sock = s
+        h = {"Accept": "application/json"}
+        if headers:
+            h.update(headers)
+        conn.request("GET", p.path or "/", headers=h)
+        r = conn.getresponse()
+        body = r.read().decode("utf-8", "replace")
+        return r.status, body
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+
+
+def _blocking_post_json(url, body_bytes, timeout=60.0, headers=None):
+    """POST JSON using an explicit blocking socket."""
+    p = _urlparse(url)
+    host, port = p.hostname, p.port or 80
+    s = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    s.setblocking(True)
+    s.connect((host, port))
+    try:
+        conn = _http_client.HTTPConnection(host, port, timeout=timeout)
+        conn.sock = s
+        h = {"Content-Type": "application/json", "Content-Length": str(len(body_bytes))}
+        if headers:
+            h.update(headers)
+        conn.request("POST", p.path or "/", body=body_bytes, headers=h)
+        r = conn.getresponse()
+        body = r.read().decode("utf-8", "replace")
+        return r.status, body
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+DEFAULT_STRATA_HOST = "127.0.0.1"
+DEFAULT_STRATA_PORT = 8080
+DEFAULT_STRATA_BASE_URL = f"http://{DEFAULT_STRATA_HOST}:{DEFAULT_STRATA_PORT}/v1"
+DEFAULT_STRATA_MODEL = "qwen3.8-flash-next"
+
+# Upstream engine source: the official repository only, pinned to the v0.2.20 release
+# commit. The checkout is verified against STRATA_REPO_PIN, and any artifact the pinned
+# setup pulls down is checked against a pinned hash before it is used.
+STRATA_REPO_URL = "https://github.com/Niko1221/Strata.git"
+STRATA_REPO_PIN = "a34979fc94f3d126b9bb8210f4ad311345688b52"   # upstream tag v0.2.20
+STRATA_RELEASE_TAG = "v0.2.20"
+STRATA_RELEASE_BASE = (
+    "https://github.com/Niko1221/Strata/releases/download/" + STRATA_RELEASE_TAG + "/"
+)
+STRATA_SUMS_URL = STRATA_RELEASE_BASE + "SHA256SUMS.txt"
+
+# Hashes for the bootstrap package the pinned upstream setup downloads, taken from
+# releases/download/v0.2.20/install-manifest.txt (one entry per platform).
+_PINNED_ARTIFACT_SHA256 = {
+    "strata-control-0.1.66-windows-x86_64.zip":
+        "2130761067a1c83a6066027866d1dde087402a820859e4008b113a3e5f758122",
+    "strata-control-0.1.66-linux-x86_64.tar.gz":
+        "5bd662d293ab4dc8b71156daafbb42995bddbb765dbeac48c5fd74165dfb2d0d",
+    "strata-control-0.1.66-linux-aarch64.tar.gz":
+        "4d53d7cf560373b277762f15b0119ce53eeec08fcf628fce0c2a8ffc6aa23ff4",
+    "strata-control-0.1.66-macos-arm64.tar.gz":
+        "ca350cd719e9d3ab14317273b55107342abaa8dcac451380b35e4b7bd5f9a047",
+}
+
+# Where the user may have cloned https://github.com/Niko1221/Strata
+# Priority 0: the bundled copy shipped with this plugin (one-stop install).
+_PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
+_STRATA_SEARCH_PATHS = [
+    os.path.join(_PLUGIN_DIR, "Strata"),  # bundled runtime
+    r"C:\Strata",
+    r"D:\Strata",
+    r"E:\Strata",
+    r"F:\Strata",
+    # 整合包根下的 Strata（相对定位，随目录整体搬迁仍有效）
+    os.path.join(_PLUGIN_DIR, "..", "..", "..", "..", "Strata"),
+    os.path.join(_PLUGIN_DIR, "..", "..", "..", "..", "BSAI", "Strata"),
+    os.path.expanduser(r"~\Strata"),
+    os.path.expanduser(r"~\ProgramMine\Strata"),
+]
+
+# Where the model GGUFs live (already on disk per user)
+STRATA_MODEL_DIR = os.path.join(folder_paths.models_dir, "LLM", "Qwen3.8-Flash-Next")
+# Pre-converted Strata runtime data (packs, tokenizer, MTP) — lives in model dir
+# 路径：ComfyUI/models/LLM/Qwen3.8-Flash-Next/Strata-data/
+STRATA_DATA_DIR = os.path.join(STRATA_MODEL_DIR, "Strata-data")
+
+# Map quant names → run-*.bat filenames (must match files on disk)
+QUANT_OPTIONS = {
+    "Auto (auto)":             None,  # resolved by detect_best_quant()
+    "Q2_0 (fastest)":          "run-q2_0.bat",
+    "IQ2_XS (better)":         "run-iq2_xs.bat",
+    "IQ3_XXS (good)":          "run-iq3_xxs.bat",
+    "IQ3_S (best quality)":    "run-iq3_s.bat",
+}
+DEFAULT_QUANT_LABEL = "Auto (auto)"
+
+# Earlier builds and saved workflows persisted the old Chinese quant labels.
+# They are only mapped onto the current English labels on read; nothing new writes them.
+_LEGACY_QUANT_LABELS = {
+    "Auto (自动适配)": "Auto (auto)",
+    "Q2_0 (最快 / fastest)": "Q2_0 (fastest)",
+    "IQ2_XS (略好 / better)": "IQ2_XS (better)",
+    "IQ3_XXS (更好 / good)": "IQ3_XXS (good)",
+    "IQ3_S (最好 / best quality)": "IQ3_S (best quality)",
+}
+
+
+def normalize_quant_label(label):
+    """Accepted value guard: map a legacy (Chinese) quant label to the English one."""
+    if not isinstance(label, str):
+        return label
+    return _LEGACY_QUANT_LABELS.get(label, label)
+
+
+# Hardware tiers for auto-select: (min_vram_gb, min_ram_gb, label)
+_QUANT_TIERS = [
+    (32, 64, "IQ3_S (best quality)"),
+    (24, 48, "IQ3_XXS (good)"),
+    (16, 40, "IQ2_XS (better)"),
+    (0,  0,  "Q2_0 (fastest)"),  # always fits
+]
+
+# Global preferred-quant state file
+_PREF_QUANT_FILE = os.path.join(_PLUGIN_DIR, ".preferred_quant.txt")
+
+
+# ---------------------------------------------------------------------------
+# StrataManager
+# ---------------------------------------------------------------------------
+def _bsai_engine_dir(base):
+    """按 BSAI-llama.cpp 的 engine-selection.json 返回选中的 llama.cpp 引擎目录。
+
+    BSAI-llama.cpp 会按“显卡算力 + 驱动版本”在 CUDA 13 与 CUDA 12.4 两套构建之间
+    选择，并把结果写进 engine-selection.json。这里读取它，避免 Strata 侧在不同代次
+    显卡上写死同一个构建（30 系 / 20 系老驱动机器需要 CUDA 12.4 构建）。
+    """
+    import json as _json
+    sel = os.path.join(base, "engine-selection.json")
+    if not os.path.isfile(sel):
+        return base
+    try:
+        with open(sel, "r", encoding="utf-8") as f:
+            data = _json.load(f)
+        rel = str(data.get("selected") or ".")
+    except Exception:
+        return base
+    if rel in (".", "", "None", "none"):
+        return base
+    cand = os.path.join(base, rel)
+    if os.path.isfile(os.path.join(cand, "llama-server.exe")):
+        return cand
+    return base
+
+
+class StrataManager:
+    """Lightweight manager: probe health, optionally spawn Strata if a
+    run-<quant>.bat script is found. We do NOT auto-spawn by default because
+    loading a 125B MoE takes 1-3 minutes and locks VRAM/RAM."""
+
+    _lock = threading.Lock()
+    _proc = None
+    _detected_install = None
+
+    # ---------- quant preference ----------
+    @staticmethod
+    def detect_best_quant():
+        """Auto-detect the best fitting quant based on VRAM and RAM.
+
+        Returns a quant label string from QUANT_OPTIONS.
+        """
+        vram_gb = 0.0
+        ram_gb = 0.0
+        # VRAM via nvidia-smi
+        try:
+            import subprocess as _sp
+            out = _sp.run(
+                ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=5,
+            )
+            lines = [l.strip() for l in out.stdout.strip().splitlines() if l.strip()]
+            if lines:
+                vram_gb = float(lines[0]) / 1024.0  # MiB → GiB
+        except Exception:
+            pass
+        # RAM via psutil (falls back to os if psutil missing)
+        try:
+            import psutil
+            ram_gb = psutil.virtual_memory().total / (1024 ** 3)
+        except Exception:
+            try:
+                import ctypes
+                class MEMORYSTATUSEX(ctypes.Structure):
+                    _fields_ = [
+                        ("dwLength", ctypes.c_ulong),
+                        ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong),
+                        ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong),
+                        ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong),
+                        ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullExtendedVirtual", ctypes.c_ulonglong),
+                    ]
+                stat = MEMORYSTATUSEX()
+                stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+                ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat))
+                ram_gb = stat.ullTotalPhys / (1024 ** 3)
+            except Exception:
+                ram_gb = 32.0  # conservative default
+
+        for min_vram, min_ram, label in _QUANT_TIERS:
+            if vram_gb >= min_vram and ram_gb >= min_ram:
+                print(f"[BSAI-LLM-Strata] Auto-select: VRAM={vram_gb:.1f}GB RAM={ram_gb:.1f}GB → {label}")
+                return label
+        return "Q2_0 (fastest)"
+
+    @classmethod
+    def get_preferred_quant(cls):
+        """Read the user's preferred quant label (defaults to Auto)."""
+        try:
+            with open(_PREF_QUANT_FILE, "r", encoding="utf-8") as f:
+                label = normalize_quant_label(f.read().strip())
+            if label in QUANT_OPTIONS:
+                return label
+        except Exception:
+            pass
+        return DEFAULT_QUANT_LABEL
+
+    @classmethod
+    def set_preferred_quant(cls, label):
+        """Persist the preferred quant label."""
+        label = normalize_quant_label(label)
+        if label not in QUANT_OPTIONS:
+            return False
+        try:
+            with open(_PREF_QUANT_FILE, "w", encoding="utf-8") as f:
+                f.write(label)
+            return True
+        except Exception:
+            return False
+
+    @classmethod
+    def _bat_for_quant(cls, label):
+        """Resolve a quant label to a full run-*.bat path. 'Auto' is resolved."""
+        label = normalize_quant_label(label)
+        if label == "Auto (auto)":
+            label = cls.detect_best_quant()
+        if label not in QUANT_OPTIONS:
+            return None
+        install = cls.find_install()
+        if not install:
+            return None
+        bat_name = QUANT_OPTIONS.get(label)
+        if not bat_name:
+            return None
+        path = os.path.join(install, bat_name)
+        return path if os.path.exists(path) else None
+
+    # ---------- discovery ----------
+    @classmethod
+    def ensure_strata_installed(cls):
+        """Install the engine source into the plugin's Strata/ folder from the official
+        repository at the pinned commit, verified after checkout.
+
+        Only an explicit install action inside this plugin's own setup routine calls this
+        (the `setup` helper / START-HERE.bat run by the user outside the server); no web
+        route and no plugin load touches the network. Returns the path or None."""
+        target = os.path.join(_PLUGIN_DIR, "Strata")
+        # Already there? Only a copy that matches the pin may be used.
+        if os.path.isdir(target) and os.path.exists(os.path.join(target, "setup.py")):
+            ok_pin, msg_pin = cls._verify_install_pin(target)
+            if not ok_pin:
+                print(f"[BSAI-LLM-Strata] Refusing the existing Strata copy: {msg_pin}")
+                return None
+            # Apply BSAI custom patches (video analysis, UI improvements, etc.)
+            cls.apply_bsai_patches(target)
+            return target
+        try:
+            os.makedirs(target, exist_ok=True)
+            print(f"[BSAI-LLM-Strata] Installing Strata source at the pinned commit {STRATA_REPO_PIN[:8]} …")
+            subprocess.run(
+                ["git", "clone", "--no-checkout", "--filter=blob:none", STRATA_REPO_URL, target],
+                check=True, timeout=600,
+            )
+            subprocess.run(
+                ["git", "-C", target, "fetch", "--depth", "1", "origin", STRATA_REPO_PIN],
+                check=True, timeout=600,
+            )
+            subprocess.run(
+                ["git", "-C", target, "checkout", "--detach", STRATA_REPO_PIN],
+                check=True, timeout=180,
+            )
+            head = subprocess.run(
+                ["git", "-C", target, "rev-parse", "HEAD"],
+                capture_output=True, text=True, timeout=60,
+            ).stdout.strip()
+            if head != STRATA_REPO_PIN:
+                raise RuntimeError(f"checked-out commit {head} does not match the pin {STRATA_REPO_PIN}")
+            print(f"[BSAI-LLM-Strata] Strata source verified at {head[:8]}.")
+            cls._write_pin_marker(target)
+            cls.apply_bsai_patches(target)
+            return target
+        except Exception as e:
+            print(f"[BSAI-LLM-Strata] Strata source install failed: {e}")
+            shutil.rmtree(target, ignore_errors=True)
+            return None
+
+    @staticmethod
+    def apply_bsai_patches(strata_dir):
+        """Apply BSAI custom patches to Strata submodule (video analysis, UI improvements, etc.)"""
+        patches_dir = os.path.join(_PLUGIN_DIR, "bsai-patches")
+        if not os.path.isdir(patches_dir):
+            return
+        # Patch file mapping: (source_patch_file, target_relative_path)
+        patches = [
+            ("serve-web-app.js", os.path.join("serve", "web", "app.js")),
+            ("serve-web-index.html", os.path.join("serve", "web", "index.html")),
+            ("serve-web-bsai-logo.png", os.path.join("serve", "web", "bsai-logo.png")),
+            ("serve-server.py", os.path.join("serve", "server.py")),
+            ("serve-bsai-model-manager.py", "bsai_model_manager.py"),
+        ]
+        applied = 0
+        for patch_name, target_rel in patches:
+            patch_path = os.path.join(patches_dir, patch_name)
+            target_path = os.path.join(strata_dir, target_rel)
+            if not os.path.exists(patch_path):
+                continue
+            try:
+                os.makedirs(os.path.dirname(target_path), exist_ok=True)
+                shutil.copy2(patch_path, target_path)
+                applied += 1
+            except Exception as e:
+                print(f"[BSAI-LLM-Strata] 应用补丁 {patch_name} 失败: {e}")
+        if applied > 0:
+            print(f"[BSAI-LLM-Strata] 已应用 {applied} 个 BSAI 自定义补丁。")
+
+    @staticmethod
+    def _find_system_python():
+        """Find a system Python 3.10+ that supports venv creation.
+        ComfyUI embedded Python may not have venv.__main__."""
+        candidates = []
+        # py launcher
+        try:
+            r = subprocess.run(["py", "-3", "-c", "import sys; print(sys.executable)"],
+                             capture_output=True, text=True, timeout=5)
+            if r.returncode == 0 and r.stdout.strip():
+                candidates.append(r.stdout.strip())
+        except Exception:
+            pass
+        # python on PATH
+        try:
+            r = subprocess.run(["python", "-c", "import sys; print(sys.executable)"],
+                             capture_output=True, text=True, timeout=5)
+            if r.returncode == 0 and r.stdout.strip():
+                candidates.append(r.stdout.strip())
+        except Exception:
+            pass
+        # Common install paths
+        local_appdata = os.environ.get("LOCALAPPDATA", "")
+        for ver in ("313", "312", "311", "310"):
+            p = os.path.join(local_appdata, "Programs", "Python", f"Python{ver}", "python.exe")
+            if os.path.exists(p):
+                candidates.append(p)
+        # Validate each candidate can run venv
+        for p in candidates:
+            try:
+                r = subprocess.run([p, "-c", "import venv; print('venv OK')"],
+                                 capture_output=True, text=True, timeout=5)
+                if r.returncode == 0:
+                    return p
+            except Exception:
+                continue
+        return None
+
+    @classmethod
+    def _python_runtime_ok(cls, p):
+        """校验解释器可执行且带 pip。本流程直接用解释器、不建虚拟环境，因此不再要求 venv 模块
+        （整合包嵌入式 Python 常缺 venv.__main__，但 pip 与依赖齐全即可直接运行）。"""
+        try:
+            if not p or not os.path.isfile(p):
+                return False
+            r = subprocess.run([p, "-c", "import sys, pip; print('runtime OK')"],
+                               capture_output=True, text=True, timeout=10)
+            return r.returncode == 0
+        except Exception:
+            return False
+
+    @classmethod
+    def _find_bundled_python(cls):
+        """优先返回整合包内置 Python：先取正在运行 ComfyUI 的解释器（通常即包内 python.exe），
+        再按候选相对路径在包根内探测；找不到返回 None。"""
+        root = cls._package_root()
+        try:
+            exe = sys.executable
+            if exe and os.path.isfile(exe):
+                if not root or os.path.normcase(os.path.abspath(exe)).startswith(
+                        os.path.normcase(os.path.abspath(root))):
+                    return exe
+        except Exception:
+            pass
+        if root:
+            rel = cls._find_python_rel(root)
+            if rel:
+                p = os.path.join(root, rel)
+                if os.path.isfile(p):
+                    return p
+        return None
+
+    @classmethod
+    def ensure_strata_venv(cls):
+        """优先使用整合包内置 Python 运行 Strata；内置不可用时回退系统 Python。No venv needed."""
+        install = cls.find_install()
+        if not install:
+            return None
+        # 优先整合包内置 Python（随 ComfyUI 一起启动的解释器 / 包内 python\python.exe）
+        sys_python = None
+        py_label = "系统"
+        bundled = cls._find_bundled_python()
+        if bundled and cls._python_runtime_ok(bundled):
+            sys_python = bundled
+            py_label = "整合包"
+        else:
+            sys_python = cls._find_system_python()
+        if not sys_python:
+            print("[BSAI-LLM-Strata] 找不到可用的 Python 3.10+（整合包内置 / 系统均不可用）。")
+            print("[BSAI-LLM-Strata] 请确认整合包 python\\python.exe 完整，或手动安装 Python 3.10+ 后重启 ComfyUI。")
+            return None
+        # Verify deps are installed
+        try:
+            r = subprocess.run(
+                [sys_python, "-c", "import numpy, jinja2, yaml, requests, PIL, tqdm, psutil, regex, markupsafe, colorama; print('deps OK')"],
+                capture_output=True, text=True, timeout=10,
+            )
+            if r.returncode == 0:
+                print(f"[BSAI-LLM-Strata] 使用{py_label} Python: {sys_python}")
+                return sys_python
+            else:
+                # Auto-install missing dependencies (default pip index — no mirror override)
+                print("[BSAI-LLM-Strata] 检测到缺少依赖，正在自动安装 ...")
+                deps = "numpy jinja2 pyyaml tqdm requests cmake ninja pillow psutil markupsafe certifi charset-normalizer idna urllib3 colorama regex".split()
+                r2 = subprocess.run(
+                    [sys_python, "-m", "pip", "install", deps],
+                    capture_output=True, text=True, timeout=300,
+                )
+                if r2.returncode == 0:
+                    print("[BSAI-LLM-Strata] 依赖安装完成。")
+                    return sys_python
+                else:
+                    print(f"[BSAI-LLM-Strata] 依赖安装失败: {r2.stderr[-300:]}")
+                    return None
+        except Exception as e:
+            print(f"[BSAI-LLM-Strata] 检查依赖失败: {e}")
+            return None
+
+    @staticmethod
+    def _detect_available_quants():
+        """Scan model directory and find which quants are already downloaded.
+        Returns list of (quant_name, gguf_dir) tuples, sorted by quality ascending."""
+        if not os.path.isdir(STRATA_MODEL_DIR):
+            return []
+        found = []
+        # Check root directory and all subdirectories
+        search_dirs = [STRATA_MODEL_DIR]
+        for d in os.listdir(STRATA_MODEL_DIR):
+            sub = os.path.join(STRATA_MODEL_DIR, d)
+            if os.path.isdir(sub):
+                search_dirs.append(sub)
+        # Scan each directory for GGUF files
+        for d in search_dirs:
+            try:
+                files = os.listdir(d)
+            except Exception:
+                continue
+            # Look for quant patterns in filenames
+            for f in files:
+                low = f.lower()
+                if not low.endswith(".gguf"):
+                    continue
+                # Detect quant type
+                if "iq3_s" in low or "iq3-s" in low:
+                    quant = "IQ3_S"
+                elif "iq3_xxs" in low or "iq3-xxs" in low:
+                    quant = "IQ3_XXS"
+                elif "iq2_xs" in low or "iq2-xs" in low:
+                    quant = "IQ2_XS"
+                elif "q2_0" in low or "q2-0" in low:
+                    quant = "Q2_0"
+                elif "q4_xs" in low or "q4-xs" in low:
+                    quant = "Q4_XS"
+                else:
+                    continue
+                # Make sure it's a model GGUF (not mmproj, not mtp)
+                if "mmproj" in low or "mtp" in low:
+                    continue
+                # Only add once per quant
+                if not any(q == quant for q, _ in found):
+                    found.append((quant, d))
+                break  # one file per dir is enough to confirm
+        # Sort by quality: IQ3_S highest quality first, Q2_0 fastest last
+        order = {"IQ3_S": 0, "IQ3_XXS": 1, "IQ2_XS": 2, "Q2_0": 3, "Q4_XS": 4}
+        found.sort(key=lambda x: order.get(x[0], 99))
+        return found
+
+    @staticmethod
+    def _sha256_file(path, chunk=1 << 20):
+        import hashlib
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for block in iter(lambda: f.read(chunk), b""):
+                h.update(block)
+        return h.hexdigest()
+
+    @classmethod
+    def _verify_release_artifacts(cls, install):
+        """Check downloaded release archives against pinned hashes.
+
+        Hashes come from _PINNED_ARTIFACT_SHA256 (install-manifest.txt of the pinned release)
+        and, as a fallback, from the SHA256SUMS.txt of that same tag. Returns
+        ("ok" | "none" | "mismatch", message): a mismatch must stop the install, while
+        "none" only means the pinned upstream setup already verified the archive against
+        the digest of the pinned release and then deleted it."""
+        candidates = []
+        for root, _dirs, files in os.walk(install):
+            for f in files:
+                if f.lower().endswith((".zip", ".tar.gz", ".tgz")):
+                    candidates.append(os.path.join(root, f))
+        if not candidates:
+            return "none", "no downloaded archive left to hash"
+        sums = dict(_PINNED_ARTIFACT_SHA256)
+        try:
+            with urllib.request.urlopen(STRATA_SUMS_URL, timeout=60) as r:
+                for line in r.read().decode("utf-8", "replace").splitlines():
+                    parts = line.split()
+                    if len(parts) == 2:
+                        sums.setdefault(parts[1].lstrip("*"), parts[0].lower())
+        except Exception as e:
+            print(f"[BSAI-LLM-Strata] Could not read the pinned SHA256SUMS.txt: {e}")
+        verified = 0
+        for path in candidates:
+            name = os.path.basename(path)
+            want = sums.get(name)
+            if not want:
+                print(f"[BSAI-LLM-Strata] No pinned checksum for {name}; not verified.")
+                continue
+            got = cls._sha256_file(path)
+            if got != want:
+                return "mismatch", f"checksum mismatch for {name} ({got} != {want})"
+            verified += 1
+            print(f"[BSAI-LLM-Strata] SHA256 verified: {name}")
+        if verified == 0:
+            return "none", "no downloaded artifact matched a pinned checksum"
+        return "ok", f"{verified} release archive(s) verified"
+
+    @classmethod
+    def ensure_strata_engine(cls):
+        """Auto-run setup.py to download engine binary and prepare model data.
+        Auto-detects available quants and uses the best one.
+        Auto-retries once on failure.
+        Returns True on success, False on failure."""
+        install = cls.find_install()
+        if not install:
+            return False
+        # Use system Python directly, no venv
+        venv_python = cls.ensure_strata_venv()
+        if not venv_python:
+            return False
+        # Engine binaries found in the model directory are not used: they are not covered
+        # by the pinned release digest, so they are neither copied nor executed here.
+        for model_engine_dir in (os.path.join(STRATA_MODEL_DIR, "engine"),
+                                 os.path.join(STRATA_DATA_DIR, "engine")):
+            if os.path.isdir(model_engine_dir) and os.path.exists(
+                    os.path.join(model_engine_dir, "strata.exe")):
+                print(f"[BSAI-LLM-Strata] Ignoring {model_engine_dir}: engine files must come from the "
+                      f"pinned release {STRATA_RELEASE_TAG}, not from an unverified copy.")
+
+        # Check if run-*.bat already exists (engine already set up)
+        existing_runs = [f for f in os.listdir(install) if f.startswith("run-") and f.endswith(".bat")]
+        if existing_runs:
+            return True
+        # Check if engine binary already exists (e.g. copied manually)
+        # Check both common locations: engine/strata.exe and ./strata.exe
+        strata_exe_paths = [
+            os.path.join(install, "engine", "strata.exe"),
+            os.path.join(install, "strata.exe"),
+        ]
+        strata_exe = None
+        for p in strata_exe_paths:
+            if os.path.exists(p):
+                strata_exe = p
+                break
+        if strata_exe:
+            print("[BSAI-LLM-Strata] 检测到引擎二进制已存在，跳过下载步骤 …")
+            # Auto-detect available quants and generate json config + run-*.bat
+            available = cls._detect_available_quants()
+            if available:
+                best_quant, best_dir = available[0]
+                print(f"[BSAI-LLM-Strata] 检测到已有的量化模型: {best_quant}")
+                # Generate json config
+                ok_gen, msg_gen = cls._refresh_json_config(best_quant)
+                if ok_gen:
+                    print(f"[BSAI-LLM-Strata] 配置文件生成完成。")
+                    # Generate run-*.bat
+                    bat_name = f"run-{best_quant.lower().replace('_', '_')}.bat"
+                    # Map quant name to bat filename
+                    quant_map = {"Q2_0": "run-q2_0.bat", "IQ2_XS": "run-iq2_xs.bat",
+                                 "IQ3_XXS": "run-iq3_xxs.bat", "IQ3_S": "run-iq3_s.bat"}
+                    bat_name = quant_map.get(best_quant, f"run-{best_quant.lower()}.bat")
+                    bat_path = os.path.join(install, bat_name)
+                    if not os.path.exists(bat_path):
+                        bat_content = f'''@echo off
+title BSAI Strata {best_quant}
+cd /d "{install}"
+"{venv_python}" "bsai_model_manager.py" "{best_quant}"
+if errorlevel 1 pause
+'''
+                        with open(bat_path, "w", encoding="utf-8") as f:
+                            f.write(bat_content)
+                        print(f"[BSAI-LLM-Strata] 启动脚本已生成: {bat_name}")
+                    return True
+                else:
+                    print(f"[BSAI-LLM-Strata] 配置文件生成失败: {msg_gen}")
+            else:
+                print("[BSAI-LLM-Strata] 未检测到已有量化模型，需要运行 setup.py 准备模型数据。")
+        # Auto-detect available quants
+        available = cls._detect_available_quants()
+        if available:
+            # Pick the fastest available quant (first in sorted list)
+            best_quant, best_dir = available[0]
+            print(f"[BSAI-LLM-Strata] 检测到已有的量化模型: {best_quant}")
+            print(f"[BSAI-LLM-Strata] 模型目录: {best_dir}")
+        else:
+            # No pre-downloaded models, let setup.py download default
+            best_quant = None
+            best_dir = None
+            print("[BSAI-LLM-Strata] 未检测到已有模型，setup.py 将自动下载默认模型 …")
+        # Auto-install all dependencies (default pip index — no mirror override)
+        print("[BSAI-LLM-Strata] 正在自动安装 Strata 依赖包 ...")
+        deps_list = ["numpy", "jinja2", "regex", "pyyaml", "tqdm", "requests", "pillow", "psutil", "markupsafe", "certifi", "charset-normalizer", "idna", "urllib3", "colorama"]
+        r_deps = subprocess.run(
+            [venv_python, "-m", "pip", "install"] + deps_list,
+            capture_output=True, text=True, timeout=300,
+        )
+        print(f"[BSAI-LLM-Strata] pip install stdout: {r_deps.stdout[-500:]}")
+        print(f"[BSAI-LLM-Strata] pip install stderr: {r_deps.stderr[-500:]}")
+        if r_deps.returncode == 0:
+            print("[BSAI-LLM-Strata] 依赖包安装完成。")
+        else:
+            print(f"[BSAI-LLM-Strata] 依赖包安装失败，继续尝试运行 setup.py ...")
+        # Build setup.py args
+        args = [venv_python, "setup.py", "--yes", "--no-start"]
+        if best_quant:
+            args.extend(["--model", best_quant])
+        if best_dir:
+            args.extend(["--gguf-dir", best_dir])
+        args.extend(["--models-dir", STRATA_MODEL_DIR])
+        # Any archive already on disk has to match the pinned digest before setup.py is
+        # allowed to unpack it; a mismatch stops the run.
+        status_pre, msg_pre = cls._verify_release_artifacts(install)
+        if status_pre == "mismatch":
+            print(f"[BSAI-LLM-Strata] Refusing to run setup.py: {msg_pre}")
+            return False
+        # Run setup.py with one retry; only the pinned release URL is ever offered.
+        max_retries = 2
+        for attempt in range(1, max_retries + 1):
+            try:
+                if attempt == 1:
+                    print("[BSAI-LLM-Strata] 首次使用，正在自动下载 Strata 引擎二进制并准备模型数据 …")
+                    print("[BSAI-LLM-Strata] 这可能需要几分钟到十几分钟，请耐心等待 …")
+                else:
+                    print(f"[BSAI-LLM-Strata] 第 {attempt} 次重试自动安装引擎 …")
+                    # Clean up corrupted download files before retrying
+                    for f in ["strata-windows-x64.zip", "strata-windows-x64.zip.part"]:
+                        p = os.path.join(install, f)
+                        if os.path.exists(p):
+                            print(f"[BSAI-LLM-Strata] 清理损坏的下载文件: {f}")
+                            try:
+                                os.remove(p)
+                            except Exception:
+                                pass
+                # Pinned release only: no third-party proxy mirrors, no `latest`.
+                env = os.environ.copy()
+                env["STRATA_PREBUILT_URL"] = STRATA_RELEASE_BASE
+                r = subprocess.run(
+                    args,
+                    cwd=install,
+                    capture_output=True, text=True, timeout=1800,  # 30 min timeout
+                    env=env,
+                )
+                if r.returncode != 0:
+                    print(f"[BSAI-LLM-Strata] setup.py 失败 (exit {r.returncode}):")
+                    print(f"[BSAI-LLM-Strata] stdout: {r.stdout[-500:] if r.stdout else '(empty)'}")
+                    print(f"[BSAI-LLM-Strata] stderr: {r.stderr[-500:] if r.stderr else '(empty)'}")
+                    raise subprocess.CalledProcessError(r.returncode, args, output=r.stdout, stderr=r.stderr)
+                # Verify run-*.bat was created
+                new_runs = [f for f in os.listdir(install) if f.startswith("run-") and f.endswith(".bat")]
+                if new_runs:
+                    status, msg_verify = cls._verify_release_artifacts(install)
+                    if status == "mismatch":
+                        print(f"[BSAI-LLM-Strata] Release verification failed: {msg_verify}")
+                        return False
+                    if status == "ok":
+                        print(f"[BSAI-LLM-Strata] Strata 引擎安装完成并通过校验（{msg_verify}）。")
+                    else:
+                        print("[BSAI-LLM-Strata] Strata 引擎安装完成（引擎包已由固定版本的上游 setup.py "
+                              "按 release 摘要校验后解包，本地无残留包可再校验）。")
+                    return True
+                else:
+                    print("[BSAI-LLM-Strata] setup.py 运行完成，但未找到 run-*.bat，可能未完全成功。")
+                    return False
+            except Exception as e:
+                print(f"[BSAI-LLM-Strata] 自动安装引擎失败 (尝试 {attempt}/{max_retries}): {e}")
+                if attempt < max_retries:
+                    print("[BSAI-LLM-Strata] 等待 10 秒后自动重试 …")
+                    import time
+                    time.sleep(10)
+        print("[BSAI-LLM-Strata] 自动安装引擎失败，请手动运行 START-HERE.bat 完成安装。")
+        return False
+
+    _PIN_MARKER_NAME = ".bsai-pin"
+
+    @classmethod
+    def _verify_engine_artifacts_present(cls, install):
+        """Fallback integrity gate for offline / unpinned installs.
+
+        When the pinned commit is unreachable (mirror 403, GitHub unreachable) the git
+        HEAD cannot be re-checked out to STRATA_REPO_PIN. Instead of refusing to launch
+        the working local copy, require the runtime that StrataManager actually spawns
+        to be present: a start script plus a valid engine component manifest pointing
+        at an existing entrypoint. Missing one of these fails closed; present them and
+        the copy is treated as usable."""
+        if not install or not os.path.isdir(install):
+            return False, "install folder missing"
+        has_script = any(
+            os.path.exists(os.path.join(install, f))
+            for f in ("START-HERE.bat", "setup.py")
+        )
+        if not has_script:
+            return False, "no START-HERE.bat / setup.py in install"
+        comp = os.path.join(install, "engine", "engine-component.json")
+        if os.path.isfile(comp):
+            try:
+                with open(comp, "r", encoding="utf-8") as f:
+                    meta = json.load(f)
+                entry = str(meta.get("entrypoint") or "strata.exe")
+                if not os.path.isfile(os.path.join(install, "engine", entry)):
+                    return False, f"engine entrypoint {entry} missing"
+            except Exception as e:
+                return False, f"cannot read engine-component.json: {e}"
+        elif not os.path.isfile(os.path.join(install, "engine", "strata.exe")):
+            return False, "engine/strata.exe missing"
+        return True, "local engine artifacts present (offline fallback)"
+
+    @classmethod
+    def _verify_install_pin(cls, install):
+        """Verify the install before every use.
+
+        A git checkout has to sit on STRATA_REPO_PIN; a copied install has to carry a
+        `.bsai-pin` marker written at install time. When the pinned commit cannot be
+        fetched (offline / mirror blocked), a local copy whose engine artifacts are
+        intact is accepted through `_verify_engine_artifacts_present` instead of being
+        refused outright."""
+        if not install:
+            return False, ("No Strata install found. Install the engine from the pinned commit "
+                           f"{STRATA_REPO_PIN[:8]} outside ComfyUI, then restart ComfyUI.")
+        if os.path.isdir(os.path.join(install, ".git")):
+            try:
+                head = subprocess.run(
+                    ["git", "-C", install, "rev-parse", "HEAD"],
+                    capture_output=True, text=True, timeout=30,
+                ).stdout.strip()
+            except Exception as e:
+                return False, f"Could not read the checkout commit of {install}: {e}"
+            if head == STRATA_REPO_PIN:
+                return True, f"pinned checkout {STRATA_REPO_PIN[:8]}"
+            # HEAD diverged from the pin. Accept only when the local engine runtime
+            # is intact; the commit check itself could not be re-verified offline.
+            ok_fb, msg_fb = cls._verify_engine_artifacts_present(install)
+            if ok_fb:
+                print(f"[BSAI-LLM-Strata] NOTE: git HEAD {head[:8]} != pin {STRATA_REPO_PIN[:8]} "
+                      f"(pin unreachable offline); accepting local engine artifacts: {msg_fb}.")
+                return True, f"unpinned local copy, engine artifacts present ({msg_fb})"
+            return False, (f"The Strata checkout at {install} is at {head or '?'} but the pinned "
+                           f"commit is {STRATA_REPO_PIN}, and local engine artifacts are incomplete "
+                           f"({msg_fb}). Re-install the engine from the pinned commit outside ComfyUI.")
+        marker = os.path.join(install, cls._PIN_MARKER_NAME)
+        if os.path.isfile(marker):
+            try:
+                with open(marker, "r", encoding="utf-8") as f:
+                    pin = f.read().strip()
+            except Exception as e:
+                return False, f"Could not read {cls._PIN_MARKER_NAME} in {install}: {e}"
+            if pin != STRATA_REPO_PIN:
+                ok_fb, msg_fb = cls._verify_engine_artifacts_present(install)
+                if ok_fb:
+                    print(f"[BSAI-LLM-Strata] NOTE: pin marker records {pin[:8]} != "
+                          f"{STRATA_REPO_PIN[:8]}; accepting local engine artifacts: {msg_fb}.")
+                    return True, f"unpinned copy, engine artifacts present ({msg_fb})"
+                return False, (f"{cls._PIN_MARKER_NAME} in {install} records {pin or '?'} but the pinned "
+                               f"commit is {STRATA_REPO_PIN}, and engine artifacts are incomplete.")
+            return True, f"pinned copy {STRATA_REPO_PIN[:8]}"
+        # No marker and no .git: fall back to engine-artifact presence check.
+        ok_fb, msg_fb = cls._verify_engine_artifacts_present(install)
+        if ok_fb:
+            print(f"[BSAI-LLM-Strata] NOTE: no {cls._PIN_MARKER_NAME} marker; accepting local "
+                  f"engine artifacts: {msg_fb}.")
+            return True, f"unpinned copy, engine artifacts present ({msg_fb})"
+        return False, (f"The Strata copy at {install} carries no {cls._PIN_MARKER_NAME} marker, so it "
+                       f"cannot be pinned to {STRATA_REPO_PIN[:8]}, and engine artifacts are "
+                       f"incomplete ({msg_fb}). Re-install the engine from the pinned commit outside "
+                       f"ComfyUI and restart ComfyUI.")
+
+    @classmethod
+    def _write_pin_marker(cls, install):
+        """Record the verified commit next to a copied install."""
+        try:
+            with open(os.path.join(install, cls._PIN_MARKER_NAME), "w", encoding="utf-8") as f:
+                f.write(STRATA_REPO_PIN + "\n")
+        except Exception as e:
+            print(f"[BSAI-LLM-Strata] Could not write the pin marker: {e}")
+
+    @classmethod
+    def find_install(cls):
+        """Return an install folder verified against the pin; re-verified on every call."""
+        if cls._detected_install is not None:
+            ok_pin, msg_pin = cls._verify_install_pin(cls._detected_install)
+            if ok_pin:
+                return cls._detected_install
+            print(f"[BSAI-LLM-Strata] Ignoring {cls._detected_install}: {msg_pin}")
+            cls._detected_install = None
+        for p in _STRATA_SEARCH_PATHS:
+            if os.path.isdir(p) and (
+                os.path.exists(os.path.join(p, "START-HERE.bat"))
+                or os.path.exists(os.path.join(p, "setup.py"))
+            ):
+                ok_pin, msg_pin = cls._verify_install_pin(p)
+                if not ok_pin:
+                    print(f"[BSAI-LLM-Strata] Ignoring {p}: {msg_pin}")
+                    continue
+                cls._detected_install = p
+                return p
+        # Not found. Detection only: an install runs from an explicit user action
+        # (`ensure_strata_installed`), never as a side effect of a health request.
+        return None
+
+    @classmethod
+    def list_run_scripts(cls):
+        install = cls.find_install()
+        if not install:
+            return []
+        out = []
+        for f in os.listdir(install):
+            low = f.lower()
+            if low.startswith("run-") and low.endswith(".bat"):
+                out.append(os.path.join(install, f))
+        return sorted(out)
+
+    @classmethod
+    def stop(cls, timeout=15.0):
+        """Terminate the running Strata server (run-*.bat + child processes)."""
+        proc = cls._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(timeout)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+            if proc.poll() is None:
+                try:
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                                   capture_output=True, timeout=10)
+                except Exception:
+                    pass
+        cls._proc = None
+        return {"ok": True}
+
+    # ---------- health ----------
+    @classmethod
+    def health(cls, timeout=1.5):
+        url = f"http://{DEFAULT_STRATA_HOST}:{DEFAULT_STRATA_PORT}/v1/models"
+        try:
+            status, body = _blocking_get_json(url, timeout=timeout)
+            data = json.loads(body)
+            return {"ok": True, "models": [m.get("id", "?") for m in data.get("data", [])]}
+        except Exception as e:
+            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+    # ---------- BSAI_Strata服务.bat launcher (regenerated every ComfyUI start) ----------
+    _LAUNCHER_BAT_NAME = "BSAI_Strata服务.bat"
+
+    # 不同整合包的 Python 相对候选（按优先级）
+    _PY_CANDIDATES_REL = (
+        r"python_embeded_cuda\python.exe",   # BSAI Pro 新整合包（G 盘）
+        r"python\python.exe",                # 绘世/BSAI 旧整合包（C 盘）
+        r"python_embeded\python.exe",        # 标准嵌入式整合包
+    )
+
+    @classmethod
+    def _package_root(cls):
+        """ComfyUI 整合包根目录（绘世启动器.exe 同级）。
+
+        custom_nodes 的上级是 ComfyUI，再上一级即整合包根。
+        """
+        try:
+            cand = os.path.dirname(os.path.dirname(_CUSTOM_NODES_ROOT))
+            if os.path.isdir(cand) and (
+                os.path.isfile(os.path.join(cand, "绘世启动器.exe"))
+                or os.path.isdir(os.path.join(cand, "ComfyUI", "custom_nodes"))
+            ):
+                return cand
+        except Exception:
+            pass
+        return None
+
+    @classmethod
+    def _find_python_rel(cls, root):
+        """在整合包根内探测可用的 python.exe，返回相对 root 的路径；找不到返回 None。
+
+        兼容不同环境包：python_embeded_cuda / python / python_embeded / python_envs 多环境目录。
+        """
+        for rel in cls._PY_CANDIDATES_REL:
+            if os.path.isfile(os.path.join(root, rel)):
+                return rel
+        envs = os.path.join(root, "python_envs")
+        if os.path.isdir(envs):
+            try:
+                for d in sorted(os.listdir(envs)):
+                    p = os.path.join(envs, d, "Scripts", "python.exe")
+                    if os.path.isfile(p):
+                        return os.path.relpath(p, root)
+            except Exception:
+                pass
+        return None
+
+    @classmethod
+    def _json_native_ok(cls, install, low):
+        """校验 strata-<low>.json 的 --native 主模型文件真实存在（跨机器一致性，
+        与 manager available_models 对齐）。"""
+        jp = os.path.join(install, f"strata-{low}.json")
+        if not os.path.isfile(jp):
+            return False
+        try:
+            with open(jp, "r", encoding="utf-8-sig") as f:
+                cfg = json.load(f)
+            args = cfg.get("args") or []
+            for i, a in enumerate(args):
+                if a == "--native" and i + 1 < len(args):
+                    return os.path.isfile(args[i + 1])
+            return True
+        except Exception:
+            return False
+
+    @classmethod
+    def _pick_quant(cls, install):
+        """选择本机实际可用的 quant：优先 preferred/detect，但 json 与
+        --native 主模型文件都必须真实存在；否则回退到验证通过的 strata-*.json。
+
+        Returns (quant_upper, quant_lower) e.g. ("IQ3_S", "iq3_s").
+        """
+        label = cls.get_preferred_quant()
+        label = normalize_quant_label(label)
+        if label == "Auto (auto)":
+            label = cls.detect_best_quant()
+        pair = cls._QUANT_JSON_MAP.get(label)
+        if not pair:
+            pair = ("Q2_0", "Q2_0")
+        lower, upper = pair[0], pair[1]
+        if cls._json_native_ok(install, lower):
+            return upper, lower
+        # 现有可用 json 兜底（json + 模型文件都真实存在才算可用）
+        try:
+            jsons = sorted(f for f in os.listdir(install) if f.startswith("strata-") and f.endswith(".json"))
+            for jn in jsons:
+                low = jn[len("strata-"):-len(".json")]
+                if not cls._json_native_ok(install, low):
+                    continue
+                for (l2, u2) in cls._QUANT_JSON_MAP.values():
+                    if l2 == low:
+                        return u2, l2
+        except Exception:
+            pass
+        return upper, lower
+
+    @classmethod
+    def ensure_bsai_launcher(cls):
+        """每次 ComfyUI 启动时调用：在整合包根（绘世启动器.exe 旁）覆盖生成
+        BSAI_Strata服务.bat，内容全部为相对路径（基于 %~dp0），Python 与 quant
+        按本机环境包自动探测。
+
+        该启动器只等待用户双击运行；插件节点不再自动拉起 Strata。
+        """
+        try:
+            root = cls._package_root()
+            if not root:
+                print("[BSAI-LLM-Strata] 未定位整合包根目录，跳过启动器生成。")
+                return None
+            install = cls.find_install()
+            if not install:
+                print("[BSAI-LLM-Strata] Strata 运行时未安装，跳过启动器生成。")
+                return None
+            py_rel = cls._find_python_rel(root)
+            if not py_rel:
+                # 整合包内无 Python：回退到 PATH 中的 python 命令（非相对，极端情况）
+                py_rel = "python"
+                print("[BSAI-LLM-Strata] 整合包内未找到 python.exe，启动器将使用 PATH 中的 python 命令。")
+            # 跨机器/自由切换：为本机所有已下载模型的 quant 自动生成 strata-<quant>.json。
+            # 模型 gguf 真实存在的 quant 才会生成成功；未下载的自动跳过。
+            # 这样任何用户装好模型后，前端 /api/models 与启动器都能自由切换。
+            available_ups = []
+            seen = set()
+            for label, (low, up) in cls._QUANT_JSON_MAP.items():
+                if up in seen:
+                    continue
+                seen.add(up)
+                jp = os.path.join(install, f"strata-{low}.json")
+                if os.path.isfile(jp) and cls._json_native_ok(install, low):
+                    available_ups.append(up)
+                    continue
+                try:
+                    ok, _msg = cls._refresh_json_config(label)
+                    if ok and cls._json_native_ok(install, low):
+                        available_ups.append(up)
+                except Exception:
+                    pass
+            if available_ups:
+                print(f"[BSAI-LLM-Strata] 可用模型配置: {', '.join(available_ups)}")
+            else:
+                print("[BSAI-LLM-Strata] 未检测到已下载的 Strata 模型（请先将模型 gguf 放入 "
+                      "ComfyUI/models/LLM/Qwen3.8-Flash-Next/<QUANT>/ 目录）")
+            # 全部 json 就绪后再选 bat 默认 quant（preferred 优先，模型文件校验通过）
+            quant_upper, quant_lower = cls._pick_quant(install)
+            bat = os.path.join(root, cls._LAUNCHER_BAT_NAME)
+            template = (
+                "@echo off\r\n"
+                "chcp 65001 >nul\r\n"
+                "title BSAI Strata 服务 - 双击启动\r\n"
+                "echo ======================================\r\n"
+                "echo    BSAI Strata LLM Service\r\n"
+                "echo ======================================\r\n"
+                "echo.\r\n"
+                "\r\n"
+                "set \"PKG=%~dp0\"\r\n"
+                "set \"PY=%PKG%{PY}\"\r\n"
+                "set \"STRATA=%PKG%{STRATA}\"\r\n"
+                "\r\n"
+                "if not exist \"%PY%\" (\r\n"
+                "    echo [BSAI] 未找到 Python: %PY%\r\n"
+                "    pause\r\n"
+                "    exit /b 1\r\n"
+                ")\r\n"
+                "if not exist \"%STRATA%\" (\r\n"
+                "    echo [BSAI] 未找到 Strata 运行时: %STRATA%\r\n"
+                "    echo [BSAI] 请先完成 Strata 引擎安装\r\n"
+                "    pause\r\n"
+                "    exit /b 1\r\n"
+                ")\r\n"
+                "\r\n"
+                "cd /d \"%STRATA%\"\r\n"
+                "echo [BSAI] 正在启动 Strata 服务 ({QUANT}) ...\r\n"
+                "echo [BSAI] 首次加载 125B 模型可能需要 1-3 分钟，请耐心等待\r\n"
+                "\"%PY%\" \"bsai_model_manager.py\" \"{QUANT}\"\r\n"
+                "if errorlevel 1 (\r\n"
+                "    echo.\r\n"
+                "    echo [BSAI] Strata 服务启动失败，请查看上方日志\r\n"
+                "    pause\r\n"
+                ")\r\n"
+            ).format(PY=py_rel, STRATA=os.path.relpath(install, root), QUANT=quant_upper)
+            # UTF-8 编码 + bat 首行 chcp 65001：保证中文提示不乱码
+            with open(bat, "w", encoding="utf-8", errors="replace") as f:
+                f.write(template)
+            print(f"[BSAI-LLM-Strata] 已生成启动器 {bat}（Python={py_rel}, quant={quant_upper}；双击启动 Strata 服务；未启动则节点不自动拉起）")
+            return bat
+        except Exception as e:
+            print(f"[BSAI-LLM-Strata] 生成 BSAI_Strata服务.bat 失败: {e}")
+            return None
+
+    # ---------- ensure running (manual launcher mode: never auto-spawn) ----------
+    @classmethod
+    def ensure_running(cls, wait_timeout=420.0, poll_interval=3.0, quant_label=None):
+        """Block until Strata is reachable, auto-starting the service when needed.
+
+        Returns (ok, message). Called by any BSAI node before hitting /v1.
+
+        wait_timeout defaults to 420s: a 125B MoE cold start after another big engine
+        (e.g. DeepSeek V4.1) has just released VRAM/RAM can take 3-4 minutes
+        (profile prefill + pinned RAM copy + vision warm-up), so the old 240s window
+        reported a spurious timeout while the engine was still loading in the
+        background. The internal model-manager wait_for_engine allows 600s, so 420s
+        stays well within it.
+        """
+        h = cls.health(timeout=1.0)
+        if h.get("ok"):
+            return True, "already_running"
+
+        # The launcher only ever starts a pinned install.
+        ok_pin, msg_pin = cls._verify_install_pin(cls.find_install())
+        if not ok_pin:
+            return False, msg_pin
+
+        # Not up — keep config fresh so the launcher starts with correct paths.
+        label = normalize_quant_label(quant_label or cls.get_preferred_quant())
+        if label == "Auto (auto)":
+            label = cls.detect_best_quant()
+        ok_gen, msg_gen = cls._refresh_json_config(label)
+        if not ok_gen:
+            print(f"[BSAI-LLM-Strata] Warning: json config refresh failed: {msg_gen}")
+        launcher = os.path.join(cls._package_root() or "", cls._LAUNCHER_BAT_NAME)
+        if not (launcher and os.path.exists(launcher)):
+            return False, "Strata is not running and the BSAI_Strata service launcher was not found. Please check the plugin install."
+        # The launcher starts the manager, which spawns server.py + strata.exe. A cold
+        # 125B MoE load after another big engine released VRAM/RAM can exceed 240s;
+        # poll until wait_timeout (see the default in the signature).
+        if not (cls._proc is not None and cls._proc.poll() is None):
+            import subprocess as _sp
+            flags = _sp.CREATE_NEW_CONSOLE if sys.platform == "win32" else 0
+            try:
+                cls._proc = _sp.Popen(
+                    ["cmd.exe", "/c", launcher],
+                    cwd=os.path.dirname(launcher),
+                    creationflags=flags,
+                    close_fds=True,
+                )
+                print(f"[BSAI-LLM-Strata] Strata 服务未运行，已自动启动: {launcher} (pid {cls._proc.pid})")
+            except Exception as e:
+                return False, f"auto-starting Strata failed: {type(e).__name__}: {e}"
+        import time as _t
+        deadline = _t.time() + wait_timeout
+        while _t.time() < deadline:
+            _t.sleep(poll_interval)
+            if cls.health(timeout=1.0).get("ok"):
+                return True, "auto_started"
+        return False, ("Strata was auto-started but did not become ready within "
+                        f"{int(wait_timeout)}s. The engine is still loading in the background "
+                        "(a 125B MoE cold start after another large engine can take 3-4 min); "
+                        "do not restart it — wait a moment and re-run this node once the "
+                        "8080 service reports /v1/models as loaded.")
+
+    # ---------- spawn ----------
+    @classmethod
+    def start(cls, run_script=None):
+        """Launch one of this install's own run-<quant>.bat files in a detached console.
+
+        Only names returned by `list_run_scripts()` (a scan of the install folder) are
+        accepted. Anything else - an absolute path, a UNC share, or a path coming from a
+        /prompt request - is ignored and the default script is used. Non-blocking.
+        """
+        with cls._lock:
+            h = cls.health(timeout=0.5)
+            if h.get("ok"):
+                return {"ok": True, "already_running": True}
+            scripts = cls.list_run_scripts()
+            if not scripts:
+                return {"ok": False, "error": "no run-*.bat found in the Strata install folder"}
+            chosen = None
+            if run_script:
+                name = os.path.basename(os.path.normpath(str(run_script))).lower()
+                for s in scripts:
+                    if os.path.basename(s).lower() == name:
+                        chosen = s
+                        break
+            if chosen is None:
+                chosen = scripts[0]
+            creationflags = 0
+            if sys.platform == "win32":
+                # CREATE_NEW_CONSOLE 与 DETACHED_PROCESS 互斥，不能同时用（WinError 87）
+                creationflags = subprocess.CREATE_NEW_CONSOLE
+            try:
+                cls._proc = subprocess.Popen(
+                    ["cmd.exe", "/c", chosen],
+                    cwd=os.path.dirname(chosen),
+                    creationflags=creationflags,
+                    close_fds=True,
+                )
+                return {"ok": True, "pid": cls._proc.pid, "script": chosen}
+            except Exception as e:
+                return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+    # ---------- auto-generate json config (fix hardcoded paths) ----------
+    _QUANT_JSON_MAP = {
+        "Q2_0":            ("q2_0", "Q2_0"),
+        "Q2_0 (fastest)":  ("q2_0", "Q2_0"),
+        "IQ2_XS":          ("iq2_xs", "IQ2_XS"),
+        "IQ2_XS (better)": ("iq2_xs", "IQ2_XS"),
+        "IQ3_XXS":         ("iq3_xxs", "IQ3_XXS"),
+        "IQ3_XXS (good)":  ("iq3_xxs", "IQ3_XXS"),
+        "IQ3_S":           ("iq3_s", "IQ3_S"),
+        "IQ3_S (best quality)": ("iq3_s", "IQ3_S"),
+    }
+
+    @classmethod
+    def _refresh_json_config(cls, quant_label):
+        """Regenerate strata-<quant>.json with dynamically-resolved paths.
+        Fixes hardcoded G:\\... paths so the plugin works on any machine."""
+        install = cls.find_install()
+        if not install:
+            return False, "Strata install not found"
+
+        quant_label = normalize_quant_label(quant_label)
+        if quant_label not in cls._QUANT_JSON_MAP:
+            return False, f"unknown quant: {quant_label}"
+
+        quant_lower, quant_upper = cls._QUANT_JSON_MAP[quant_label]
+        json_path = os.path.join(install, f"strata-{quant_lower}.json")
+
+        # Locate gguf files: use _detect_available_quants to find the actual directory
+        available = cls._detect_available_quants()
+        gguf_dir = None
+        for q, d in available:
+            if q == quant_upper:
+                gguf_dir = d
+                break
+        if not gguf_dir:
+            # Fallback to expected subdir
+            gguf_dir = os.path.join(STRATA_MODEL_DIR, quant_upper)
+        # C 盘独立副本优先：models\LLM_C\<模型名>\<量化> 里有 gguf 就用它，
+        # 这样配置里的模型路径全部落在 C 盘，不依赖 G 盘目录联接。
+        c_model_root = os.path.join(folder_paths.models_dir, "LLM_C",
+                                    os.path.basename(STRATA_MODEL_DIR))
+        c_quant_dir = os.path.join(c_model_root, quant_upper)
+        if os.path.isdir(c_quant_dir) and any(
+                f.endswith(".gguf") and not f.startswith("mmproj-")
+                for f in os.listdir(c_quant_dir)):
+            gguf_dir = c_quant_dir
+
+        if not os.path.isdir(gguf_dir):
+            return False, f"gguf dir not found: {gguf_dir}"
+        model_root = os.path.dirname(gguf_dir)
+        data_root = os.path.join(model_root, "Strata-data")
+        if not os.path.isdir(data_root):
+            data_root = STRATA_DATA_DIR
+        ggufs = sorted([f for f in os.listdir(gguf_dir)
+                        if f.endswith(".gguf") and not f.startswith("mmproj-")
+                        and not f.endswith(".done")])
+        if not ggufs:
+            return False, f"no gguf files in {gguf_dir}"
+        gguf1 = os.path.join(gguf_dir, ggufs[0])
+        gguf2 = os.path.join(gguf_dir, ggufs[1]) if len(ggufs) >= 2 else gguf1
+
+        # Locate mmproj
+        mmproj = None
+        for f in os.listdir(model_root):
+            if f.startswith("mmproj-") and f.endswith(".gguf"):
+                mmproj = os.path.join(model_root, f)
+                break
+
+        # Build paths
+        pack_dir = os.path.join(data_root, "packs", quant_lower)
+        expert_profile = os.path.join(install, "data", "expert-profile.bin")
+        mtp_dir = os.path.join(data_root, "mtp", "rt")
+        tokenizer_dir = os.path.join(pack_dir, "tokenizer")
+        strata_exe = os.path.join(install, "engine", "strata.exe")
+        strata_vision_exe = os.path.join(install, "engine", "strata-vision.exe")
+        log_path = os.path.join(install, f"strata-{quant_lower}.log")
+        # Auto-detect CUDA libraries: prefer ComfyUI's embedded Python (already has CUDA libs)
+        # fallback to .venv if we installed them manually
+        import sys
+        cuda_lib_dirs = []
+        # ComfyUI embedded Python site-packages
+        comfy_site = os.path.join(sys.prefix, "Lib", "site-packages")
+        for sub in ["nvidia", "nvidia", "nvidia"]:
+            for ver_dir in ["cu12", "cu13", "cu11"]:
+                p = os.path.join(comfy_site, sub, ver_dir, "bin", "x86_64")
+                if os.path.isdir(p):
+                    cuda_lib_dirs.append(p)
+                    break
+        # Also check .venv
+        venv_cuda = os.path.join(install, ".venv", "Lib", "site-packages",
+                                 "nvidia", "cu13", "bin", "x86_64")
+        if os.path.isdir(venv_cuda):
+            cuda_lib_dirs.append(venv_cuda)
+        # 引擎目录自带 cublas64_13/cublasLt64_13，实测 `strata.exe --version` 可独立运行；
+        # 作为不依赖任何 venv 的兜底，永远把它排在最后
+        cuda_lib_dirs.append(os.path.join(install, "engine"))
+        # Deduplicate
+        cuda_lib_dirs = list(dict.fromkeys(cuda_lib_dirs))
+        if not cuda_lib_dirs:
+            # Fallback to the engine directory
+            cuda_lib_dirs = [os.path.join(install, "engine")]
+
+        # Read existing json to preserve user-tuned args
+        cfg = {}
+        if os.path.exists(json_path):
+            try:
+                with open(json_path, "r", encoding="utf-8") as f:
+                    cfg = json.load(f)
+            except Exception:
+                cfg = {}
+
+        # Extract tuned args from existing config (spec, kv-resident, vram-reserve, max-context)
+        existing_args = cfg.get("args", [])
+        def _get_arg(flag, default):
+            try:
+                i = existing_args.index(flag)
+                if i + 1 < len(existing_args):
+                    return existing_args[i + 1]
+            except (ValueError, IndexError):
+                pass
+            return default
+
+        spec_val = _get_arg("--spec", "8")
+        kv_resident_val = _get_arg("--kv-resident", "8192")
+        vram_reserve_val = _get_arg("--vram-reserve-mib", "2000")
+        max_context_val = _get_arg("--max-context", "65536")
+        resident_budget_val = _get_arg("--resident-budget-gib", "")
+
+        # Auto-detect system RAM to set resident-budget-gib (leave ~8GB for OS/ComfyUI)
+        if not resident_budget_val:
+            try:
+                import psutil
+                total_ram_gb = psutil.virtual_memory().total / (1024 ** 3)
+                resident_budget_val = str(max(8, int(total_ram_gb - 8)))
+            except Exception:
+                resident_budget_val = "24"
+
+        # Build new args with correct paths + preserved tuning
+        new_args = [
+            "--pack", pack_dir,
+            "--native", gguf1,
+            "--ple-gguf", gguf2,
+            "--expert-profile", expert_profile,
+            "--expert-cache", "auto",
+            "--prefill", "auto",
+            "--spec", spec_val, "--spec-min-p", "0.5",
+            "--mtp", mtp_dir,
+            "--max-context", max_context_val,
+            "--kv", "q4_0",
+            "--kv-resident", kv_resident_val,
+            "--vram-reserve-mib", vram_reserve_val,
+            "--mmap-experts",
+            "--kv-grow",
+            "--resident-budget-gib", resident_budget_val,
+        ]
+
+        new_cfg = {
+            "fit_max_tokens": True,
+            "args": new_args,
+            "port": cfg.get("port", 8080),
+            "vision": {
+                "gpu": True,
+                "model": gguf1,
+                "exe": strata_vision_exe,
+                "mmproj": mmproj or "",
+                "max_tokens": 1024,
+            },
+            "cwd": install,
+            "gpus_asked": True,
+            "model_name": f"qwen3.8-flash-next-{quant_lower}",
+            "exe": strata_exe,
+            "log": log_path,
+            "tokenizer": tokenizer_dir,
+            "gpu": 0,
+            "lib_dirs": cuda_lib_dirs,
+        }
+
+        # 保留已有 MCP 工具（websearch / web-fetch 等），刷新配置时不能把它们丢掉
+        mcp = cfg.get("mcp_servers")
+        if not isinstance(mcp, dict):
+            mcp = {}
+        _tools = os.path.join(install, "tools")
+        try:
+            _py_rel = os.path.relpath(sys.executable, install)
+        except Exception:
+            _py_rel = sys.executable
+        if "websearch" not in mcp and os.path.isfile(os.path.join(_tools, "ddg_websearch_mcp.py")):
+            mcp["websearch"] = {
+                "command": _py_rel,
+                "args": ["-u", os.path.join("tools", "ddg_websearch_mcp.py")],
+                "env": {},
+                "cwd": ".",
+            }
+        if "web-fetch" not in mcp and os.path.isfile(os.path.join(_tools, "web_fetch_mcp.py")):
+            mcp["web-fetch"] = {
+                "command": _py_rel,
+                "args": ["-u", os.path.join("tools", "web_fetch_mcp.py")],
+                "env": {"WEB_FETCH_SKILL": os.path.join("skills", "web-fetch")},
+                "cwd": ".",
+            }
+        new_cfg["mcp_servers"] = mcp
+
+        # ---- 全部改成相对路径：整包换盘/换目录后仍可直接启动 ----
+        # 整合包根 = Strata 往上 4 层（Strata → BSAI-LLM-Strata → custom_nodes → ComfyUI → 包根）
+        pkg_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(install))))
+
+        def _rel(p):
+            if not isinstance(p, str) or not p or p.startswith("-"):
+                return p
+            try:
+                ap = os.path.abspath(p)
+                if os.path.isabs(p) and ap.startswith(pkg_root + os.sep):
+                    r = os.path.relpath(ap, install)
+                    return "." if r == "." else r
+            except Exception:
+                pass
+            return p
+
+        new_cfg["args"] = [_rel(a) for a in new_args]
+        new_cfg["cwd"] = _rel(install)
+        new_cfg["exe"] = _rel(strata_exe)
+        new_cfg["log"] = _rel(log_path)
+        new_cfg["tokenizer"] = _rel(tokenizer_dir)
+        new_cfg["lib_dirs"] = [_rel(x) for x in cuda_lib_dirs]
+        for _k in ("model", "exe", "mmproj"):
+            if new_cfg["vision"].get(_k):
+                new_cfg["vision"][_k] = _rel(new_cfg["vision"][_k])
+
+        try:
+            with open(json_path, "w", encoding="utf-8") as f:
+                json.dump(new_cfg, f, indent=4, ensure_ascii=False)
+            print(f"[BSAI-LLM-Strata] Auto-generated config: {json_path}")
+            return True, json_path
+        except Exception as e:
+            return False, f"write failed: {e}"
+
+    # ---------- one-time setup ----------
+    @classmethod
+    def setup(cls, quant="Q2_0", context=65536, kv="q4_0"):
+        """Run setup.py against the discovered Strata install + the BSAI model dir.
+        This is the equivalent of:
+          python setup.py --family qwen --model <quant> \
+                --gguf-dir <STRATA_MODEL_DIR> --context <context> --kv <kv> \
+                --no-start --yes
+        """
+        install = cls.find_install()
+        if not install:
+            return {"ok": False, "error": "Strata source not found (no START-HERE.bat)."}
+        if not os.path.isdir(STRATA_MODEL_DIR):
+            return {"ok": False, "error": f"Model dir missing: {STRATA_MODEL_DIR}"}
+        setup_py = os.path.join(install, "setup.py")
+        if not os.path.exists(setup_py):
+            return {"ok": False, "error": f"setup.py not found at {setup_py}"}
+        args = [
+            sys.executable, setup_py,
+            "--family", "qwen",
+            "--model", str(quant),
+            "--gguf-dir", STRATA_MODEL_DIR,
+            "--context", str(context),
+            "--kv", str(kv),
+            "--no-start", "--yes",
+        ]
+        try:
+            p = subprocess.Popen(
+                args, cwd=install,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace",
+            )
+            out, _ = p.communicate(timeout=600)
+            return {"ok": p.returncode == 0, "returncode": p.returncode, "output": out[-4000:]}
+        except Exception as e:
+            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+    # ---------- HTTP call ----------
+    @staticmethod
+    def chat(messages, model=DEFAULT_STRATA_MODEL, max_tokens=16384,
+             temperature=0.7, timeout=600):
+        url = f"{DEFAULT_STRATA_BASE_URL}/chat/completions"
+        body = json.dumps({
+            "model": model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "stream": False,
+        }).encode("utf-8")
+        status, raw = _blocking_post_json(
+            url, body, timeout=timeout,
+            headers={"Authorization": "Bearer strata"},
+        )
+        if status >= 400:
+            raise RuntimeError(f"Strata HTTP {status}: {raw[:300]}")
+        return json.loads(raw)
+
+
+# ---------------------------------------------------------------------------
+# NInferManager — local NInfer reverse engine
+#
+# The NInfer runtime (engine/ninfer-sm120|ninfer-sm89/ninfer-serve.exe, ported
+# from the original ComfyUI-AIManzi-MultimodalPrompt plugin) is NOT shipped with
+# any BSAI plugin — the binaries are too large for git. NInferManager.engine_dir()
+# resolves it from $BSAI_NINFER_ENGINE_DIR, this plugin's own engine/, the
+# upstream AIManzi plugin, or any sibling custom_nodes plugin that carries one.
+# It consumes *.ninfer models from ComfyUI/models/LLM. BSAI plugins talk to it
+# through the same OpenAI-compatible protocol as Strata.
+#
+# Port policy: NInfer listens on a DYNAMIC port starting at NINFER_PORT (8081).
+# 8081 is often already taken by a user's other Strata instance (e.g. the C:\
+# install), so the manager scans upward for the first free port and remembers
+# it for the rest of the session. All BSAI plugins must call NInferManager
+# (via ensure_running / chat / base_url) instead of hard-coding a port.
+# ---------------------------------------------------------------------------
+NINFER_HOST = "127.0.0.1"
+NINFER_PORT = 8081
+NINFER_PORT_RANGE = 100  # 扫 8081..8180：Windows 会把成段端口留给 Hyper-V/WSL（排除范围），
+                         # 落在排除段里 bind 会直接失败，窗口放宽才能绕开
+NINFER_BASE_URL = f"http://{NINFER_HOST}:{NINFER_PORT}/v1"
+
+# ---------------------------------------------------------------------------
+# NemotronManager — local llama.cpp engine for NVIDIA Nemotron 3.5 Bolt 74B-A9B
+#
+# 与 Strata / NInfer 并列的第三个本地 LLM 引擎选项（所有 BSAI 插件通用）：
+#   - 引擎: llama.cpp (llama-server.exe, 需要 v0.7.0+，已内置 Nemotron Bolt 支持)
+#   - 模型: 用户自行下载到 ComfyUI/models/LLM/Nemotron/
+#           NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf (+ mmproj-*.gguf 视觉投影)
+#   - 端口: 8085 (避开 Strata 8080 / NInfer 8081)
+# 所有 BSAI 插件必须通过 NemotronManager (ensure_running / chat / base_url)
+# 调用，而不是硬编码端口。
+# ---------------------------------------------------------------------------
+NEMOTRON_HOST = "127.0.0.1"
+NEMOTRON_PORT = 8085
+NEMOTRON_BASE_URL = f"http://{NEMOTRON_HOST}:{NEMOTRON_PORT}/v1"
+NEMOTRON_MODEL_DIR = os.path.join(folder_paths.models_dir, "LLM", "Nemotron")
+NEMOTRON_DEFAULT_ALIAS = "Nemotron-3.5-Bolt-74B-A9B"
+# 提示词增强场景上下文需求很小（system+user 几百 token，输出几百 token），
+# 64K 上下文会让 KV 缓存占满显存被迫走 CPU，速度暴跌。8K 足够且释放大量显存。
+# 可用环境变量 BSAI_NEMOTRON_CTX 覆盖。
+NEMOTRON_DEFAULT_CONTEXT = int(os.environ.get("BSAI_NEMOTRON_CTX", "8192"))
+
+# ---------------------------------------------------------------------------
+# Flint 40B：与 Strata / NInfer / Nemotron 并列的第四个本地 LLM 引擎选项。
+#   - 引擎: llama.cpp (llama-server.exe)
+#   - 模型: 用户自行下载到 ComfyUI/models/LLM/flint/  (*.gguf)
+#   - 端口: 8082 (避开 Strata 8080 / NInfer 8081 / Nemotron 8085)
+# 所有 BSAI 插件必须通过 FlintManager (ensure_running / chat / base_url) 调用。
+# ---------------------------------------------------------------------------
+FLINT_HOST = "127.0.0.1"
+FLINT_PORT = 8082
+FLINT_BASE_URL = f"http://{FLINT_HOST}:{FLINT_PORT}/v1"
+FLINT_MODEL_DIR = os.path.join(folder_paths.models_dir, "LLM", "flint")
+FLINT_DEFAULT_ALIAS = "Flint-40B"
+# Flint 主打长上下文编程，默认 64K；可用环境变量 BSAI_FLINT_CTX 覆盖。
+FLINT_DEFAULT_CONTEXT = int(os.environ.get("BSAI_FLINT_CTX", "65536"))
+
+# ComfyUI custom_nodes root: this file lives in <root>/BSAI-LLM-Strata/
+_CUSTOM_NODES_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _decode_console_bytes(raw):
+    """Decode Windows CLI output that may be emitted in the console code page.
+
+    中文 Windows 的 nvidia-smi / netstat / tasklist 会按 GBK 输出；ComfyUI 以
+    UTF-8 模式运行时，subprocess 的 text=True 会让读取线程抛 UnicodeDecodeError
+    并直接死掉，输出丢失后调用方只能走到 except 分支（例如按错误架构选引擎）。
+    """
+    if not raw:
+        return ""
+    if isinstance(raw, str):
+        return raw
+    for _enc in ("utf-8", "gbk", "cp936"):
+        try:
+            return raw.decode(_enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("utf-8", "replace")
+
+
+class NInferManager:
+    """Auto-discover the bundled ninfer-serve.exe + first *.ninfer model,
+    start it with --vision on a free local port, and health-check /v1/models."""
+
+    _lock = threading.Lock()
+    _proc = None
+    _detected_engine = None
+    _detected_model = None
+    _model_ids = []
+    _active_port = None  # resolved free port for this session
+    _active_model_path = None  # absolute path of the model currently loaded
+
+    # ---------- port resolution ----------
+    @classmethod
+    def base_url(cls):
+        """URL of the session's NInfer server (dynamic port)."""
+        if cls._active_port:
+            return f"http://{NINFER_HOST}:{cls._active_port}/v1"
+        return NINFER_BASE_URL
+
+    @staticmethod
+    def _port_free(port, timeout=0.3):
+        try:
+            s = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+            s.settimeout(timeout)
+            s.connect((NINFER_HOST, port))
+            s.close()
+            return False  # something is listening -> occupied
+        except Exception:
+            return True
+
+    @staticmethod
+    def _port_bindable(port):
+        """True only if we could actually bind 127.0.0.1:port right now.
+
+        A failed connect() does NOT mean the port is usable: Windows reserves
+        blocks of ports for Hyper-V/WSL (netsh int ipv4 show excludedportrange),
+        and binding inside such a block fails with WSAEACCES while nothing is
+        listening on it. Only a real bind tells the truth — otherwise the
+        engine dies with "cannot bind 127.0.0.1:8081".
+        """
+        s = None
+        try:
+            s = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+            s.bind((NINFER_HOST, int(port)))
+            return True
+        except Exception:
+            return False
+        finally:
+            if s is not None:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+
+    @classmethod
+    def _resolve_free_port(cls):
+        if cls._active_port and cls._port_bindable(cls._active_port):
+            return cls._active_port
+        for p in range(NINFER_PORT, NINFER_PORT + NINFER_PORT_RANGE):
+            if cls._port_bindable(p):
+                cls._active_port = p
+                return p
+        # Nothing in our window is bindable (excluded ranges can be wider than
+        # the scan window): ask the OS for an ephemeral port and use that.
+        try:
+            s = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+            s.bind((NINFER_HOST, 0))
+            p = s.getsockname()[1]
+            s.close()
+            cls._active_port = p
+            return p
+        except Exception:
+            pass
+        cls._active_port = NINFER_PORT
+        return NINFER_PORT
+
+    # ---------- discovery ----------
+    @classmethod
+    def model_engine_dirs(cls):
+        """models/LLM 下直接带 ninfer-serve.exe 的子目录（引擎与模型同放）。
+
+        自建引擎（例如 4090 上为 IQ3_XXS 布局重编的 sm89 构建）没有 smXX 子目录，
+        通常和它专属的 .ninfer 产物放在同一个模型目录里，这里作为最高优先级来源。
+        """
+        out = []
+        llm_root = os.path.join(folder_paths.models_dir, "LLM")
+        try:
+            for name in sorted(os.listdir(llm_root)):
+                d = os.path.join(llm_root, name)
+                if os.path.isdir(d) and os.path.exists(os.path.join(d, "ninfer-serve.exe")):
+                    out.append(d)
+        except OSError:
+            pass
+        return out
+
+    @classmethod
+    def engine_dir(cls):
+        """Return the directory holding the NInfer engine, or None.
+
+        The engine binaries are too large for git, so they are not redistributed
+        with any BSAI plugin. Look for them in order:
+          1) $BSAI_NINFER_ENGINE_DIR
+          2) ComfyUI/models/LLM/<dir>/  (self-built engine living next to its model)
+          3) BSAI-FLUX3-ComfyUI/engine/   (bundled copy, when present)
+          4) ComfyUI-AIManzi-MultimodalPrompt/engine/  (upstream source)
+          5) any custom_nodes/*/engine/ that already contains ninfer-serve.exe
+        A candidate qualifies when it holds ninfer-serve.exe either directly or
+        under a ninfer-sm89/ · ninfer-sm120/ profile directory.
+        """
+        cands = []
+        env_dir = os.environ.get("BSAI_NINFER_ENGINE_DIR", "").strip()
+        if env_dir:
+            cands.append(env_dir)
+        cands.extend(cls.model_engine_dirs())
+        cands.append(os.path.join(_CUSTOM_NODES_ROOT, "BSAI-FLUX3-ComfyUI", "engine"))
+        cands.append(os.path.join(_CUSTOM_NODES_ROOT,
+                                  "ComfyUI-AIManzi-MultimodalPrompt", "engine"))
+        try:
+            for name in sorted(os.listdir(_CUSTOM_NODES_ROOT)):
+                cands.append(os.path.join(_CUSTOM_NODES_ROOT, name, "engine"))
+        except OSError:
+            pass
+        for d in cands:
+            if os.path.exists(os.path.join(d, "ninfer-serve.exe")):
+                return d
+            for sub in ("ninfer-sm86", "ninfer-sm89", "ninfer-sm120"):
+                if os.path.exists(os.path.join(d, sub, "ninfer-serve.exe")):
+                    return d
+        return None
+
+    @classmethod
+    def find_engine(cls):
+        """Return the ninfer-serve.exe path for this GPU, or None.
+
+        A self-built engine can sit directly in the engine directory (used by
+        4090/IQ3 users who ported their own build), otherwise the sm89/sm120
+        profile subdirectories are used. Match the profile to this GPU's
+        compute capability so an sm120 binary is never launched on Ada (it
+        aborts with "requires compute capability 12.0").
+        """
+        if cls._detected_engine:
+            return cls._detected_engine
+        engine_root = cls.engine_dir()
+        if not engine_root:
+            return None
+        cap = None
+        try:
+            out = subprocess.run(
+                ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+                capture_output=True, timeout=5,
+            )
+            caps = _decode_console_bytes(out.stdout).strip().splitlines()
+            cap = float(caps[0].strip())
+        except Exception:
+            pass
+        # 算力 → profile 名（12.0 -> ninfer-sm120, 8.6 -> ninfer-sm86 ...）。
+        sm = int(round(cap * 10)) if cap is not None else 0
+        candidates = []
+        if sm:
+            exact = os.path.join(engine_root, "ninfer-sm%d" % sm, "ninfer-serve.exe")
+            if os.path.exists(exact):
+                candidates.append(exact)
+        direct = os.path.join(engine_root, "ninfer-serve.exe")
+        if os.path.exists(direct):
+            # 目录里直接放的引擎是自建构建（作者按自己的卡编译），放在候选末尾兜底。
+            candidates.append(direct)
+        # 没有本卡算力的 profile 时，绝不跨代硬跑：sm89 二进制在 30 系 (8.6) 上
+        # 会以 "requires compute capability 8.9" 直接 abort，且报错很晚才出现。
+        if candidates:
+            cls._detected_engine = candidates[0]
+            cls._engine_cap = sm
+            return cls._detected_engine
+        cls._engine_cap = sm
+        return None
+
+    @classmethod
+    def find_model(cls):
+        """Return a *.ninfer model under ComfyUI/models/LLM, or None.
+
+        Models sitting in the engine's own directory win the auto pick: a
+        self-built engine is placed next to the artifact it was compiled for,
+        while other artifacts in models/LLM may need a layout or architecture
+        this engine cannot decode (nvfp4 needs SM120, PQ2 needs the ternary
+        build, etc.).
+        """
+        if cls._detected_model:
+            return cls._detected_model
+        lst = cls.list_models()
+        if not lst:
+            return None
+        engine_root = cls.engine_dir()
+        if engine_root:
+            try:
+                root_abs = os.path.abspath(engine_root).lower()
+            except Exception:
+                root_abs = ""
+            for _rel, abs_p in lst:
+                try:
+                    bar = os.path.abspath(abs_p).lower()
+                except Exception:
+                    continue
+                if root_abs and os.path.dirname(bar).startswith(root_abs):
+                    cls._detected_model = abs_p
+                    return abs_p
+        cls._detected_model = lst[0][1]
+        return cls._detected_model
+
+    @classmethod
+    def list_models(cls):
+        """Return [(display_rel_path, absolute_path), ...] for every *.ninfer
+        model under ComfyUI/models/LLM (recursive, sorted)."""
+        out = []
+        llm_root = os.path.join(folder_paths.models_dir, "LLM")
+        if not os.path.isdir(llm_root):
+            return out
+        for root, _dirs, files in os.walk(llm_root):
+            for f in sorted(files):
+                if f.lower().endswith(".ninfer"):
+                    abs_p = os.path.join(root, f)
+                    rel = os.path.relpath(abs_p, llm_root).replace("\\", "/")
+                    out.append((rel, abs_p))
+        return out
+
+    @classmethod
+    def resolve_model(cls, model_path):
+        """Accept a display rel path or absolute path; return absolute path."""
+        if not model_path:
+            return cls.find_model()
+        p = str(model_path).replace("/", os.sep)
+        if os.path.isabs(p):
+            return p if os.path.exists(p) else None
+        cand = os.path.join(folder_paths.models_dir, "LLM", p)
+        return cand if os.path.exists(cand) else None
+
+    @classmethod
+    def _stop(cls, timeout=15.0):
+        """Terminate the running ninfer-serve process (used for model switch)."""
+        proc = cls._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(timeout)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+            if proc.poll() is None:
+                try:
+                    import subprocess as _sp
+                    _sp.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                            capture_output=True, timeout=10)
+                except Exception:
+                    pass
+        cls._proc = None
+        cls._model_ids = []
+
+    @classmethod
+    def stop(cls):
+        cls._stop()
+        return {"ok": True}
+
+    # ---------- health ----------
+    @classmethod
+    def health(cls, timeout=1.5):
+        url = f"{cls.base_url()}/models"
+        try:
+            status, body = _blocking_get_json(url, timeout=timeout)
+            data = json.loads(body)
+            cls._model_ids = [m.get("id", "?") for m in data.get("data", [])]
+            return {"ok": True, "models": cls._model_ids}
+        except Exception as e:
+            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+    @classmethod
+    def models(cls):
+        """Return model ids served by the (running) NInfer server."""
+        h = cls.health(timeout=1.0)
+        return h.get("models") or cls._model_ids
+
+    # ---------- ensure running (auto-start + wait) ----------
+    @classmethod
+    def ensure_running(cls, wait_timeout=180.0, poll_interval=2.0, model_path=None):
+        """Block until our NInfer server is reachable; spawn it if needed.
+        model_path: optional absolute (or LLM-relative) path to a specific
+        .ninfer model; switching to a different model restarts the engine."""
+        target = cls.resolve_model(model_path)
+        if target is None:
+            target = cls.find_model()
+        # If we already own a port with a live service and the same model, done.
+        if (cls._active_port and cls._active_model_path == target
+                and cls.health(timeout=1.0).get("ok")):
+            return True, f"already_running @{cls._active_port} ({os.path.basename(target)})"
+        with cls._lock:
+            # Re-probe under the lock (avoid double spawn).
+            if (cls._active_port and cls._active_model_path == target
+                    and cls.health(timeout=1.0).get("ok")):
+                return True, f"already_running @{cls._active_port} ({os.path.basename(target)})"
+            engine = cls.find_engine()
+            if not engine:
+                sm = getattr(cls, "_engine_cap", 0) or 0
+                if sm and 75 <= sm <= 89 and not os.path.exists(os.path.join(
+                        cls.engine_dir() or "", "ninfer-sm%d" % sm, "ninfer-serve.exe")):
+                    return False, ("This GPU has compute capability sm_%d, but NInfer upstream ships only the "
+                                   "ninfer-sm89 / ninfer-sm120 builds (there is no sm_%d version); a "
+                                   "cross-generation binary aborts right after loading. On this machine use "
+                                   "the 'llama.cpp (local GGUF)' backend of the BSAI Qwen/Prompt nodes - "
+                                   "matching GGUF weights are already under models/LLM - or place a self-built "
+                                   "ninfer-sm%d/ninfer-serve.exe in the engine folder."
+                                   % (sm, sm, sm))
+                return False, ("ninfer-serve.exe not found. The NInfer engine is too large to ship with the "
+                               "plugin: install the ComfyUI-AIManzi-MultimodalPrompt plugin (it bundles "
+                               "engine/), or put the engine/ folder into "
+                               "custom_nodes/BSAI-FLUX3-ComfyUI/engine, or set BSAI_NINFER_ENGINE_DIR to it.")
+            model = target or cls.find_model()
+            if not model:
+                return False, "No *.ninfer model found. Put the .ninfer model under ComfyUI/models/LLM."
+            # Switching models: stop the current engine first.
+            if cls._proc is not None and cls._proc.poll() is None:
+                if cls._active_model_path != model:
+                    print(f"[BSAI-LLM-Strata] NInfer 切换模型: "
+                          f"{os.path.basename(cls._active_model_path or '?')} -> {os.path.basename(model)}")
+                    cls._stop()
+                    time.sleep(2)
+            port = cls._resolve_free_port()
+            # Kill any leftover ninfer from a previous ComfyUI session that is
+            # still holding VRAM (otherwise the new launch fails with OOM).
+            cls._kill_orphans()
+            cls._release_comfy_vram()
+            command = [
+                engine, model,
+                "--host", NINFER_HOST, "--port", str(port),
+                "--max-context", "32768", "--kv-capacity", "32768",
+                "--max-concurrency", "1", "--kv-dtype", "fp8",
+                "--default-max-tokens", "32768",
+                "--vision", "--no-thinking",
+            ]
+            cls._active_model_path = model
+            engine_root = cls.engine_dir() or ""
+            env = os.environ.copy()
+            env["PATH"] = (os.path.dirname(engine) + os.pathsep
+                           + os.path.join(engine_root, "runtime") + os.pathsep
+                           + env.get("PATH", ""))
+            log_path = os.path.join(_PLUGIN_DIR, "ninfer-startup.log")
+            try:
+                with open(log_path, "a", encoding="utf-8") as lf:
+                    lf.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} BSAI start @{port} "
+                             f"model={os.path.basename(model)} ---\n")
+                    cls._proc = subprocess.Popen(
+                        command, cwd=engine_root or os.path.dirname(engine), env=env,
+                        stdout=lf, stderr=subprocess.STDOUT,
+                    )
+            except Exception as e:
+                return False, f"failed to start ninfer: {type(e).__name__}: {e}"
+            deadline = time.time() + wait_timeout
+            while time.time() < deadline:
+                time.sleep(poll_interval)
+                h = cls.health(timeout=2.0)
+                if h.get("ok"):
+                    print(f"[BSAI-LLM-Strata] NInfer 引擎就绪 @{port}: {h.get('models')}")
+                    return True, f"started_and_ready @{port}"
+                if cls._proc.poll() is not None:
+                    try:
+                        tail = open(log_path, encoding="utf-8", errors="replace").read().splitlines()[-15:]
+                    except Exception:
+                        tail = []
+                    return False, "The NInfer process exited. Engine log:\n" + "\n".join(tail)
+            return False, f"timed out waiting for NInfer to start ({wait_timeout:.0f}s)"
+
+    @staticmethod
+    def _kill_orphans():
+        """Kill any leftover ninfer-serve.exe from our engine directory.
+
+        ComfyUI restarts don't terminate child processes; a previous session's
+        ninfer can still hold 7-15 GB VRAM and cause the next launch to fail
+        with 'model weights require X bytes but only Y free'. We only kill
+        processes whose exe lives under our engine dir, never user services.
+        """
+        try:
+            import psutil  # type: ignore
+        except ImportError:
+            return
+        engine_root = NInferManager.engine_dir()
+        if not engine_root:
+            return
+        killed = []
+        for proc in psutil.process_iter(["name", "exe"]):
+            try:
+                name = (proc.info.get("name") or "").lower()
+                if name != "ninfer-serve.exe":
+                    continue
+                exe = proc.info.get("exe") or ""
+                if engine_root.lower() in exe.lower():
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=10)
+                    except Exception:
+                        proc.kill()
+                        proc.wait(timeout=10)
+                    killed.append(proc.pid)
+            except Exception:
+                continue
+        if killed:
+            print(f"[BSAI-LLM-Strata] NInfer orphan processes killed: {killed}")
+            time.sleep(1.0)
+
+    @staticmethod
+    def _release_comfy_vram():
+        """Unload ComfyUI models so the ~16GB ninfer runtime can load."""
+        try:
+            import comfy.model_management as mm
+            mm.unload_all_models()
+            try:
+                mm.soft_empty_cache(True)
+            except TypeError:
+                mm.soft_empty_cache()
+        except Exception:
+            pass
+        try:
+            import gc
+            gc.collect()
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+                try:
+                    torch.cuda.ipc_collect()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    # ---------- HTTP call ----------
+    @staticmethod
+    def chat(messages, model=None, max_tokens=8192, temperature=0.7, timeout=600):
+        """POST /v1/chat/completions to the local NInfer server (OpenAI-compatible)."""
+        if not model:
+            mids = NInferManager.models()
+            model = mids[0] if mids else "default"
+        url = f"{NInferManager.base_url()}/chat/completions"
+        body = json.dumps({
+            "model": model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "stream": False,
+        }).encode("utf-8")
+        status, raw = _blocking_post_json(url, body, timeout=timeout)
+        if status >= 400:
+            raise RuntimeError(f"NInfer HTTP {status}: {raw[:300]}")
+        return json.loads(raw)
+
+
+# ---------------------------------------------------------------------------
+# NemotronManager — local llama.cpp engine for NVIDIA Nemotron 3.5 Bolt 74B-A9B
+#
+# 与 Strata / NInfer 并列的第三个本地 LLM 引擎选项。llama.cpp (v0.7.0+) 已内置
+# Nemotron Bolt / Nemotron Super 3.5 VL 支持；模型 GGUFs 由用户自行下载到
+# ComfyUI/models/LLM/Nemotron/。本管理器自动发现 llama-server.exe 与模型文件，
+# 在 127.0.0.1:8085 启动 OpenAI 兼容服务。
+# ---------------------------------------------------------------------------
+class NemotronManager:
+    """Auto-discover llama-server.exe + Nemotron GGUF model, start it on
+    127.0.0.1:8085 and health-check /v1/models. OpenAI-compatible protocol,
+    same as Strata / NInfer — any BSAI node can route to it."""
+
+    _lock = threading.Lock()
+    _proc = None
+    _detected_engine = None
+    _detected_model = None
+    _detected_mmproj = None
+    _model_ids = []
+    _active_model_path = None
+
+    # ---------- discovery ----------
+    @classmethod
+    def llama_dir(cls):
+        """Directory that contains llama-server.exe (bundled, next to models,
+        or the shared custom_nodes/BSAI-llama.cpp runtime)."""
+        bundled = os.path.join(_PLUGIN_DIR, "Nemotron", "llama.cpp")
+        if os.path.isdir(bundled):
+            return bundled
+        model_side = os.path.join(NEMOTRON_MODEL_DIR, "llama.cpp")
+        if os.path.isdir(model_side):
+            return model_side
+        # 整合包共享 llama.cpp：custom_nodes/BSAI-llama.cpp 或 custom_nodes/llama.cpp
+        for rel in ("BSAI-llama.cpp", "llama.cpp"):
+            cand = os.path.join(_CUSTOM_NODES_ROOT, rel)
+            if os.path.isdir(cand):
+                return _bsai_engine_dir(cand)
+        return bundled
+
+    @classmethod
+    def find_engine(cls):
+        """Return the llama-server.exe path, or None."""
+        if cls._detected_engine:
+            return cls._detected_engine
+        exe = os.path.join(cls.llama_dir(), "llama-server.exe")
+        if os.path.exists(exe):
+            cls._detected_engine = exe
+            return exe
+        return None
+
+    @classmethod
+    def list_models(cls):
+        """Return [(display_rel_path, absolute_path, kind), ...] for every
+        *.gguf under models/LLM/Nemotron. kind: 'model' or 'mmproj'."""
+        out = []
+        if not os.path.isdir(NEMOTRON_MODEL_DIR):
+            return out
+        for root, _dirs, files in os.walk(NEMOTRON_MODEL_DIR):
+            for f in sorted(files):
+                if not f.lower().endswith(".gguf"):
+                    continue
+                low = f.lower()
+                abs_p = os.path.join(root, f)
+                rel = os.path.relpath(abs_p, NEMOTRON_MODEL_DIR).replace("\\", "/")
+                if "mmproj" in low:
+                    out.append((rel, abs_p, "mmproj"))
+                else:
+                    out.append((rel, abs_p, "model"))
+        return out
+
+    @classmethod
+    def find_model(cls):
+        """Return the first non-mmproj GGUF (the main model), or None."""
+        if cls._detected_model:
+            return cls._detected_model
+        for rel, abs_p, kind in cls.list_models():
+            if kind == "model":
+                cls._detected_model = abs_p
+                return abs_p
+        return None
+
+    @classmethod
+    def find_mmproj(cls):
+        """Return the mmproj-*.gguf vision projector, or None."""
+        if cls._detected_mmproj:
+            return cls._detected_mmproj
+        for rel, abs_p, kind in cls.list_models():
+            if kind == "mmproj":
+                cls._detected_mmproj = abs_p
+                return abs_p
+        return None
+
+    # ---------- health ----------
+    @classmethod
+    def health(cls, timeout=1.5):
+        url = f"http://{NEMOTRON_HOST}:{NEMOTRON_PORT}/v1/models"
+        try:
+            status, body = _blocking_get_json(url, timeout=timeout)
+            data = json.loads(body)
+            cls._model_ids = [m.get("id", "?") for m in data.get("data", [])]
+            return {"ok": True, "models": cls._model_ids}
+        except Exception as e:
+            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+    @classmethod
+    def models(cls):
+        """Return model ids served by the (running) Nemotron server."""
+        h = cls.health(timeout=1.0)
+        return h.get("models") or cls._model_ids
+
+    @classmethod
+    def base_url(cls):
+        return NEMOTRON_BASE_URL
+
+    @classmethod
+    def resolve_model(cls, model_path):
+        """Resolve a display name inside models/LLM/Nemotron; anything else is refused.
+
+        Absolute paths, drive-rooted text, network shares and `..` segments are rejected
+        before any filesystem call, and the resolved realpath has to stay under
+        NEMOTRON_MODEL_DIR, so a caller can never point llama-server at an arbitrary file."""
+        if not model_path:
+            return cls.find_model()
+        raw = str(model_path).strip()
+        if not raw:
+            return cls.find_model()
+        norm = raw.replace("/", os.sep)
+        low = norm.lower()
+        blocked = (
+            norm.startswith(("\\", "/"))          # UNC share or rooted path
+            or low.startswith("\\\\")
+            or (len(low) > 1 and low[1] == ":")   # drive-rooted
+            or ".." in norm.split(os.sep)         # traversal
+            or os.path.isabs(norm)
+        )
+        if blocked:
+            print(f"[BSAI-LLM-Strata] Nemotron model {raw!r} rejected: only a name inside "
+                  f"models/LLM/Nemotron may be selected.")
+            return None
+        cand = os.path.join(NEMOTRON_MODEL_DIR, norm)
+        try:
+            base = os.path.realpath(NEMOTRON_MODEL_DIR)
+            real = os.path.realpath(cand)
+            if os.path.commonpath([base, real]) != base:
+                print(f"[BSAI-LLM-Strata] Nemotron model {raw!r} rejected: it resolves outside "
+                      f"{NEMOTRON_MODEL_DIR}.")
+                return None
+        except Exception:
+            return None
+        return real if os.path.isfile(real) else None
+
+    # ---------- ensure running (auto-start + wait) ----------
+    @classmethod
+    def ensure_running(cls, wait_timeout=300.0, poll_interval=2.0, model_path=None):
+        """Block until the Nemotron llama.cpp server is reachable on 8085;
+        spawn llama-server.exe if not running (auto-detect model + mmproj).
+        model_path: optional rel/abs GGUF path; switching restarts the server."""
+        target = cls.resolve_model(model_path)
+        if target is None:
+            target = cls.find_model()
+        # If already serving the requested model, done.
+        _h = cls.health(timeout=1.0)
+        if (cls._proc is not None and cls._proc.poll() is None
+                and cls._active_model_path == target
+                and _h.get("ok") and _h.get("models")):
+            return True, f"already_running ({os.path.basename(target or '?')})"
+        with cls._lock:
+            _h2 = cls.health(timeout=1.0)
+            if (cls._proc is not None and cls._proc.poll() is None
+                    and cls._active_model_path == target
+                    and _h2.get("ok") and _h2.get("models")):
+                return True, f"already_running ({os.path.basename(target or '?')})"
+            engine = cls.find_engine()
+            if not engine:
+                return False, ("llama-server.exe not found. Put the llama.cpp runtime into "
+                               "BSAI-LLM-Strata/Nemotron/llama.cpp/ (or models/LLM/Nemotron/llama.cpp/).")
+            model = target or cls.find_model()
+            if not model:
+                return False, ("No Nemotron GGUF model found. Download the model into "
+                               "ComfyUI/models/LLM/Nemotron/ (for example NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf).")
+            mmproj = cls.find_mmproj()
+            # Switching model / restart: stop the current server first.
+            if cls._proc is not None and cls._proc.poll() is None:
+                if cls._active_model_path != model:
+                    print(f"[BSAI-LLM-Strata] Nemotron 切换模型: "
+                          f"{os.path.basename(cls._active_model_path or '?')} -> {os.path.basename(model)}")
+                    cls._stop()
+                    time.sleep(2)
+            command = [
+                engine,
+                "-m", model,
+                "--host", NEMOTRON_HOST,
+                "--port", str(NEMOTRON_PORT),
+                "-c", str(NEMOTRON_DEFAULT_CONTEXT),
+                "-ngl", "99",
+                # Flash Attention：RTX 50 系（Blackwell）上自动选择最快实现
+                "-fa", "on",
+                # KV 缓存 8bit 量化：KV 显存减半、带宽压力大降，提速最明显
+                "-ctk", "q8_0",
+                "-ctv", "q8_0",
+                # 更大的批/微批大小加速 prompt 预填充阶段
+                "-b", "4096",
+                "-ub", "2048",
+                "--jinja",
+                "--parallel", "1",
+                "--alias", NEMOTRON_DEFAULT_ALIAS,
+            ]
+            if mmproj:
+                command += ["--mmproj", mmproj]
+            cls._active_model_path = model
+            env = os.environ.copy()
+            env["PATH"] = (os.path.dirname(engine) + os.pathsep + env.get("PATH", ""))
+            log_path = os.path.join(_PLUGIN_DIR, "nemotron-startup.log")
+            try:
+                with open(log_path, "a", encoding="utf-8") as lf:
+                    lf.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} BSAI Nemotron start @{NEMOTRON_PORT} "
+                             f"model={os.path.basename(model)} "
+                             f"mmproj={os.path.basename(mmproj) if mmproj else 'none'} ---\n")
+                    cls._proc = subprocess.Popen(command, cwd=os.path.dirname(engine), env=env,
+                                                 stdout=lf, stderr=subprocess.STDOUT)
+            except Exception as e:
+                return False, f"failed to start llama-server: {type(e).__name__}: {e}"
+            deadline = time.time() + wait_timeout
+            while time.time() < deadline:
+                time.sleep(poll_interval)
+                h = cls.health(timeout=2.0)
+                if h.get("ok") and h.get("models"):
+                    print(f"[BSAI-LLM-Strata] Nemotron 引擎就绪 @{NEMOTRON_PORT}: {h.get('models')}")
+                    return True, f"started_and_ready @{NEMOTRON_PORT}"
+                if cls._proc.poll() is not None:
+                    try:
+                        tail = open(log_path, encoding="utf-8", errors="replace").read().splitlines()[-15:]
+                    except Exception:
+                        tail = []
+                    return False, "The llama-server process exited. Engine log:\n" + "\n".join(tail)
+            return False, f"timed out waiting for Nemotron to start ({wait_timeout:.0f}s). See nemotron-startup.log."
+
+    @classmethod
+    def _stop(cls, timeout=15.0):
+        """Terminate the running llama-server process."""
+        proc = cls._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(timeout)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+            if proc.poll() is None:
+                try:
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                                   capture_output=True, timeout=10)
+                except Exception:
+                    pass
+        cls._proc = None
+        cls._model_ids = []
+
+    @classmethod
+    def stop(cls):
+        cls._stop()
+        return {"ok": True}
+
+    # ---------- HTTP call ----------
+    @staticmethod
+    def chat(messages, model=None, max_tokens=4096, temperature=0.7, timeout=600):
+        """POST /v1/chat/completions to the local Nemotron server (OpenAI-compatible)."""
+        if not model:
+            mids = NemotronManager.models()
+            model = mids[0] if mids else NEMOTRON_DEFAULT_ALIAS
+        url = f"{NEMOTRON_BASE_URL}/chat/completions"
+        body = json.dumps({
+            "model": model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "stream": False,
+        }).encode("utf-8")
+        status, raw = _blocking_post_json(url, body, timeout=timeout)
+        if status >= 400:
+            raise RuntimeError(f"Nemotron HTTP {status}: {raw[:300]}")
+        return json.loads(raw)
+
+
+class FlintManager:
+    """Auto-discover llama-server.exe + Flint GGUF model, start it on
+    127.0.0.1:8082 and health-check /v1/models. OpenAI-compatible protocol,
+    same as Strata / NInfer / Nemotron — any BSAI node can route to it."""
+
+    _lock = threading.Lock()
+    _proc = None
+    _detected_engine = None
+    _detected_model = None
+    _model_ids = []
+    _active_model_path = None
+
+    # ---------- discovery ----------
+    @classmethod
+    def llama_dir(cls):
+        """Directory that contains llama-server.exe.
+
+        Lookup order:
+          1) BSAI-LLM-Strata/flint/llama.cpp/        (bundled with this plugin)
+          2) models/LLM/flint/llama.cpp/              (next to the model files)
+          3) custom_nodes/BSAI-llama.cpp/             (整合包共享 llama.cpp)
+          4) custom_nodes/llama.cpp/
+          5) <integration root>/BSAI-llama.cpp/
+          6) <integration root>/llama.cpp/
+        """
+        bundled = os.path.join(_PLUGIN_DIR, "flint", "llama.cpp")
+        if os.path.isdir(bundled):
+            return bundled
+        model_side = os.path.join(FLINT_MODEL_DIR, "llama.cpp")
+        if os.path.isdir(model_side):
+            return model_side
+        # 整合包共享 llama.cpp：custom_nodes/BSAI-llama.cpp 或 custom_nodes/llama.cpp
+        for rel in ("BSAI-llama.cpp", "llama.cpp"):
+            cand = os.path.join(_CUSTOM_NODES_ROOT, rel)
+            if os.path.isdir(cand):
+                return _bsai_engine_dir(cand)
+        # 整合包根：本文件位于 <root>/ComfyUI/custom_nodes/BSAI-LLM-Strata/strata_manager.py
+        integration_root = os.path.dirname(os.path.dirname(os.path.dirname(_PLUGIN_DIR)))
+        for rel in ("BSAI-llama.cpp", "llama.cpp"):
+            cand = os.path.join(integration_root, rel)
+            if os.path.isdir(cand):
+                return _bsai_engine_dir(cand)
+        return bundled
+
+    @classmethod
+    def find_engine(cls):
+        """Return the llama-server.exe path, or None."""
+        if cls._detected_engine:
+            return cls._detected_engine
+        exe = os.path.join(cls.llama_dir(), "llama-server.exe")
+        if os.path.exists(exe):
+            cls._detected_engine = exe
+            return exe
+        return None
+
+    @classmethod
+    def list_models(cls):
+        """Return [(display_rel_path, absolute_path), ...] for every *.gguf
+        model under models/LLM/flint (recursive, sorted)."""
+        out = []
+        if not os.path.isdir(FLINT_MODEL_DIR):
+            return out
+        for root, _dirs, files in os.walk(FLINT_MODEL_DIR):
+            for f in sorted(files):
+                if not f.lower().endswith(".gguf"):
+                    continue
+                if "mmproj" in f.lower():
+                    continue
+                abs_p = os.path.join(root, f)
+                rel = os.path.relpath(abs_p, FLINT_MODEL_DIR).replace("\\", "/")
+                out.append((rel, abs_p))
+        return out
+
+    @classmethod
+    def find_model(cls):
+        """Return the first GGUF model, or None."""
+        if cls._detected_model:
+            return cls._detected_model
+        for rel, abs_p in cls.list_models():
+            cls._detected_model = abs_p
+            return abs_p
+        return None
+
+    # ---------- health ----------
+    @classmethod
+    def health(cls, timeout=1.5):
+        url = f"http://{FLINT_HOST}:{FLINT_PORT}/v1/models"
+        try:
+            status, body = _blocking_get_json(url, timeout=timeout)
+            data = json.loads(body)
+            cls._model_ids = [m.get("id", "?") for m in data.get("data", [])]
+            return {"ok": True, "models": cls._model_ids}
+        except Exception as e:
+            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+    @classmethod
+    def models(cls):
+        """Return model ids served by the (running) Flint server."""
+        h = cls.health(timeout=1.0)
+        return h.get("models") or cls._model_ids
+
+    @classmethod
+    def base_url(cls):
+        return FLINT_BASE_URL
+
+    @classmethod
+    def resolve_model(cls, model_path):
+        """Accept a display rel path or absolute path; return absolute path."""
+        if not model_path:
+            return cls.find_model()
+        p = str(model_path).replace("/", os.sep)
+        if os.path.isabs(p):
+            return p if os.path.exists(p) else None
+        cand = os.path.join(FLINT_MODEL_DIR, p)
+        return cand if os.path.exists(cand) else None
+
+    # ---------- ensure running (auto-start + wait) ----------
+    @classmethod
+    def ensure_running(cls, wait_timeout=300.0, poll_interval=2.0, model_path=None):
+        """Block until the Flint llama.cpp server is reachable on 8082;
+        spawn llama-server.exe if not running.
+        model_path: optional rel/abs GGUF path; switching restarts the server."""
+        target = cls.resolve_model(model_path)
+        if target is None:
+            target = cls.find_model()
+        _h = cls.health(timeout=1.0)
+        if (cls._proc is not None and cls._proc.poll() is None
+                and cls._active_model_path == target
+                and _h.get("ok") and _h.get("models")):
+            return True, f"already_running ({os.path.basename(target or '?')})"
+        with cls._lock:
+            _h2 = cls.health(timeout=1.0)
+            if (cls._proc is not None and cls._proc.poll() is None
+                    and cls._active_model_path == target
+                    and _h2.get("ok") and _h2.get("models")):
+                return True, f"already_running ({os.path.basename(target or '?')})"
+            engine = cls.find_engine()
+            if not engine:
+                return False, ("llama-server.exe not found. Put the llama.cpp runtime into "
+                               "BSAI-LLM-Strata/flint/llama.cpp/, models/LLM/flint/llama.cpp/, "
+                               "or BSAI-llama.cpp/ / llama.cpp/ at the portable package root.")
+            model = target or cls.find_model()
+            if not model:
+                return False, ("No Flint GGUF model found. Download the model into "
+                               "ComfyUI/models/LLM/flint/ (for example flint-UD-Q4_K_XL.gguf).")
+            if cls._proc is not None and cls._proc.poll() is None:
+                if cls._active_model_path != model:
+                    print(f"[BSAI-LLM-Strata] Flint 切换模型: "
+                          f"{os.path.basename(cls._active_model_path or '?')} -> {os.path.basename(model)}")
+                    cls._stop()
+                    time.sleep(2)
+            command = [
+                engine,
+                "-m", model,
+                "--host", FLINT_HOST,
+                "--port", str(FLINT_PORT),
+                "-c", str(FLINT_DEFAULT_CONTEXT),
+                "-ngl", "99",
+                "-fa", "auto",
+                "--jinja",
+                "--parallel", "1",
+                "--alias", FLINT_DEFAULT_ALIAS,
+                "--temp", "0.6", "--top-p", "0.95", "--top-k", "20",
+                "--repeat-penalty", "1.05",
+                "-n", str(FLINT_DEFAULT_CONTEXT),
+            ]
+            cls._active_model_path = model
+            env = os.environ.copy()
+            env["PATH"] = (os.path.dirname(engine) + os.pathsep + env.get("PATH", ""))
+            log_path = os.path.join(_PLUGIN_DIR, "flint-startup.log")
+            try:
+                with open(log_path, "a", encoding="utf-8") as lf:
+                    lf.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} BSAI Flint start @{FLINT_PORT} "
+                             f"model={os.path.basename(model)} ---\n")
+                    cls._proc = subprocess.Popen(command, cwd=os.path.dirname(engine), env=env,
+                                                 stdout=lf, stderr=subprocess.STDOUT)
+            except Exception as e:
+                return False, f"failed to start llama-server: {type(e).__name__}: {e}"
+            deadline = time.time() + wait_timeout
+            while time.time() < deadline:
+                time.sleep(poll_interval)
+                h = cls.health(timeout=2.0)
+                if h.get("ok") and h.get("models"):
+                    print(f"[BSAI-LLM-Strata] Flint 引擎就绪 @{FLINT_PORT}: {h.get('models')}")
+                    return True, f"started_and_ready @{FLINT_PORT}"
+                if cls._proc.poll() is not None:
+                    try:
+                        tail = open(log_path, encoding="utf-8", errors="replace").read().splitlines()[-15:]
+                    except Exception:
+                        tail = []
+                    return False, "The llama-server process exited. Engine log:\n" + "\n".join(tail)
+            return False, f"timed out waiting for Flint to start ({wait_timeout:.0f}s). See flint-startup.log."
+
+    @classmethod
+    def _stop(cls, timeout=15.0):
+        """Terminate the running llama-server process."""
+        proc = cls._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(timeout)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+            if proc.poll() is None:
+                try:
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                                   capture_output=True, timeout=10)
+                except Exception:
+                    pass
+        cls._proc = None
+        cls._model_ids = []
+
+    @classmethod
+    def stop(cls):
+        cls._stop()
+        return {"ok": True}
+
+    # ---------- HTTP call ----------
+    @staticmethod
+    def chat(messages, model=None, max_tokens=4096, temperature=0.7, timeout=600):
+        """POST /v1/chat/completions to the local Flint server (OpenAI-compatible)."""
+        if not model:
+            mids = FlintManager.models()
+            model = mids[0] if mids else FLINT_DEFAULT_ALIAS
+        url = f"{FLINT_BASE_URL}/chat/completions"
+        body = json.dumps({
+            "model": model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "stream": False,
+        }).encode("utf-8")
+        status, raw = _blocking_post_json(url, body, timeout=timeout)
+        if status >= 400:
+            raise RuntimeError(f"Flint HTTP {status}: {raw[:300]}")
+        return json.loads(raw)
+
+
+# ---------------------------------------------------------------------------
+# Qwen4-35B-A3B: 第六个本地 LLM 引擎（llama.cpp 原生，qwen4exp 架构 + MTP）。
+#
+#   - 模型: ComfyUI/models/LLM 下的 Qwen4 *.gguf（分片只扫 00001-of-）
+#   - 引擎: BSAI-llama.cpp 的 llama-server.exe，必须是 b12977 及以上
+#           （b12969 之后才合并 qwen4exp 的 chat template / 混合 SSM 图）
+#   - 端口: 127.0.0.1:8084
+#   - MTP: --spec-type draft-mtp --spec-draft-n-max 2（n-max 3 在 CPU 专家
+#          下沉时会多验一个 token，实测负优化）
+# 所有 BSAI 插件必须通过 Qwen4Manager (ensure_running / chat / base_url) 调用。
+# ---------------------------------------------------------------------------
+QWEN4_HOST = "127.0.0.1"
+QWEN4_PORT = int(os.environ.get("BSAI_QWEN4_PORT", "8084"))
+QWEN4_BASE_URL = f"http://{QWEN4_HOST}:{QWEN4_PORT}/v1"
+QWEN4_LLM_DIR = os.path.join(folder_paths.models_dir, "LLM")
+QWEN4_DEFAULT_ALIAS = "Qwen4-35B-A3B"
+QWEN4_DEFAULT_CONTEXT = int(os.environ.get("BSAI_QWEN4_CTX", "32768"))
+# 32 GB 权重放进 24 GB 卡：留 14 层专家在 CPU，线程开满，MTP 才能翻正收益
+QWEN4_NGL = int(os.environ.get("BSAI_QWEN4_NGL", "99"))
+QWEN4_NCMOE = int(os.environ.get("BSAI_QWEN4_NCMOE", "14"))
+QWEN4_THREADS = int(os.environ.get("BSAI_QWEN4_THREADS", "20"))
+QWEN4_MTP = os.environ.get("BSAI_QWEN4_MTP", "1") not in ("0", "false", "False", "off")
+QWEN4_DRAFT_MAX = int(os.environ.get("BSAI_QWEN4_DRAFT_MAX", "2"))
+# 8084 的页面必须是 BSAI 工作台，而不是 llama.cpp 自带的 Chat UI：
+# 用 --path 指到同一套 BSAI 皮肤，/v1 仍由 llama-server 原生提供
+QWEN4_WEB_DIR = os.path.join(_PLUGIN_DIR, "Strata", "serve", "web")
+# llama-server 的 --path 只能把目录挂在站点根上，而工作台的 index.html / app.js
+# 里资源都写成 "web/xxx"（那是给 Strata 引擎 /web/ 挂载点用的）。直接指过去
+# /web/tokens.css 就会 404，页面变成没有样式的裸 HTML。这里生成一份去掉前缀的副本。
+QWEN4_LLAMA_WEB_DIR = os.path.join(_PLUGIN_DIR, "Strata", "serve", "web_llama")
+# 8084 上的页面读不到 llama-server 的 /health 里有没有视觉能力，
+# 启动时把状态写成 bsai-capabilities.json 放进静态目录，页面读它
+QWEN4_VISION_STATE = {"images": False, "model": ""}
+
+
+def build_llama_web_dir(force=False):
+    """从 serve/web 生成 llama-server 专用静态目录（资源前缀去掉 'web/'）。"""
+    src, dst = QWEN4_WEB_DIR, QWEN4_LLAMA_WEB_DIR
+    if not os.path.isdir(src):
+        return None
+    need = force or not os.path.isdir(dst)
+    if not need:
+        for root, _dirs, files in os.walk(src):
+            for fn in files:
+                s = os.path.join(root, fn)
+                d = os.path.join(dst, os.path.relpath(s, src))
+                if not os.path.isfile(d) or os.path.getmtime(s) > os.path.getmtime(d):
+                    need = True
+                    break
+            if need:
+                break
+    if need:
+        import shutil
+        os.makedirs(dst, exist_ok=True)
+        for name in os.listdir(src):
+            s, d = os.path.join(src, name), os.path.join(dst, name)
+            try:
+                if os.path.isdir(s):
+                    shutil.copytree(s, d, dirs_exist_ok=True)
+                else:
+                    shutil.copy2(s, d)
+            except OSError as e:
+                print(f"[strata] copy {name} -> web_llama failed: {e}")
+        for name in ("index.html", "app.js", "monitor.html", "chats-ui.js"):
+            p = os.path.join(dst, name)
+            if not os.path.isfile(p):
+                continue
+            try:
+                with open(p, "r", encoding="utf-8") as fh:
+                    txt = fh.read()
+            except OSError:
+                continue
+            new = txt.replace('"web/', '"').replace("'web/", "'")
+            if new != txt:
+                try:
+                    with open(p, "w", encoding="utf-8", newline="") as fh:
+                        fh.write(new)
+                except OSError as e:
+                    print(f"[strata] rewrite {name} failed: {e}")
+        print(f"[strata] llama web dir ready: {dst}")
+    try:
+        import json as _json
+        with open(os.path.join(dst, "bsai-capabilities.json"), "w", encoding="utf-8") as fh:
+            _json.dump({"images": bool(QWEN4_VISION_STATE.get("images")),
+                        "model": QWEN4_VISION_STATE.get("model") or ""}, fh)
+    except OSError:
+        pass
+    return dst
+
+
+class Qwen4Manager:
+    """Auto-discover llama-server.exe + Qwen4 GGUF, start it on 127.0.0.1:8084
+    with MTP speculative decoding enabled, health-check /v1/models."""
+
+    # ---------- discovery ----------
+    @classmethod
+    def find_mmproj(cls, model=None):
+        """Qwen4 的视觉投影 mmproj-*.gguf：先看模型同目录，再看
+        models/LLM/Qwen4-35B-A3B-Strata/，最后才是 LLM 根（优先文件名带 qwen4 的）。"""
+        env = os.environ.get("BSAI_QWEN4_MMPROJ")
+        if env:
+            return env if os.path.isfile(env) else None
+        roots = []
+        md = os.path.dirname(model or cls._active_model_path or "")
+        if md:
+            roots.append(md)
+        roots += [os.path.join(QWEN4_LLM_DIR, "Qwen4-35B-A3B-Strata"), QWEN4_LLM_DIR]
+        for root in roots:
+            if not root or not os.path.isdir(root):
+                continue
+            try:
+                cands = [f for f in os.listdir(root)
+                         if f.lower().startswith("mmproj") and f.lower().endswith(".gguf")]
+            except OSError:
+                continue
+            # 名字里带 qwen4 的排前面，别拿别的模型的视觉塔硬套
+            cands.sort(key=lambda f: (0 if "qwen4" in f.lower() else 1, len(f)))
+            if cands:
+                return os.path.join(root, cands[0])
+        return None
+
+    _lock = threading.Lock()
+    _proc = None
+    _detected_engine = None
+    _detected_model = None
+    _model_ids = []
+    _active_model_path = None
+    _active_ctx = None
+    _adopted = False          # 引擎是别的进程拉起来的，本进程只借用、不负责杀
+
+    # ---------- discovery ----------
+    @classmethod
+    def llama_dir(cls):
+        """Directory that contains llama-server.exe.
+
+        Lookup order:
+          1) models/LLM/UD-Q4_K_S/llama.cpp/   (next to the model files)
+          2) custom_nodes/BSAI-llama.cpp/      (整合包共享引擎，应已是 b12977+)
+          3) custom_nodes/llama.cpp/
+          4) <integration root>/BSAI-llama.cpp/
+          5) <integration root>/llama.cpp/
+        """
+        model_side = os.path.join(QWEN4_LLM_DIR, "UD-Q4_K_S", "llama.cpp")
+        if os.path.isdir(model_side):
+            return model_side
+        for rel in ("BSAI-llama.cpp", "llama.cpp"):
+            cand = os.path.join(_CUSTOM_NODES_ROOT, rel)
+            if os.path.isdir(cand):
+                return _bsai_engine_dir(cand)
+        integration_root = os.path.dirname(os.path.dirname(os.path.dirname(_PLUGIN_DIR)))
+        for rel in ("BSAI-llama.cpp", "llama.cpp"):
+            cand = os.path.join(integration_root, rel)
+            if os.path.isdir(cand):
+                return _bsai_engine_dir(cand)
+        return os.path.join(_CUSTOM_NODES_ROOT, "BSAI-llama.cpp")
+
+    @classmethod
+    def find_engine(cls):
+        """Return the llama-server.exe path, or None."""
+        if cls._detected_engine:
+            return cls._detected_engine
+        exe = os.path.join(cls.llama_dir(), "llama-server.exe")
+        if os.path.exists(exe):
+            cls._detected_engine = exe
+            return exe
+        return None
+
+    @classmethod
+    def list_models(cls):
+        """models/LLM 下所有 Qwen4 主模型（排除 mmproj 与 00002-of- 分片）。"""
+        out = []
+        if not os.path.isdir(QWEN4_LLM_DIR):
+            return out
+        for root, _dirs, files in os.walk(QWEN4_LLM_DIR):
+            # .strata pack 目录是给 8086 的（strata-q4-lite），里面的 PLE/MTP gguf 不是主模型
+            if any(f.lower().endswith(".strata") for f in files):
+                _dirs[:] = []
+                continue
+            for f in sorted(files):
+                low = f.lower()
+                if not low.endswith(".gguf") or "mmproj" in low:
+                    continue
+                if any(k in low for k in ("ple", "mtp", "vision", "loop")):
+                    continue
+                if "qwen4" not in low:
+                    continue
+                # 分片只列第一片，llama.cpp 会自动顺着 index 找下一片
+                if "-00002-of-" in low or "-00003-of-" in low:
+                    continue
+                abs_p = os.path.join(root, f)
+                rel = os.path.relpath(abs_p, QWEN4_LLM_DIR).replace("\\", "/")
+                out.append((rel, abs_p))
+        return out
+
+    @classmethod
+    def find_model(cls):
+        """Return the first Qwen4 GGUF model, or None."""
+        if cls._detected_model:
+            return cls._detected_model
+        for _rel, abs_p in cls.list_models():
+            cls._detected_model = abs_p
+            return abs_p
+        return None
+
+    # ---------- health ----------
+    @classmethod
+    def health(cls, timeout=1.5):
+        url = f"http://{QWEN4_HOST}:{QWEN4_PORT}/v1/models"
+        try:
+            status, body = _blocking_get_json(url, timeout=timeout)
+            data = json.loads(body)
+            cls._model_ids = [m.get("id", "?") for m in data.get("data", [])]
+            return {"ok": True, "models": cls._model_ids}
+        except Exception as e:
+            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+    @classmethod
+    def models(cls):
+        h = cls.health(timeout=1.0)
+        return h.get("models") or cls._model_ids
+
+    @classmethod
+    def base_url(cls):
+        return QWEN4_BASE_URL
+
+    @classmethod
+    def resolve_model(cls, model_path):
+        """Accept a display rel path or absolute path; return absolute path."""
+        if not model_path:
+            return cls.find_model()
+        p = str(model_path).replace("/", os.sep)
+        if os.path.isabs(p):
+            return p if os.path.exists(p) else None
+        cand = os.path.join(QWEN4_LLM_DIR, p)
+        return cand if os.path.exists(cand) else None
+
+    @classmethod
+    def spec_flags(cls):
+        """MTP 参数；纯 CPU（NGL=0）时不开，投机只会更慢。"""
+        if not QWEN4_MTP or QWEN4_NGL == 0:
+            return []
+        return ["--spec-type", "draft-mtp", "--spec-draft-n-max", str(max(1, QWEN4_DRAFT_MAX))]
+
+    # ---------- ensure running (auto-start + wait) ----------
+    @classmethod
+    def ensure_running(cls, wait_timeout=600.0, poll_interval=2.0, model_path=None, n_ctx=None):
+        """n_ctx：节点里填的 context_length。传了就按它启动（变了会重启引擎），
+        否则用 BSAI_QWEN4_CTX / 32768。此前这个值完全没被使用，用户调大上下文是无效的。"""
+        # 切到 GGUF 前同样要清掉 Strata 残骸 + 等显存回收（18.5 GB 权重，抢显存就会起不来）
+        clear_orphan_engines()
+        try:
+            want_ctx = int(n_ctx) if n_ctx and int(n_ctx) >= 512 else None
+        except (TypeError, ValueError):
+            want_ctx = None
+        target = cls.resolve_model(model_path)
+        if target is None:
+            target = cls.find_model()
+        _h = cls.health(timeout=1.0)
+        # 端口上已经有引擎（通常是另一个 ComfyUI 进程/另一个脚本拉起来的）就直接复用。
+        # 以前这里不管有没有外人，照旧往下走 -> 新进程绑不上端口秒退，然后靠 health
+        # 误判成"启动成功"，最后 stop() 又把别人的引擎杀掉，对方请求直接 ConnectionReset。
+        if (cls._proc is None and _h.get("ok") and _h.get("models")
+                and (cls._active_model_path in (None, target))):
+            if not cls._adopted:
+                cls._adopted = True
+                cls._active_model_path = target
+                cls._active_ctx = want_ctx
+                print(f"[BSAI-LLM-Strata] 复用已在运行的 Qwen4 引擎 @{QWEN4_PORT}"
+                      f"（非本进程启动；本进程停止时不会杀它）")
+            return True, "already_running (external)"
+        if (cls._proc is not None and cls._proc.poll() is None
+                and cls._active_model_path == target
+                and (want_ctx is None or cls._active_ctx == want_ctx)
+                and _h.get("ok") and _h.get("models")):
+            return True, f"already_running ({os.path.basename(target or '?')})"
+        with cls._lock:
+            _h2 = cls.health(timeout=1.0)
+            if (cls._proc is not None and cls._proc.poll() is None
+                    and cls._active_model_path == target
+                    and (want_ctx is None or cls._active_ctx == want_ctx)
+                    and _h2.get("ok") and _h2.get("models")):
+                return True, f"already_running ({os.path.basename(target or '?')})"
+            engine = cls.find_engine()
+            if not engine:
+                return False, ("llama-server.exe not found. Put the llama.cpp runtime into "
+                               "custom_nodes/BSAI-llama.cpp/ (b12977 or newer) or "
+                               "models/LLM/UD-Q4_K_S/llama.cpp/.")
+            model = target or cls.find_model()
+            if not model:
+                return False, ("No Qwen4 GGUF found. Download Qwen4-35B-A3B into "
+                               "ComfyUI/models/LLM/UD-Q4_K_S/ (Q4_K_S shards).")
+            ctx = want_ctx or QWEN4_DEFAULT_CONTEXT
+            # 视觉塔：Qwen4-35B-A3B 自带 mmproj（models/LLM/Qwen4-35B-A3B-Strata/ 或 LLM 根下），
+            # 有就挂上 --mmproj，8084 才真的能读图
+            mmproj = cls.find_mmproj(model)
+            QWEN4_VISION_STATE["images"] = bool(mmproj)
+            QWEN4_VISION_STATE["model"] = os.path.basename(model or "")
+            if cls._proc is not None and cls._proc.poll() is None:
+                if cls._active_model_path != model or cls._active_ctx != ctx:
+                    print(f"[BSAI-LLM-Strata] Qwen4 重启引擎: "
+                          f"{os.path.basename(cls._active_model_path or '?')}@{cls._active_ctx} -> "
+                          f"{os.path.basename(model)}@{ctx}")
+                    cls._stop()
+                    time.sleep(2)
+            command = [
+                engine,
+                "-m", model,
+                "--host", QWEN4_HOST,
+                "--port", str(QWEN4_PORT),
+                "-c", str(ctx),
+                "-ngl", str(QWEN4_NGL),
+                "-t", str(QWEN4_THREADS),
+                "--n-cpu-moe", str(QWEN4_NCMOE),
+                "--jinja",
+                "--parallel", "1",
+                "--path", (build_llama_web_dir() or QWEN4_WEB_DIR),
+                "--alias", QWEN4_DEFAULT_ALIAS,
+            ]
+            command += cls.spec_flags()
+            if mmproj:
+                command += ["--mmproj", mmproj]
+            cls._active_model_path = model
+            cls._active_ctx = ctx
+            env = os.environ.copy()
+            env["PATH"] = (os.path.dirname(engine) + os.pathsep + env.get("PATH", ""))
+            log_path = os.path.join(_PLUGIN_DIR, "qwen4-startup.log")
+            try:
+                with open(log_path, "a", encoding="utf-8") as lf:
+                    lf.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} BSAI Qwen4 start @{QWEN4_PORT} "
+                             f"model={os.path.basename(model)} mtp={bool(cls.spec_flags())} ---\n")
+                    cls._proc = subprocess.Popen(command, cwd=os.path.dirname(engine), env=env,
+                                                 stdout=lf, stderr=subprocess.STDOUT)
+            except Exception as e:
+                return False, f"failed to start llama-server: {type(e).__name__}: {e}"
+            deadline = time.time() + wait_timeout
+            while time.time() < deadline:
+                time.sleep(poll_interval)
+                h = cls.health(timeout=2.0)
+                if h.get("ok") and h.get("models"):
+                    print(f"[BSAI-LLM-Strata] Qwen4 引擎就绪 @{QWEN4_PORT}: {h.get('models')} "
+                          f"(MTP {'on' if cls.spec_flags() else 'off'})")
+                    return True, f"started_and_ready @{QWEN4_PORT}"
+                if cls._proc.poll() is not None:
+                    try:
+                        tail = open(log_path, encoding="utf-8", errors="replace").read().splitlines()[-15:]
+                    except Exception:
+                        tail = []
+                    return False, ("The llama-server process exited. Engine log:\n" + "\n".join(tail) +
+                                   "\n(Qwen4 需要 b12977 及以上的 llama.cpp；旧引擎会报 unknown architecture qwen4exp)")
+            return False, f"timed out waiting for Qwen4 to start ({wait_timeout:.0f}s). See qwen4-startup.log."
+
+    @classmethod
+    def _stop(cls, timeout=15.0):
+        if cls._adopted:
+            # 引擎不是本进程拉起来的：只断开引用、绝不杀，否则会把别的 ComfyUI
+            # 会话正在跑的请求打断成 ConnectionReset。
+            print(f"[BSAI-LLM-Strata] Qwen4 引擎由其他进程持有，只释放引用、不终止进程 @{QWEN4_PORT}")
+            cls._adopted = False
+            cls._proc = None
+            cls._active_model_path = None
+            cls._active_ctx = None
+            return
+        proc = cls._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(timeout)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+            if proc.poll() is None:
+                try:
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                                   capture_output=True, timeout=10)
+                except Exception:
+                    pass
+        cls._proc = None
+        cls._active_model_path = None
+
+    @classmethod
+    def stop(cls):
+        cls._stop()
+        return {"ok": True}
+
+    # ---------- HTTP call ----------
+    @staticmethod
+    def chat(messages, model=None, max_tokens=4096, temperature=0.7, timeout=600,
+             enable_thinking=False):
+        """POST /v1/chat/completions to the local Qwen4 server (OpenAI-compatible)."""
+        if not model:
+            mids = Qwen4Manager.models()
+            model = mids[0] if mids else QWEN4_DEFAULT_ALIAS
+        url = f"{QWEN4_BASE_URL}/chat/completions"
+        payload = {
+            "model": model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "stream": False,
+        }
+        if not enable_thinking:
+            # Qwen4 默认会先吐一屏思考链，可能把 max_tokens 全吃掉、正文为空
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+        body = json.dumps(payload).encode("utf-8")
+        status, raw = _blocking_post_json(url, body, timeout=timeout)
+        if status >= 400:
+            raise RuntimeError(f"Qwen4 HTTP {status}: {raw[:300]}")
+        return json.loads(raw)
+
+
+# ---------------------------------------------------------------------------
+# Qwen4-35B-A3B 「无审查」Strata 版（.strata v1.2 三个档位 + strata-q4-lite 引擎）。
+#
+# 和上面 8084 那套（GGUF + llama.cpp）是两条完全独立的链路：
+#   - 模型: models/LLM/<任意目录>/Qwen4-35B-A3B-{Compact,Balanced,Ultra}.strata
+#            + PLE-Q4.gguf 或 PLE-Q8_0.gguf（必需）
+#            + MTP.strata / Vision.strata / Loop.safetensors（可选）+ tokenizer/
+#   - 引擎: strata-q4-lite.exe（Strata 0.2.26 起 q4_lite 组件，版本号 0.1.74）
+#   - 服务: Strata Control 的 serve/server.py --config <run config>，
+#           由它用 `strata-q4-lite --serve` 拉起引擎并暴露 OpenAI /v1
+#   - 端口: 127.0.0.1:8086（8084 是 GGUF，别混）
+#   - 能力: 文本 + MTP 投机（--mtp X --spec 2）+ Loop（可选，慢 1/3）；
+#           Vision 目前引擎还没实现（--features 没有 vision=1），
+#           视觉节点会自动降级成纯文本并打一行日志。
+#
+# 所有 BSAI 插件必须通过 StrataQ4Manager (ensure_running / chat / base_url) 调用。
+# ---------------------------------------------------------------------------
+QWEN4S_HOST = "127.0.0.1"
+QWEN4S_PORT = int(os.environ.get("BSAI_QWEN4S_PORT", "8086"))
+QWEN4S_BASE_URL = f"http://{QWEN4S_HOST}:{QWEN4S_PORT}/v1"
+QWEN4S_LLM_DIR = QWEN4_LLM_DIR
+QWEN4S_DIRNAME = os.environ.get("BSAI_QWEN4S_DIR", "Qwen4-35B-A3B 无审查 Strata版")
+QWEN4S_DEFAULT_CTX = int(os.environ.get("BSAI_QWEN4S_CTX", "32768"))
+QWEN4S_MAX_CTX = int(os.environ.get("BSAI_QWEN4S_MAX_CTX", "262144"))
+QWEN4S_DEFAULT_ALIAS = "qwen4-35b-a3b-balanced"
+QWEN4S_TIERS = ("Compact", "Balanced", "Ultra")
+QWEN4S_TIER_GB = {"Compact": 11.49, "Balanced": 22.64, "Ultra": 28.08}
+QWEN4S_PLE_FILES = {"Q4": "Qwen4-35B-A3B-PLE-Q4.gguf", "Q8_0": "Qwen4-35B-A3B-PLE-Q8_0.gguf"}
+QWEN4S_MTP_FILE = "Qwen4-35B-A3B-MTP.strata"
+QWEN4S_VISION_FILE = "Qwen4-35B-A3B-Vision.strata"
+QWEN4S_LOOP_FILE = "Qwen4-35B-A3B-Loop.safetensors"
+# ASCII sibling junction for a pack whose folder name has non-ASCII characters.  The native
+# strata-q4-lite engine opens the PLE/MTP files through a narrow ANSI argv and cannot resolve a
+# Chinese / spaced parent path (Windows error 3, path-not-found); a same-folder junction keeps the
+# full file names and extensions intact and survives a package move (recreated if dangling).
+QWEN4S_ASCII_ALIAS = "Qwen4-35B-A3B-Strata"
+QWEN4S_ENGINE_MIN = "0.1.74"
+
+
+def _is_ascii_text(text):
+    try:
+        str(text).encode("ascii")
+        return True
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return False
+
+
+def _ascii_pack_path(pack_dir):
+    """Return an ASCII-only path for the pack, via a sibling junction when the name has non-ASCII
+    characters.  Falls back to the original path if the junction cannot be created."""
+    if not pack_dir or _is_ascii_text(pack_dir):
+        return pack_dir
+    parent = os.path.dirname(pack_dir.rstrip(os.sep))
+    alias = os.path.join(parent, QWEN4S_ASCII_ALIAS)
+    if os.path.isdir(alias):
+        return alias
+    try:
+        subprocess.run(["cmd", "/c", "mklink", "/J", alias, pack_dir],
+                       capture_output=True, timeout=15)
+        if os.path.isdir(alias):
+            return alias
+    except Exception:
+        pass
+    return pack_dir
+
+
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+
+
+def _is_reparse_point(path):
+    """判断目录是否为联接/符号链接（重解析点）。
+
+    普通真实目录即使目录名等于 ASCII 别名也应被当作独立 pack；
+    只有真正的 junction/link 才需要在枚举时跳过，避免重复条目。
+    """
+    try:
+        attrs = os.stat(path).st_file_attributes
+        return bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+    except (OSError, AttributeError):
+        return False
+
+
+def _qwen4s_tier_file(tier):
+    return f"Qwen4-35B-A3B-{tier}.strata"
+
+
+def _qwen4s_find_tier_file(pack_dir, tier):
+    """在 pack 目录里找该档位的 .strata。
+
+    官方名是 Qwen4-35B-A3B-Balanced.strata，无审查版实际叫
+    Qwen4-35B-A3B-Balanced-abliterated.strata，所以按前缀匹配，
+    并排除还在下载的 *.qkdownloading。
+    """
+    if not pack_dir or not os.path.isdir(pack_dir):
+        return None
+    pref = f"qwen4-35b-a3b-{tier.lower()}".lower()
+    best = None
+    for f in os.listdir(pack_dir):
+        low = f.lower()
+        if not low.endswith(".strata") or low.endswith(".qkdownloading"):
+            continue
+        if not low.startswith(pref):
+            continue
+        # "Balanced" 的匹配不能把 "Balanced-foo" 之外的档位带进来；
+        # 前缀后面必须是 "-"、"." 或结尾，避免 Compact 匹配到 CompactX
+        rest = low[len(pref):]
+        if rest and not (rest.startswith("-") or rest.startswith(".")):
+            continue
+        p = os.path.join(pack_dir, f)
+        if best is None or os.path.getsize(p) > os.path.getsize(best):
+            best = p
+    return best
+
+
+def _qwen4s_gpu_vram_gb():
+    """显卡显存（GB）：能问 torch 就问，问不到返回 0（Auto 档就退回 Balanced）。"""
+    try:
+        import torch
+        if torch.cuda.is_available():
+            return torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+    except Exception:
+        pass
+    return 0.0
+
+
+class StrataQ4Manager:
+    """Qwen4-35B-A3B 的 .strata 版：自动找 pack / Control / strata-q4-lite，
+    写 run config，起 Control 的 serve/server.py，健康检查 /v1/models。"""
+
+    _lock = threading.Lock()
+    _proc = None
+    _adopted = False          # Control 是别的进程拉起来的：只借用，不杀
+    _active_key = None        # pack|tier|ple|mtp|loop|ctx
+    _model_ids = []
+    _control = None
+    _engine = None
+
+    # ---------- discovery ----------
+    @classmethod
+    def list_packs(cls):
+        """models/LLM 下凡是带 Qwen4-35B-A3B-{Tier}.strata 的目录，返回 [(名字, 绝对路径)]。"""
+        out = []
+        if not os.path.isdir(QWEN4S_LLM_DIR):
+            return out
+        for name in sorted(os.listdir(QWEN4S_LLM_DIR)):
+            d = os.path.join(QWEN4S_LLM_DIR, name)
+            if not os.path.isdir(d):
+                continue
+            # 仅当别名条目是真正的联接/链接时才跳过；若真实包本身就用
+            # ASCII 别名命名（去中文改名后的布局），不能把它误判成重复条目。
+            if name == QWEN4S_ASCII_ALIAS and _is_reparse_point(d):
+                continue
+            if any(_qwen4s_find_tier_file(d, t) for t in QWEN4S_TIERS):
+                out.append((name, d))
+        return out
+
+    @classmethod
+    def resolve_pack(cls, label=None):
+        packs = cls.list_packs()
+        if not packs:
+            return None
+        if not label or str(label).startswith("(Auto"):
+            prefer = os.path.join(QWEN4S_LLM_DIR, QWEN4S_DIRNAME)
+            raw = prefer if os.path.isdir(prefer) else packs[0][1]
+        else:
+            s = str(label).replace("/", os.sep)
+            raw = None
+            for name, d in packs:
+                if s in (name, d):
+                    raw = d
+                    break
+            if raw is None:
+                cand = os.path.join(QWEN4S_LLM_DIR, s)
+                raw = cand if os.path.isdir(cand) else packs[0][1]
+        return _ascii_pack_path(raw)
+
+    @classmethod
+    def pack_info(cls, pack_dir):
+        """一个 pack 目录里有什么、还缺什么（含“正在下载”的 qkdownloading 占位）。"""
+        info = {"dir": pack_dir or "", "name": os.path.basename(pack_dir or ""),
+                "tiers": {}, "ple": {}, "mtp": None, "vision": None, "loop": None,
+                "tokenizer": None, "downloading": [], "missing": []}
+        if not pack_dir or not os.path.isdir(pack_dir):
+            info["missing"].append("pack 目录不存在")
+            return info
+        for t in QWEN4S_TIERS:
+            p = _qwen4s_find_tier_file(pack_dir, t)
+            if p:
+                info["tiers"][t] = p
+        for k, f in QWEN4S_PLE_FILES.items():
+            p = os.path.join(pack_dir, f)
+            if os.path.isfile(p):
+                info["ple"][k] = p
+        for key, f in (("mtp", QWEN4S_MTP_FILE), ("vision", QWEN4S_VISION_FILE),
+                       ("loop", QWEN4S_LOOP_FILE)):
+            p = os.path.join(pack_dir, f)
+            if os.path.isfile(p):
+                info[key] = p
+        tok = os.path.join(pack_dir, "tokenizer")
+        if os.path.isfile(os.path.join(tok, "tokenizer.json")):
+            info["tokenizer"] = tok
+        for f in os.listdir(pack_dir):
+            if f.lower().endswith(".qkdownloading"):
+                info["downloading"].append(f)
+        if not info["tiers"]:
+            info["missing"].append("三个 .strata 档位都还没有")
+        if not info["ple"]:
+            info["missing"].append("PLE 表（PLE-Q4.gguf / PLE-Q8_0.gguf）还没有")
+        if not info["tokenizer"]:
+            info["missing"].append("tokenizer/ 目录缺失")
+        return info
+
+    @classmethod
+    def pick_tier(cls, info, tier="Auto"):
+        """Auto：显存 ≥20 GB 且有 Balanced 就 Balanced，否则 Compact（再不行第一个能用的）。"""
+        tiers = info.get("tiers") or {}
+        if not tiers:
+            return None
+        t = str(tier or "Auto")
+        if t in tiers:
+            return t
+        vram = _qwen4s_gpu_vram_gb()
+        # 权重之外还要留 KV cache / 计算区 / WDDM 预留（约 5 GB）：
+        # Ultra 28.1 GB -> 40 GB 卡，Balanced 22.6 GB -> 32 GB 卡，
+        # Compact 11.5 GB -> 16 GB 卡。25.6 GB 的 5090 Laptop 走 Compact 才稳。
+        if "Ultra" in tiers and vram >= 40:
+            return "Ultra"
+        if "Balanced" in tiers and vram >= 32:
+            return "Balanced"
+        if "Compact" in tiers:
+            return "Compact"
+        for cand in ("Balanced", "Ultra"):
+            if cand in tiers:
+                return cand
+        return sorted(tiers)[0]
+
+    @classmethod
+    def pick_ple(cls, info, ple="Auto"):
+        have = info.get("ple") or {}
+        if not have:
+            return None, None
+        key = str(ple or "Auto")
+        if key in have:
+            return key, have[key]
+        for cand in ("Q8_0", "Q4"):
+            if cand in have:
+                return cand, have[cand]
+        k = sorted(have)[0]
+        return k, have[k]
+
+    @classmethod
+    def find_control(cls):
+        """找能跑 .strata 的 Control（0.1.75+：serve/server.py 里认得 q4s）。
+
+        顺序：环境变量 -> 插件目录下任意带 serve/server.py 的子目录（优先认得 q4s 的）
+              -> pack 目录里的 Strata/。
+        """
+        if cls._control and os.path.isfile(os.path.join(cls._control, "serve", "server.py")):
+            return cls._control
+        cands = []
+        env = os.environ.get("BSAI_QWEN4S_CONTROL")
+        if env:
+            cands.append(env)
+        try:
+            for name in sorted(os.listdir(_PLUGIN_DIR)):
+                d = os.path.join(_PLUGIN_DIR, name)
+                if os.path.isdir(d) and os.path.isfile(os.path.join(d, "serve", "server.py")):
+                    cands.append(d)
+        except OSError:
+            pass
+        for _n, d in cls.list_packs():
+            for sub in ("Strata", "control", "Strata-control"):
+                p = os.path.join(d, sub)
+                if os.path.isfile(os.path.join(p, "serve", "server.py")):
+                    cands.append(p)
+        good, any_ok = None, None
+        for d in cands:
+            srv = os.path.join(d, "serve", "server.py")
+            if not os.path.isfile(srv):
+                continue
+            any_ok = any_ok or d
+            try:
+                with open(srv, encoding="utf-8", errors="ignore") as fh:
+                    head = fh.read(400000)
+            except OSError:
+                continue
+            if "q4s_engine" in head or "qwen4_kind" in head:
+                good = d
+                break
+        cls._control = good or any_ok
+        return cls._control
+
+    @classmethod
+    def find_engine(cls, control=None):
+        """strata-q4-lite.exe：环境变量 -> Control 目录 -> pack/engine -> 插件 engines/。"""
+        if cls._engine and os.path.isfile(cls._engine):
+            return cls._engine
+        env = os.environ.get("BSAI_QWEN4S_ENGINE")
+        if env and os.path.isfile(env):
+            cls._engine = env
+            return env
+        roots = []
+        if control:
+            roots.append(control)
+        for _n, d in cls.list_packs():
+            roots.append(os.path.join(d, "engine"))
+        roots.append(os.path.join(_PLUGIN_DIR, "engines"))
+        candidates = []
+        for root in roots:
+            if not os.path.isdir(root):
+                continue
+            base_depth = root.rstrip("\\/").count(os.sep)
+            for cur, dirs, files in os.walk(root):
+                if cur.count(os.sep) - base_depth > 4:
+                    dirs[:] = []
+                    continue
+                for f in files:
+                    if f.lower() == "strata-q4-lite.exe":
+                        candidates.append(os.path.join(cur, f))
+        if not candidates:
+            return None
+
+        def _ver_key(exe):
+            mf = os.path.join(os.path.dirname(exe), "engine-component.json")
+            try:
+                with open(mf, encoding="utf-8") as fh:
+                    v = str(json.load(fh).get("version", "0.0.0"))
+                return tuple(int(x) if x.isdigit() else 0 for x in v.split("."))
+            except Exception:
+                return (0, 0, 0)
+
+        candidates.sort(key=_ver_key, reverse=True)
+        cls._engine = candidates[0]
+        return cls._engine
+
+    @classmethod
+    def find_tokenizer_fallback(cls):
+        """pack 里没 tokenizer/ 时，用 HF 同名仓库那份（用户机器上可能已经补过）。"""
+        for _n, d in cls.list_packs():
+            tok = os.path.join(d, "tokenizer")
+            if os.path.isfile(os.path.join(tok, "tokenizer.json")):
+                return tok
+        return None
+
+    # ---------- health ----------
+    @classmethod
+    def health(cls, timeout=1.5):
+        url = f"http://{QWEN4S_HOST}:{QWEN4S_PORT}/v1/models"
+        try:
+            status, body = _blocking_get_json(url, timeout=timeout)
+            data = json.loads(body)
+            cls._model_ids = [m.get("id", "?") for m in data.get("data", [])]
+            return {"ok": True, "models": cls._model_ids}
+        except Exception as e:
+            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+    @classmethod
+    def models(cls):
+        h = cls.health(timeout=1.0)
+        return h.get("models") or cls._model_ids
+
+    @classmethod
+    def base_url(cls):
+        return QWEN4S_BASE_URL
+
+    # ---------- run config ----------
+    @classmethod
+    def _lib_dirs(cls, control, engine):
+        dirs = [os.path.dirname(engine)]
+        for rel in ("cuda/bin", "cuda/x64", "lib", "runtime"):
+            p = os.path.join(os.path.dirname(engine), rel)
+            if os.path.isdir(p):
+                dirs.append(p)
+        if control:
+            for rel in (r"python\Lib\site-packages\nvidia\cu13\bin\x86_64", "lib"):
+                p = os.path.join(control, rel)
+                if os.path.isdir(p):
+                    dirs.append(p)
+        return dirs
+
+    @classmethod
+    def build_config(cls, pack_dir, tier, ple_path, ctx, use_mtp=True, use_loop=False, gpu=0):
+        """按 Strata 的 run config 规范拼一份（serve/server.py --config 读它）。"""
+        info = cls.pack_info(pack_dir)
+        control = cls.find_control()
+        engine = cls.find_engine(control)
+        if not engine:
+            return None, "找不到 strata-q4-lite.exe（需要 Strata 0.2.26+ 的 q4_lite 组件）"
+        tokenizer = info.get("tokenizer") or cls.find_tokenizer_fallback()
+        if not tokenizer:
+            return None, "pack 目录里没有 tokenizer/（Qwen4 的 tokenizer.json 等 4 个文件）"
+        args = ["--model", info["tiers"][tier],
+                "--ple-gguf", ple_path,
+                "--max-ctx", str(int(ctx)),
+                "--device", str(int(gpu))]
+        if info.get("vision"):
+            args += ["--vision", info["vision"]]
+        cfg = {
+            "exe": engine,
+            "args": args,
+            "cwd": os.path.dirname(engine),
+            "tokenizer": tokenizer,
+            "model_name": f"qwen4-35b-a3b-{tier.lower()}",
+            "log": os.path.join(_PLUGIN_DIR, "strata-q4-engine.log").replace("\\", "/"),
+            "lib_dirs": cls._lib_dirs(control, engine),
+            "port": QWEN4S_PORT,
+            "backend": "cuda",
+            "fit_max_tokens": True,
+        }
+        if use_mtp and info.get("mtp"):
+            cfg["qwen4_mtp"] = info["mtp"]
+            cfg["qwen4_mtp_mode"] = "auto"
+        if use_loop and info.get("loop"):
+            cfg["qwen4_loop"] = info["loop"]
+        return cfg, None
+
+    # ---------- ensure running ----------
+    @classmethod
+    def ensure_running(cls, wait_timeout=1200.0, poll_interval=2.0, model_label=None,
+                       tier="Auto", ple="Auto", ctx=None, use_mtp=True, use_loop=False, gpu=0):
+        try:
+            want_ctx = int(ctx) if ctx and int(ctx) >= 512 else QWEN4S_DEFAULT_CTX
+        except (TypeError, ValueError):
+            want_ctx = QWEN4S_DEFAULT_CTX
+        want_ctx = max(2048, min(want_ctx, QWEN4S_MAX_CTX))
+
+        pack = cls.resolve_pack(model_label)
+        info = cls.pack_info(pack)
+        chosen = cls.pick_tier(info, tier)
+        ple_key, ple_path = cls.pick_ple(info, ple)
+        key = f"{pack}|{chosen}|{ple_key}|{bool(use_mtp)}|{bool(use_loop)}|{want_ctx}"
+
+        _h = cls.health(timeout=1.2)
+        if cls._proc is None and _h.get("ok") and _h.get("models") and cls._active_key in (None, key):
+            if not cls._adopted:
+                cls._adopted = True
+                cls._active_key = key
+                print(f"[BSAI-LLM-Strata] 复用已在运行的 Qwen4 Strata 服务 @{QWEN4S_PORT}"
+                      f"（非本进程启动；本进程停止时不会杀它）")
+            return True, "already_running (external)"
+        if (cls._proc is not None and cls._proc.poll() is None
+                and cls._active_key == key and _h.get("ok") and _h.get("models")):
+            return True, f"already_running ({chosen})"
+
+        with cls._lock:
+            _h2 = cls.health(timeout=1.2)
+            if (cls._proc is not None and cls._proc.poll() is None
+                    and cls._active_key == key and _h2.get("ok") and _h2.get("models")):
+                return True, f"already_running ({chosen})"
+
+            if not pack:
+                return False, (f"没找到 Qwen4-35B-A3B 的 .strata 模型。请把 "
+                               f"Compact/Balanced/Ultra.strata + PLE 表放到 "
+                               f"models/LLM/{QWEN4S_DIRNAME}/ 下。")
+            if not chosen:
+                extra = ""
+                if info.get("downloading"):
+                    extra = "（还在下载：" + ", ".join(info["downloading"][:5]) + "）"
+                return False, ("这个 pack 里还没有可用的 .strata 档位" + extra)
+            if not ple_path:
+                extra = ""
+                if info.get("downloading"):
+                    extra = "（还在下载：" + ", ".join(info["downloading"][:5]) + "）"
+                return False, "缺少 PLE 表（PLE-Q4.gguf 或 PLE-Q8_0.gguf）" + extra
+            control = cls.find_control()
+            if not control:
+                return False, ("找不到 Strata Control（需要 0.2.28 的 strata-control 包，"
+                               "serve/server.py 里要认得 q4s）。设 BSAI_QWEN4S_CONTROL 指过去。")
+            cfg, err = cls.build_config(pack, chosen, ple_path, want_ctx, use_mtp, use_loop, gpu)
+            if err:
+                return False, err
+
+            cfg_path = os.path.join(_PLUGIN_DIR, f"strata-q4-run-{QWEN4S_PORT}.json")
+            try:
+                with open(cfg_path, "w", encoding="utf-8") as fh:
+                    json.dump(cfg, fh, ensure_ascii=False, indent=2)
+            except OSError as e:
+                return False, f"写 run config 失败: {type(e).__name__}: {e}"
+
+            if cls._proc is not None and cls._proc.poll() is None:
+                print(f"[BSAI-LLM-Strata] Qwen4 Strata 切换: {cls._active_key} -> {key}")
+                cls._stop()
+                time.sleep(2)
+
+            py = os.path.join(control, "python", "python.exe")
+            if not os.path.isfile(py):
+                py = sys.executable
+            server_py = os.path.join(control, "serve", "server.py")
+            env = os.environ.copy()
+            path_parts = list(cfg.get("lib_dirs") or []) + [env.get("PATH", "")]
+            env["PATH"] = os.pathsep.join([p for p in path_parts if p])
+            env.setdefault("STRATA_ARENA_PIN_GIB", "auto")
+            env.setdefault("STRATA_PIN_BY_NEED", "1")
+            env.setdefault("STRATA_PCIE_MIN1", "1")
+            env.setdefault("STRATA_COMPONENTS_DIR", os.path.join(_PLUGIN_DIR, "engines"))
+            log_path = os.path.join(_PLUGIN_DIR, "strata-q4-startup.log")
+            try:
+                with open(log_path, "a", encoding="utf-8") as lf:
+                    lf.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} BSAI Qwen4-Strata start "
+                             f"@{QWEN4S_PORT} tier={chosen} ple={ple_key} ctx={want_ctx} "
+                             f"mtp={bool(use_mtp and info.get('mtp'))} loop={bool(use_loop and info.get('loop'))} ---\n")
+                    cls._proc = subprocess.Popen([py, server_py, "--engine", "strata",
+                                                  "--config", cfg_path,
+                                                  "--port", str(QWEN4S_PORT)],
+                                                 cwd=control, env=env,
+                                                 stdout=lf, stderr=subprocess.STDOUT)
+            except Exception as e:
+                return False, f"启动 Strata Control 失败: {type(e).__name__}: {e}"
+
+            cls._active_key = key
+            deadline = time.time() + wait_timeout
+            while time.time() < deadline:
+                time.sleep(poll_interval)
+                h = cls.health(timeout=3.0)
+                if h.get("ok") and h.get("models"):
+                    print(f"[BSAI-LLM-Strata] Qwen4 Strata 就绪 @{QWEN4S_PORT}: {h.get('models')} "
+                          f"({chosen}/{ple_key}, ctx={want_ctx})")
+                    return True, f"started_and_ready @{QWEN4S_PORT}"
+                if cls._proc.poll() is not None:
+                    tail = []
+                    for lp in (log_path, cfg.get("log")):
+                        try:
+                            tail += open(lp, encoding="utf-8", errors="replace").read().splitlines()[-12:]
+                        except Exception:
+                            pass
+                    return False, ("Strata Control 进程退出了。日志尾部：\n" + "\n".join(tail)
+                                   + "\n（常见原因：引擎版本低于 0.1.74 / 显存不够 / pack 或 PLE 还在下载）")
+            return False, (f"等待 Qwen4 Strata 启动超时（{wait_timeout:.0f}s）。"
+                           f"看 strata-q4-startup.log 与 strata-q4-engine.log。")
+
+    @classmethod
+    def _stop(cls, timeout=20.0):
+        if cls._adopted:
+            print(f"[BSAI-LLM-Strata] Qwen4 Strata 服务由其他进程持有，只释放引用、不终止 @{QWEN4S_PORT}")
+            cls._adopted = False
+            cls._proc = None
+            cls._active_key = None
+            return
+        proc = cls._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(timeout)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+            if proc.poll() is None:
+                try:
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                                   capture_output=True, timeout=10)
+                except Exception:
+                    pass
+        cls._proc = None
+        cls._active_key = None
+
+    @classmethod
+    def stop(cls):
+        cls._stop()
+        return {"ok": True}
+
+    # ---------- HTTP call ----------
+    @staticmethod
+    def chat(messages, model=None, max_tokens=4096, temperature=0.7, timeout=1200,
+             enable_thinking=False):
+        """POST /v1/chat/completions（Strata Control 的 OpenAI 兼容口）。"""
+        if not model:
+            mids = StrataQ4Manager.models()
+            model = mids[0] if mids else QWEN4S_DEFAULT_ALIAS
+        url = f"{QWEN4S_BASE_URL}/chat/completions"
+        payload = {
+            "model": model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "stream": False,
+        }
+        if not enable_thinking:
+            # Strata 的 Qwen4 模板：reasoning_effort=none 才是真关思考
+            payload["reasoning_effort"] = "none"
+        body = json.dumps(payload).encode("utf-8")
+        status, raw = _blocking_post_json(url, body, timeout=timeout)
+        if status >= 400 and not enable_thinking:
+            # 老一点的 Control 不认 reasoning_effort：去掉重试一次
+            payload.pop("reasoning_effort", None)
+            body = json.dumps(payload).encode("utf-8")
+            status, raw = _blocking_post_json(url, body, timeout=timeout)
+        if status >= 400:
+            raise RuntimeError(f"Qwen4-Strata HTTP {status}: {raw[:300]}")
+        return json.loads(raw)
+
+
+# ---------------------------------------------------------------------------
+# DeepSeek-V4.1-Flash: the fifth local LLM engine option (Strata-based).
+#
+# DeepSeek-V4.1-Flash-1017 GGUF 不支持 llama.cpp，但 Strata 引擎原生支持
+# (setup.py 的 deepseek41 family, 自带 strata-dsv41 引擎)。
+#   - 模型: 用户自行下载到 ComfyUI/models/LLM/DeepSeek/  (*.gguf 分片)
+#   - 引擎: 复用 Strata 安装 (与 Qwen3.8-Flash-Next 同一套 runtime)
+#   - 端口: 127.0.0.1:8083
+# 所有 BSAI 插件必须通过 DeepSeekManager (ensure_running / chat / base_url) 调用。
+# ---------------------------------------------------------------------------
+DEEPSEEK_MODEL_DIR = os.path.join(folder_paths.models_dir, "LLM", "DeepSeek")
+DEEPSEEK_HOST = "127.0.0.1"
+DEEPSEEK_PORT = 8083
+DEEPSEEK_BASE_URL = f"http://{DEEPSEEK_HOST}:{DEEPSEEK_PORT}/v1"
+DEEPSEEK_DEFAULT_ALIAS = "deepseek-v4.1-flash"
+
+# 按 shard 文件名前缀识别 build → setup.py 的 --model 值
+# (setup.py deepseek41 family 接受的 model 名)
+_DEEPSEEK_BUILD_PATTERNS = [
+    ("GSQ-RCO-IQ2_XXS", "IST-DAS-2.00bpw"),
+    ("GSQ-RCO-IQ2_XS",  "IST-DAS-2.25bpw"),
+    ("GSQ-RCO-IQ1_M",   "IST-DAS-1.75bpw"),
+    ("UD-Q8_K_XL",      "UD-Q8_K_XL"),
+]
+
+
+class DeepSeekManager:
+    """Auto-discover DeepSeek-V4.1-Flash GGUF shards under models/LLM/DeepSeek,
+    run Strata's setup.py with --family deepseek41, start the strata-dsv41
+    server on 127.0.0.1:8083, and health-check /v1/models."""
+
+    _lock = threading.Lock()
+    _proc = None
+    _model_ids = []
+    _active_build = None
+
+    # ---------- discovery ----------
+    @classmethod
+    def list_builds(cls):
+        """Return [build_label, ...] for every build whose shards exist
+        under models/LLM/DeepSeek (recursive)."""
+        found = set()
+        if not os.path.isdir(DEEPSEEK_MODEL_DIR):
+            return []
+        for root, _dirs, files in os.walk(DEEPSEEK_MODEL_DIR):
+            for f in files:
+                low = f.lower()
+                if not low.endswith(".gguf"):
+                    continue
+                for pat, label in _DEEPSEEK_BUILD_PATTERNS:
+                    if pat.lower() in low and "engram" not in low and "mmproj" not in low and "dspark" not in low:
+                        found.add(label)
+                        break
+        # 优先级: 2.00bpw (官方推荐 12GB) > 2.25 > 1.75 > UD-Q8
+        order = {"IST-DAS-2.00bpw": 0, "IST-DAS-2.25bpw": 1, "IST-DAS-1.75bpw": 2, "UD-Q8_K_XL": 3}
+        return sorted(found, key=lambda x: order.get(x, 99))
+
+    @classmethod
+    def detect_build(cls):
+        builds = cls.list_builds()
+        return builds[0] if builds else None
+
+    @classmethod
+    def has_engram(cls):
+        if not os.path.isdir(DEEPSEEK_MODEL_DIR):
+            return False
+        for root, _dirs, files in os.walk(DEEPSEEK_MODEL_DIR):
+            for f in files:
+                if "engram" in f.lower() and f.lower().endswith(".gguf"):
+                    return True
+        return False
+
+    # ---------- health ----------
+    @classmethod
+    def health(cls, timeout=1.5):
+        url = f"http://{DEEPSEEK_HOST}:{DEEPSEEK_PORT}/v1/models"
+        try:
+            status, body = _blocking_get_json(url, timeout=timeout)
+            data = json.loads(body)
+            cls._model_ids = [m.get("id", "?") for m in data.get("data", [])]
+            return {"ok": True, "models": cls._model_ids}
+        except Exception as e:
+            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+    @classmethod
+    def models(cls):
+        h = cls.health(timeout=1.0)
+        return h.get("models") or cls._model_ids
+
+    @classmethod
+    def base_url(cls):
+        return DEEPSEEK_BASE_URL
+
+    # ---------- run script ----------
+    @classmethod
+    def _find_run_script(cls, install):
+        """Pick the deepseek run-*.bat generated by setup.py."""
+        if not install or not os.path.isdir(install):
+            return None
+        cands = []
+        for f in os.listdir(install):
+            low = f.lower()
+            if low.startswith("run-") and low.endswith(".bat"):
+                # deepseek build names contain these tokens
+                if any(tok in low for tok in ("deepseek", "ist-das", "ud-q8", "2.00bpw", "2.25bpw", "1.75bpw")):
+                    cands.append(os.path.join(install, f))
+        if cands:
+            cands.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+            return cands[0]
+        # fallback: 任何 run-*.bat (单模型环境)
+        for f in os.listdir(install):
+            low = f.lower()
+            if low.startswith("run-") and low.endswith(".bat"):
+                return os.path.join(install, f)
+        return None
+
+    # ---------- ensure running ----------
+    @classmethod
+    def ensure_running(cls, wait_timeout=600.0, poll_interval=3.0, model_build=None):
+        target = model_build or cls.detect_build()
+        _h = cls.health(timeout=1.0)
+        # BSAI 2026-11-01: 端口上已有健康且带模型的服务就直接认账 —— 不论这个进程
+        # 是否是本模块实例自己启动的。原判定要求 cls._proc 不为 None, 而任何用
+        # importlib 重新加载本文件的调用方(如 BSAI_QwenNodes 的 HTTP backend)拿到的是
+        # 全新模块, _proc=None, 于是把已就绪的引擎杀掉重来: setup.py ~5 分钟 + 引擎
+        # 加载 ~5 分钟, 白白丢掉一个正在服务的实例。唯一不短路的情况是本模块确实
+        # 持有另一个 build 的活进程 —— 那是真正的切换, 交给下面的 _stop 分支。
+        if (_h.get("ok") and _h.get("models")
+                and not (cls._proc is not None and cls._proc.poll() is None
+                         and cls._active_build not in (None, target))):
+            return True, f"already_running ({cls._active_build or target or '?'})"
+
+        if not target:
+            return False, ("No DeepSeek-V4.1-Flash GGUF shards found. Download the model into "
+                           "ComfyUI/models/LLM/DeepSeek/ (for example the four IQ2_XXS shards plus the Engram file).")
+
+        with cls._lock:
+            _h2 = cls.health(timeout=1.0)
+            if (cls._proc is not None and cls._proc.poll() is None
+                    and cls._active_build == target
+                    and _h2.get("ok") and _h2.get("models")):
+                return True, f"already_running ({target})"
+
+            install = StrataManager.find_install()
+            if not install:
+                return False, ("No Strata engine install found. Run the Qwen3.8-Flash-Next "
+                               "backend once to install the Strata runtime, or check BSAI-LLM-Strata/Strata/.")
+            venv_py = StrataManager.ensure_strata_venv()
+            setup_py = os.path.join(install, "setup.py")
+            if not os.path.exists(setup_py):
+                return False, f"setup.py not found at {setup_py}"
+
+            # 若切换 build, 先停掉旧进程
+            if cls._proc is not None and cls._proc.poll() is None and cls._active_build != target:
+                print(f"[BSAI-LLM-Strata] DeepSeek 切换模型: {cls._active_build} -> {target}")
+                cls._stop()
+                time.sleep(2)
+
+            log_path = os.path.join(_PLUGIN_DIR, "deepseek-setup.log")
+            args = [
+                venv_py or sys.executable, setup_py,
+                "--family", "deepseek41",
+                "--model", target,
+                "--gguf-dir", DEEPSEEK_MODEL_DIR,
+                "--port", str(DEEPSEEK_PORT),
+                "--no-browser",
+                "--no-start", "--yes",
+            ]
+            print(f"[BSAI-LLM-Strata] 准备 DeepSeek-V4.1-Flash ({target}) ...")
+            try:
+                with open(log_path, "a", encoding="utf-8", errors="replace") as lf:
+                    lf.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} DeepSeek setup "
+                             f"model={target} ---\n")
+                    p = subprocess.Popen(
+                        args, cwd=install,
+                        stdout=lf, stderr=subprocess.STDOUT,
+                    )
+                    p.wait(timeout=wait_timeout)
+                    rc = p.returncode
+            except subprocess.TimeoutExpired:
+                return False, f"setup.py timed out ({wait_timeout:.0f}s). See deepseek-setup.log."
+            except Exception as e:
+                return False, f"failed to start setup.py: {type(e).__name__}: {e}"
+
+            if rc != 0:
+                try:
+                    tail = open(log_path, encoding="utf-8", errors="replace").read().splitlines()[-25:]
+                except Exception:
+                    tail = []
+                return False, "setup.py failed. Engine log:\n" + "\n".join(tail)
+
+            run_script = cls._find_run_script(install)
+            if not run_script:
+                return False, "setup.py finished but produced no run-*.bat. See deepseek-setup.log."
+
+            creationflags = 0
+            if sys.platform == "win32":
+                creationflags = subprocess.CREATE_NEW_CONSOLE
+            try:
+                cls._proc = subprocess.Popen(
+                    ["cmd.exe", "/c", run_script],
+                    cwd=os.path.dirname(run_script),
+                    creationflags=creationflags,
+                    close_fds=True,
+                )
+            except Exception as e:
+                return False, f"failed to start {os.path.basename(run_script)}: {type(e).__name__}: {e}"
+
+            deadline = time.time() + wait_timeout
+            while time.time() < deadline:
+                time.sleep(poll_interval)
+                h = cls.health(timeout=2.0)
+                if h.get("ok") and h.get("models"):
+                    cls._active_build = target
+                    print(f"[BSAI-LLM-Strata] DeepSeek 引擎就绪 @{DEEPSEEK_PORT}: {h.get('models')}")
+                    return True, f"started_and_ready @{DEEPSEEK_PORT}"
+                if cls._proc.poll() is not None:
+                    try:
+                        tail = open(log_path, encoding="utf-8", errors="replace").read().splitlines()[-20:]
+                    except Exception:
+                        tail = []
+                    return False, "The DeepSeek service process exited. Log:\n" + "\n".join(tail)
+            return False, f"timed out waiting for DeepSeek to start ({wait_timeout:.0f}s). See deepseek-setup.log."
+
+    @classmethod
+    def _stop(cls, timeout=15.0):
+        proc = cls._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(timeout)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+            if proc.poll() is None:
+                try:
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                                   capture_output=True, timeout=10)
+                except Exception:
+                    pass
+        cls._proc = None
+        cls._model_ids = []
+
+    @classmethod
+    def stop(cls):
+        cls._stop()
+        return {"ok": True}
+
+    # ---------- HTTP call ----------
+    @staticmethod
+    def chat(messages, model=None, max_tokens=8192, temperature=0.7, timeout=600):
+        if not model:
+            mids = DeepSeekManager.models()
+            model = mids[0] if mids else DEEPSEEK_DEFAULT_ALIAS
+        url = f"{DEEPSEEK_BASE_URL}/chat/completions"
+        body = json.dumps({
+            "model": model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "stream": False,
+        }).encode("utf-8")
+        status, raw = _blocking_post_json(url, body, timeout=timeout)
+        if status >= 400:
+            raise RuntimeError(f"DeepSeek HTTP {status}: {raw[:300]}")
+        return json.loads(raw)
+
+
+# ---------------------------------------------------------------------------
+# ComfyUI nodes
+# ---------------------------------------------------------------------------
+class BSAI_LLM_Call:
+    """One-shot chat completion via local Strata or NInfer."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "engine": (["BSAI Strata (Qwen3.8-Flash-Next @8080)",
+                            "BSAI Nemotron (llama.cpp @8085)",
+                            "BSAI NInfer (local captioning @8081)"],
+                           {"default": "BSAI Strata (Qwen3.8-Flash-Next @8080)",
+                            "tooltip": "Engine: Strata (125B MoE, GGUF) / Nemotron (llama.cpp, 74B-A9B) / NInfer (.ninfer vision model)"}),
+                "prompt": ("STRING", {"multiline": True, "dynamicPrompts": False,
+                                      "tooltip": "User prompt"}),
+                "system": ("STRING", {"multiline": True, "default": "You are a helpful assistant.",
+                                     "tooltip": "System prompt"}),
+                "quant": (list(QUANT_OPTIONS.keys()), {"default": DEFAULT_QUANT_LABEL,
+                           "tooltip": "Strata engine only: which quant to auto-start (if not running)"}),
+                "max_tokens": ("INT", {"default": 1024, "min": 64, "max": 32768, "step": 64}),
+                "temperature": ("FLOAT", {"default": 0.7, "min": 0.0, "max": 2.0, "step": 0.05}),
+            },
+            "optional": {
+                "model": ("STRING", {"default": "",
+                                    "tooltip": "Optional model name override (default: server-reported id)"}),
+            },
+        }
+
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("text",)
+    FUNCTION = "execute"
+    CATEGORY = "BSAI/LLM"
+    DESCRIPTION = "Call local Qwen3.8-Flash-Next via Strata, or local NInfer (OpenAI-compatible)"
+
+    def execute(self, engine, prompt, system, quant, max_tokens, temperature, model=""):
+        msgs = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": prompt},
+        ]
+        if str(engine).startswith("BSAI Strata"):
+            tag = "Strata"
+        elif str(engine).startswith("BSAI Nemotron"):
+            tag = "Nemotron"
+        else:
+            tag = "NInfer"
+        try:
+            if tag == "Strata":
+                ok, msg = StrataManager.ensure_running(quant_label=quant)
+                if not ok:
+                    return (f"[BSAI-LLM-Strata] Strata failed to start: {msg}",)
+                mid = model or DEFAULT_STRATA_MODEL
+                r = StrataManager.chat(msgs, model=mid, max_tokens=max_tokens,
+                                       temperature=temperature)
+            elif tag == "Nemotron":
+                ok, msg = NemotronManager.ensure_running()
+                if not ok:
+                    return (f"[BSAI-LLM-Strata] Nemotron failed to start: {msg}",)
+                r = NemotronManager.chat(msgs, model=model or None, max_tokens=max_tokens,
+                                         temperature=temperature)
+            else:
+                ok, msg = NInferManager.ensure_running()
+                if not ok:
+                    return (f"[BSAI-LLM-Strata] NInfer failed to start: {msg}",)
+                r = NInferManager.chat(msgs, model=model or None, max_tokens=max_tokens,
+                                       temperature=temperature)
+            text = r["choices"][0]["message"]["content"]
+        except Exception as e:
+            text = f"[BSAI-LLM-Strata {tag} ERROR] {type(e).__name__}: {e}\n" \
+                   f"Is the engine running? Strata: /bsai/strata/health, Nemotron: /bsai/nemotron/health, NInfer: /bsai/ninfer/health."
+        return (text,)
+
+
+class BSAI_LLM_VisionDescribe:
+    """Image -> text description. Sends base64 data URL to Strata mmproj or NInfer vision."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "engine": (["BSAI Strata (Qwen3.8-Flash-Next @8080)",
+                            "BSAI Nemotron (llama.cpp @8085)",
+                            "BSAI NInfer (local captioning @8081)"],
+                           {"default": "BSAI Strata (Qwen3.8-Flash-Next @8080)",
+                            "tooltip": "Engine: Strata (mmproj) / Nemotron (llama.cpp --mmproj) / NInfer (--vision)"}),
+                "image": ("IMAGE",),
+                "prompt": ("STRING", {"multiline": True, "default": "Describe this image in detail.",
+                                     "tooltip": "Question/description prompt"}),
+                "max_tokens": ("INT", {"default": 512, "min": 64, "max": 8192, "step": 64}),
+            },
+        }
+
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("description",)
+    FUNCTION = "execute"
+    CATEGORY = "BSAI/LLM"
+    DESCRIPTION = "Vision: ask Qwen3.8-Flash-Next / NInfer about an input image"
+
+    def execute(self, engine, image, prompt, max_tokens):
+        import base64
+        import io
+        import numpy as np
+        from PIL import Image as PILImage
+
+        # ComfyUI IMAGE is [B,H,W,C] float0..1; take frame 0
+        arr = (np.clip(image[0].cpu().numpy(), 0.0, 1.0) * 255).astype(np.uint8)
+        pil = PILImage.fromarray(arr)
+        buf = io.BytesIO()
+        pil.save(buf, format="JPEG", quality=85)
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        data_url = f"data:image/jpeg;base64,{b64}"
+
+        msgs = [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": data_url}},
+            ],
+        }]
+        if str(engine).startswith("BSAI Strata"):
+            tag = "Strata"
+        elif str(engine).startswith("BSAI Nemotron"):
+            tag = "Nemotron"
+        else:
+            tag = "NInfer"
+        try:
+            if tag == "Strata":
+                StrataManager.ensure_running()
+                r = StrataManager.chat(msgs, max_tokens=max_tokens, temperature=0.2)
+            elif tag == "Nemotron":
+                NemotronManager.ensure_running()
+                r = NemotronManager.chat(msgs, max_tokens=max_tokens, temperature=0.2)
+            else:
+                NInferManager.ensure_running()
+                r = NInferManager.chat(msgs, max_tokens=max_tokens, temperature=0.2)
+            text = r["choices"][0]["message"]["content"]
+        except Exception as e:
+            text = f"[BSAI-LLM-Strata {tag} Vision ERROR] {type(e).__name__}: {e}"
+        return (text,)
+
+
+class BSAI_LLM_PromptEnhance:
+    """Wrap a rough prompt into a richer cinematic prompt via local Strata or NInfer."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "engine": (["BSAI Strata (Qwen3.8-Flash-Next @8080)",
+                            "BSAI Nemotron (llama.cpp @8085)",
+                            "BSAI NInfer (local captioning @8081)"],
+                           {"default": "BSAI Strata (Qwen3.8-Flash-Next @8080)",
+                            "tooltip": "Engine: Strata / Nemotron / NInfer"}),
+                "raw_prompt": ("STRING", {"multiline": True, "dynamicPrompts": False}),
+                "style": (["cinematic", "anime", "photoreal", "advertisement", "documentary"],),
+                "language": (["zh", "en", "zh+en"],),
+                "max_tokens": ("INT", {"default": 320, "min": 64, "max": 2048, "step": 32}),
+            },
+        }
+
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("enhanced",)
+    FUNCTION = "execute"
+    CATEGORY = "BSAI/LLM"
+
+    def execute(self, engine, raw_prompt, style, language, max_tokens):
+        sys = (
+            "You are a master visual prompt engineer for video generation. "
+            "Rewrite the user's rough idea into a dense, concrete, cinematic prompt. "
+            "Add camera, lighting, subject detail, mood, and negative aspects. "
+            "Do not explain, output only the rewritten prompt."
+        )
+        user = f"Style: {style}. Language: {language}.\nRough idea: {raw_prompt}"
+        if str(engine).startswith("BSAI Strata"):
+            tag = "Strata"
+        elif str(engine).startswith("BSAI Nemotron"):
+            tag = "Nemotron"
+        else:
+            tag = "NInfer"
+        try:
+            if tag == "Strata":
+                StrataManager.ensure_running()
+                r = StrataManager.chat(
+                    [{"role": "system", "content": sys},
+                     {"role": "user", "content": user}],
+                    max_tokens=max_tokens, temperature=0.8,
+                )
+            elif tag == "Nemotron":
+                NemotronManager.ensure_running()
+                r = NemotronManager.chat(
+                    [{"role": "system", "content": sys},
+                     {"role": "user", "content": user}],
+                    max_tokens=max_tokens, temperature=0.8,
+                )
+            else:
+                NInferManager.ensure_running()
+                r = NInferManager.chat(
+                    [{"role": "system", "content": sys},
+                     {"role": "user", "content": user}],
+                    max_tokens=max_tokens, temperature=0.8,
+                )
+            text = r["choices"][0]["message"]["content"].strip()
+        except Exception as e:
+            text = f"[BSAI-LLM-Strata {tag} Enhance ERROR] {type(e).__name__}: {e}"
+        return (text,)
+
+
+# ---------------------------------------------------------------------------
+# Web routes
+# ---------------------------------------------------------------------------
+async def _web_health(request):
+    from aiohttp import web
+    h = StrataManager.health()
+    install = StrataManager.find_install()
+    return web.json_response({
+        "ok": h.get("ok"),
+        "detail": h,
+        "install_dir": install,
+        "run_scripts": StrataManager.list_run_scripts(),
+        "model_dir": STRATA_MODEL_DIR,
+        "model_dir_exists": os.path.isdir(STRATA_MODEL_DIR),
+        "endpoint": DEFAULT_STRATA_BASE_URL,
+        "preferred_quant": StrataManager.get_preferred_quant(),
+        "auto_detected_quant": StrataManager.detect_best_quant(),
+        "quant_options": list(QUANT_OPTIONS.keys()),
+    })
+
+
+async def _web_start(request):
+    from aiohttp import web
+    # The quant label only selects one of the install's own run-*.bat files; a path
+    # supplied by the caller is never accepted.
+    quant = request.query.get("quant")
+    script = StrataManager._bat_for_quant(quant) if quant else None
+    r = StrataManager.start(run_script=script)
+    return web.json_response(r)
+
+
+async def _web_set_quant(request):
+    from aiohttp import web
+    label = request.query.get("quant", "")
+    ok = StrataManager.set_preferred_quant(label)
+    return web.json_response({"ok": ok, "preferred": StrataManager.get_preferred_quant()})
+
+
+async def _web_ninfer_health(request):
+    from aiohttp import web
+    h = NInferManager.health()
+    return web.json_response({
+        "ok": h.get("ok"),
+        "detail": h,
+        "endpoint": NInferManager.base_url(),
+        "engine": NInferManager.find_engine(),
+        "model": NInferManager.find_model(),
+    })
+
+
+async def _web_ninfer_start(request):
+    from aiohttp import web
+    ok, msg = NInferManager.ensure_running()
+    return web.json_response({"ok": ok, "message": msg, "endpoint": NINFER_BASE_URL})
+
+
+async def _web_ninfer_models(request):
+    from aiohttp import web
+    return web.json_response({"models": NInferManager.models()})
+
+
+async def _web_nemotron_health(request):
+    from aiohttp import web
+    h = NemotronManager.health()
+    return web.json_response({
+        "ok": h.get("ok"),
+        "detail": h,
+        "endpoint": NemotronManager.base_url(),
+        "engine": NemotronManager.find_engine(),
+        "model": NemotronManager.find_model(),
+        "mmproj": NemotronManager.find_mmproj(),
+    })
+
+
+async def _web_nemotron_start(request):
+    from aiohttp import web
+    ok, msg = NemotronManager.ensure_running()
+    return web.json_response({"ok": ok, "message": msg, "endpoint": NEMOTRON_BASE_URL})
+
+
+async def _web_nemotron_models(request):
+    from aiohttp import web
+    return web.json_response({"models": NemotronManager.models()})
+
+
+async def _web_nemotron_stop(request):
+    from aiohttp import web
+    return web.json_response(NemotronManager.stop())
+
+
+def setup_web_routes(app):
+    app.router.add_get("/bsai/strata/health", _web_health)
+    app.router.add_get("/bsai/strata/start", _web_start)
+    app.router.add_get("/bsai/strata/set_quant", _web_set_quant)
+    app.router.add_get("/bsai/ninfer/health", _web_ninfer_health)
+    app.router.add_get("/bsai/ninfer/start", _web_ninfer_start)
+    app.router.add_get("/bsai/ninfer/models", _web_ninfer_models)
+    app.router.add_get("/bsai/nemotron/health", _web_nemotron_health)
+    app.router.add_get("/bsai/nemotron/start", _web_nemotron_start)
+    app.router.add_get("/bsai/nemotron/models", _web_nemotron_models)
+    app.router.add_get("/bsai/nemotron/stop", _web_nemotron_stop)
+
+
+# ---------------------------------------------------------------------------
+# ComfyUI registration
+# ---------------------------------------------------------------------------
+NODE_CLASS_MAPPINGS = {
+    "BSAI_LLM_Call": BSAI_LLM_Call,
+    "BSAI_LLM_VisionDescribe": BSAI_LLM_VisionDescribe,
+    "BSAI_LLM_PromptEnhance": BSAI_LLM_PromptEnhance,
+}
+
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "BSAI_LLM_Call": "BSAI LLM Call (Strata / Qwen3.8-Flash-Next)",
+    "BSAI_LLM_VisionDescribe": "BSAI LLM Vision Describe (Strata mmproj)",
+    "BSAI_LLM_PromptEnhance": "BSAI LLM Prompt Enhance (Strata)",
+}
+
+# ---------------------------------------------------------------------------
+# Basalt 0.7.x — Blackwell-only (sm_120) 引擎，Strata 的 fork
+#
+#   - 只认 .basalt 打包（HF 上的 jesdga/*-Basalt 仓库），不读 .gguf / .strata；
+#   - 自己一套二进制：engines/basalt-0.7.1/bin/basalt.exe + serve/server.py，
+#     启动 `basalt.exe serve --config x.json --python <venv python>`；
+#   - 端口 8087（避开 8080 Strata / 8081 管理器 / 8082 Flint / 8083 DeepSeek /
+#     8084 Qwen4 GGUF / 8085 Nemotron / 8086 Qwen4 .strata）；
+#   - 配置是 version 2 结构：models[{model,alias,kv,gpu}] + engine{} + server{}。
+#
+# 与 Strata 的关系：同一个作者谱系（Basalt fork 自 Strata），但模型包、引擎、
+# 配置格式都不通用，所以这里单独一个 manager，和 StrataQ4Manager 并列。
+# ---------------------------------------------------------------------------
+BASALT_HOST = "127.0.0.1"
+BASALT_PORT = int(os.environ.get("BSAI_BASALT_PORT", "8087"))
+# 引擎自己跑在 8088，8087 留给 BSAI 工作台代理（basalt_ui_proxy.py）：
+# 浏览器要看到的是 BSAI 那套皮肤，不是 basalt 自带的监控面板。
+BASALT_ENGINE_PORT = int(os.environ.get("BSAI_BASALT_ENGINE_PORT", str(BASALT_PORT + 1)))
+BASALT_BASE_URL = f"http://{BASALT_HOST}:{BASALT_PORT}/v1"
+BASALT_ENGINE_URL = f"http://{BASALT_HOST}:{BASALT_ENGINE_PORT}/v1"
+BASALT_LLM_DIR = os.path.join(folder_paths.models_dir, "LLM")
+BASALT_ENGINE_ENV = "BSAI_BASALT_ENGINE"
+BASALT_DEFAULT_CTX = 16384
+BASALT_MAX_CTX = 262144
+BASALT_DEFAULT_ALIAS = "basalt-local"
+
+# 文件名关键字 → (家族 id, 默认别名, 建议 KV 类型)
+_BASALT_FAMILIES = (
+    ("qwen4", "qwen4-35b-a3b", "int8"),
+    ("qwen3.8-fn", "qwen3.8-flash-next", "int8"),
+    ("qwen3.8-flash-next", "qwen3.8-flash-next", "int8"),
+    ("qwen3.6", "qwen3.6-35b-a3b", "int8"),
+    ("qwen3.8-27b", "qwen3.8-27b", "int8"),
+    ("gemma", "gemma-4", "fp16"),
+    ("deepseek", "deepseek-v4.1-flash", "fp8"),
+    ("inkling", "inkling-2-mini", "int8"),
+    ("hy4", "hy4-flash", "fp16"),
+    ("ernie", "ernie-5.5-flash", "fp8"),
+    ("glm", "glm-5.3-flash", "fp16"),
+)
+
+
+def clear_orphan_engines(wait=True, need_free_mib=12000, timeout=90):
+    """清掉没人管的 Strata 引擎残骸，并等显存真正回收。
+
+    切模型时管理器只按端口杀进程，strata.exe / strata-vision.exe 有时会变成孤儿：
+    端口已经没了，但显存还被它们攥着（实测能占 19 GB）。下一个引擎再要 16 GB 时
+    就会 alloc 失败 —— 表现为「点了模型没反应」或
+    「the KV pool's 0 MiB do not hold one conversation」。
+    """
+    import subprocess as _sp
+    names = ("strata.exe", "strata-vision.exe")
+    killed = 0
+    try:
+        out = _sp.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True,
+                      text=True, timeout=20).stdout
+    except Exception:
+        out = ""
+    for line in out.splitlines():
+        parts = [p.strip('"') for p in line.split('","')]
+        if len(parts) < 2 or parts[0].lower() not in names:
+            continue
+        try:
+            _sp.run(["taskkill", "/F", "/T", "/PID", parts[1]], capture_output=True, timeout=15)
+            killed += 1
+        except Exception:
+            pass
+    if killed:
+        print(f"[strata] cleared {killed} orphan engine process(es) holding VRAM")
+    if not wait:
+        return killed
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            q = _sp.run(["nvidia-smi", "--query-gpu=memory.used,memory.total",
+                         "--format=csv,noheader,nounits"],
+                        capture_output=True, text=True, timeout=10).stdout.strip()
+            used, total = [int(x) for x in q.splitlines()[0].split(",")]
+        except Exception:
+            return killed
+        if total - used >= need_free_mib:
+            return killed
+        time.sleep(4)
+    print("[strata] VRAM still tight after waiting, starting anyway")
+    return killed
+
+
+class BasaltManager:
+    """Basalt（Blackwell 专属）引擎：找引擎 / 找 .basalt 包 / 写 config / 起服务。"""
+
+    _lock = threading.Lock()
+    _proc = None
+    _proxy_proc = None
+    _active_key = None
+    _model_ids = []
+
+    # ---------- discovery ----------
+    @classmethod
+    def engines_dir(cls):
+        return os.path.join(_PLUGIN_DIR, "engines")
+
+    @classmethod
+    def engine_root(cls):
+        env = os.environ.get(BASALT_ENGINE_ENV, "").strip()
+        if env:
+            return _bsai_engine_dir(env) if os.path.isdir(env) else env
+        base = cls.engines_dir()
+        if not os.path.isdir(base):
+            return None
+        cands = [d for d in os.listdir(base)
+                 if d.lower().startswith("basalt-") and os.path.isdir(os.path.join(base, d))]
+        if not cands:
+            return None
+
+        def _ver(name):
+            out = []
+            for part in name.split("-", 1)[-1].split("."):
+                out.append(int(part) if part.isdigit() else 0)
+            return out
+        cands.sort(key=_ver, reverse=True)
+        return os.path.join(base, cands[0])
+
+    @classmethod
+    def engine_exe(cls):
+        root = cls.engine_root()
+        if not root:
+            return None
+        for rel in (os.path.join("bin", "basalt.exe"), os.path.join("bin", "basalt")):
+            p = os.path.join(root, rel)
+            if os.path.isfile(p):
+                return p
+        return None
+
+    @classmethod
+    def find_engine(cls):
+        return cls.engine_exe()
+
+    @classmethod
+    def server_py(cls):
+        root = cls.engine_root()
+        if not root:
+            return None
+        p = os.path.join(root, "serve", "server.py")
+        return p if os.path.isfile(p) else None
+
+    @classmethod
+    def python(cls):
+        """Basalt 的 HTTP 服务端是 Python 3.12+，用引擎自带的 venv。"""
+        root = cls.engine_root()
+        if root:
+            for rel in (os.path.join("python", "Scripts", "python.exe"),
+                        os.path.join("python", "python.exe"),
+                        os.path.join("python", "bin", "python")):
+                p = os.path.join(root, rel)
+                if os.path.isfile(p):
+                    return p
+        return sys.executable
+
+    @classmethod
+    def version(cls):
+        exe = cls.engine_exe()
+        if not exe:
+            return None
+        try:
+            out = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=20)
+            txt = (out.stdout or out.stderr or "").strip().splitlines()
+            return txt[-1].strip() if txt else None
+        except Exception:
+            return None
+
+    @classmethod
+    def list_packs(cls):
+        """models/LLM 下所有 *.basalt，返回 [(相对路径用 / 分隔, 绝对路径)]。"""
+        out = []
+        if not os.path.isdir(BASALT_LLM_DIR):
+            return out
+        for root, _dirs, files in os.walk(BASALT_LLM_DIR):
+            for f in sorted(files):
+                low = f.lower()
+                if not low.endswith(".basalt") or low.endswith(".qkdownloading"):
+                    continue
+                abs_p = os.path.join(root, f)
+                rel = os.path.relpath(abs_p, BASALT_LLM_DIR).replace("\\", "/")
+                out.append((rel, abs_p))
+        return out
+
+    @classmethod
+    def resolve_pack(cls, label=None):
+        packs = cls.list_packs()
+        if not packs:
+            return None
+        if not label or str(label).startswith("(Auto"):
+            return packs[0][1]
+        s = str(label).replace("\\", "/")
+        for rel, abs_p in packs:
+            if s in (rel, abs_p, os.path.basename(abs_p)):
+                return abs_p
+        cand = os.path.join(BASALT_LLM_DIR, s.replace("/", os.sep))
+        if os.path.isfile(cand):
+            return cand
+        return packs[0][1]
+
+    @classmethod
+    def family_of(cls, pack_path):
+        name = os.path.basename(str(pack_path or "")).lower()
+        for key, alias, kv in _BASALT_FAMILIES:
+            if key in name:
+                return alias, kv
+        return BASALT_DEFAULT_ALIAS, ""
+
+    @classmethod
+    def support_matrix(cls):
+        """本机哪些家族已经有 .basalt 包 -> [(家族别名, 相对路径)]。"""
+        seen = []
+        for rel, abs_p in cls.list_packs():
+            alias, _kv = cls.family_of(abs_p)
+            seen.append((alias, rel))
+        return seen
+
+    # ---------- health ----------
+    @classmethod
+    def health(cls, timeout=1.5):
+        url = f"{BASALT_BASE_URL}/models"
+        try:
+            status, body = _blocking_get_json(url, timeout=timeout)
+            data = json.loads(body)
+            cls._model_ids = [m.get("id", "?") for m in data.get("data", [])]
+            return {"ok": True, "models": cls._model_ids}
+        except Exception as e:
+            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+    @classmethod
+    def models(cls):
+        h = cls.health(timeout=1.0)
+        return h.get("models") or cls._model_ids
+
+    @classmethod
+    def base_url(cls):
+        return BASALT_BASE_URL
+
+    # ---------- run config ----------
+    @classmethod
+    def build_config(cls, pack_path, ctx, kv="Auto", gpu=0, alias=None):
+        if not pack_path or not os.path.isfile(pack_path):
+            return None, f".basalt 包不存在: {pack_path}"
+        fam_alias, fam_kv = cls.family_of(pack_path)
+        entry = {"model": pack_path, "alias": alias or fam_alias, "gpu": str(gpu)}
+        kv_val = (kv or "Auto")
+        if kv_val and str(kv_val).lower() != "auto":
+            entry["kv"] = str(kv_val)
+        elif fam_kv:
+            entry["kv"] = fam_kv
+        cfg = {
+            "version": 2,
+            "models": [entry],
+            "engine": {
+                "max-context": int(ctx),
+                "expert-cache": "auto",
+                # 700 MiB 的保留在 24 GB 卡上会把 KV 池挤到 751 MiB，
+                # 16K 上下文需要 938 MiB 而直接拒载；降到 256 MiB 让 KV 池够用
+                "vram-reserve-mib": 256,
+                # 默认会按模型上限开 64 个 slot、每个都能吃满 16384 ctx，
+                # KV 池要 2466 MiB；别的引擎占着显存时直接拒载。
+                # 限到 2 个并发后只需 ~77 MiB，显存紧张也能起来。
+                "max-running": 2,
+                "fit-max-tokens": True,
+            },
+            "server": {"host": BASALT_HOST, "port": int(BASALT_ENGINE_PORT)},
+        }
+        return cfg, None
+
+    # ---------- process control ----------
+    @staticmethod
+    def _kill_port(port):
+        try:
+            out = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True,
+                                 text=True, timeout=20).stdout
+        except Exception:
+            return
+        pids = set()
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 5 and parts[1].endswith(f":{port}") and parts[3].upper() == "LISTENING":
+                pids.add(parts[4])
+        for pid in pids:
+            try:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", pid],
+                               capture_output=True, timeout=15)
+            except Exception:
+                pass
+
+    @classmethod
+    def ensure_running(cls, wait_timeout=1800.0, poll_interval=3.0, model_label=None,
+                       ctx=None, kv="Auto", gpu=0, vision=False):
+        # 先把上一轮切走时留下的 Strata 引擎残骸（strata.exe / strata-vision.exe）
+        # 清掉并等显存真正回收：WDDM 下它们退出后显存要几十秒才释放，
+        # 不清就会出现 "the KV pool's 0 MiB do not hold one conversation" 或引擎直接不起。
+        clear_orphan_engines()
+        try:
+            want_ctx = int(ctx) if ctx and int(ctx) >= 512 else BASALT_DEFAULT_CTX
+        except (TypeError, ValueError):
+            want_ctx = BASALT_DEFAULT_CTX
+        want_ctx = max(2048, min(want_ctx, BASALT_MAX_CTX))
+
+        pack = cls.resolve_pack(model_label)
+        key = f"{pack}|{want_ctx}|{kv}|{bool(vision)}"
+        mock = os.environ.get("BSAI_BASALT_MOCK", "") == "1"
+
+        _h = cls.health(timeout=1.2)
+        if (cls._proc is not None and cls._proc.poll() is None
+                and cls._active_key == key and _h.get("ok") and _h.get("models")):
+            return True, f"already_running ({os.path.basename(pack or "mock")})"
+        if cls._proc is None and _h.get("ok") and _h.get("models"):
+            cls._active_key = key
+            return True, "already_running (external)"
+
+        with cls._lock:
+            if not pack and not mock:
+                return False, ("没有找到 .basalt 模型包。Basalt 只吃自有 .basalt 格式（不是 .gguf / .strata），"
+                               "从 https://huggingface.co/jesdga 下对应 -Basalt 仓库，放进 "
+                               "ComfyUI/models/LLM/<任意子目录>/ 即可。")
+            exe = cls.engine_exe()
+            if not exe:
+                return False, ("找不到 basalt 引擎。需要 engines/basalt-<版本>/bin/basalt.exe"
+                               "（或设 BSAI_BASALT_ENGINE 指向解包目录）。")
+            if mock:
+                cfg = {"version": 2,
+                       "models": [{"model": "mock.basalt", "alias": "mock"}],
+                       "engine": {"max-context": want_ctx},
+                       "server": {"host": BASALT_HOST, "port": int(BASALT_ENGINE_PORT)}}
+            else:
+                cfg, err = cls.build_config(pack, want_ctx, kv, gpu)
+                if err:
+                    return False, err
+            cfg_path = os.path.join(_PLUGIN_DIR, f"basalt-run-{BASALT_PORT}.json")
+            try:
+                with open(cfg_path, "w", encoding="utf-8") as fh:
+                    json.dump(cfg, fh, ensure_ascii=False, indent=2)
+            except OSError as e:
+                return False, f"写 basalt config 失败: {type(e).__name__}: {e}"
+
+            if cls._proc is not None and cls._proc.poll() is None:
+                print(f"[BSAI-LLM-Strata] Basalt 切换: {cls._active_key} -> {key}")
+                cls._stop()
+                time.sleep(2)
+            else:
+                # 端口上可能躺着上一次会话留下的 orphan
+                cls._kill_port(BASALT_PORT)
+                cls._kill_port(BASALT_ENGINE_PORT)
+
+            root = cls.engine_root()
+            args = [exe, "serve", "--config", cfg_path, "--python", cls.python()]
+            if vision:
+                # --vision 需要一个值：off / dynamic / cpu / GPU 序号。
+                # True 时用 dynamic（按需加载编码器，平时不吃显存）
+                args += ["--vision", vision if isinstance(vision, str) else "dynamic"]
+            if mock:
+                args.append("--mock-engine")
+            log_path = os.path.join(_PLUGIN_DIR, "basalt-startup.log")
+            try:
+                with open(log_path, "a", encoding="utf-8") as lf:
+                    lf.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} BSAI Basalt start "
+                             f"@{BASALT_PORT} pack={os.path.basename(pack or "mock")} ctx={want_ctx} "
+                             f"kv={kv} vision={bool(vision)} ---\n")
+                    cls._proc = subprocess.Popen(args, cwd=root, stdout=lf,
+                                                 stderr=subprocess.STDOUT)
+            except Exception as e:
+                return False, f"启动 basalt 失败: {type(e).__name__}: {e}"
+
+            cls._active_key = key
+            deadline = time.time() + wait_timeout
+            engine_ready = False
+            while time.time() < deadline:
+                time.sleep(poll_interval)
+                h = cls._health_at(BASALT_ENGINE_PORT, timeout=3.0)
+                if h.get("ok") and h.get("models"):
+                    engine_ready = True
+                    break
+                if cls._proc.poll() is not None:
+                    try:
+                        tail = open(log_path, encoding="utf-8", errors="replace").read().splitlines()[-15:]
+                    except Exception:
+                        tail = []
+                    return False, ("basalt 进程退出了。日志尾部：\n" + "\n".join(tail)
+                                   + "\n（常见原因：显卡不是 Blackwell sm_120 / venv 缺依赖 / 包不完整）")
+            if not engine_ready:
+                return False, (f"等待 Basalt 启动超时（{wait_timeout:.0f}s），看 basalt-startup.log。")
+
+            # 引擎就绪：再把 BSAI 工作台代理挂到 8087 上（浏览器看到的是 BSAI 皮肤）
+            if not cls._start_ui_proxy():
+                return False, "basalt 引擎已就绪，但 BSAI 工作台代理没起来（看 basalt-ui.log）"
+            deadline2 = time.time() + 60
+            while time.time() < deadline2:
+                time.sleep(1.0)
+                if cls.health(timeout=3.0).get("ok"):
+                    print(f"[BSAI-LLM-Strata] Basalt 就绪 @{BASALT_PORT}（BSAI 工作台页）: "
+                          f"{cls._model_ids} ({os.path.basename(pack or 'mock')}, ctx={want_ctx})")
+                    return True, f"started_and_ready @{BASALT_PORT}"
+            return False, "BSAI 工作台代理 60 s 内没就绪（看 basalt-ui.log）"
+
+    # ---------- helpers ----------
+    @classmethod
+    def _health_at(cls, port, timeout=1.5):
+        try:
+            _status, body = _blocking_get_json(f"http://{BASALT_HOST}:{port}/v1/models",
+                                               timeout=timeout)
+            data = json.loads(body)
+            return {"ok": True, "models": [m.get("id", "?") for m in data.get("data", [])]}
+        except Exception as e:
+            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+    @classmethod
+    def _start_ui_proxy(cls):
+        """8087 上挂 BSAI 工作台静态页 + /v1 反代到引擎（8088）。"""
+        if cls._proxy_proc is not None and cls._proxy_proc.poll() is None:
+            return True
+        script = os.path.join(_PLUGIN_DIR, "basalt_ui_proxy.py")
+        if not os.path.isfile(script):
+            print(f"[BSAI-LLM-Strata] 缺 {script}，8087 只能直连引擎原生页面")
+            return False
+        env = os.environ.copy()
+        env["BSAI_BASALT_ENGINE_PORT"] = str(BASALT_ENGINE_PORT)
+        env["BSAI_BASALT_UI_PORT"] = str(BASALT_PORT)
+        env["BSAI_BASALT_WEB"] = os.path.join(_PLUGIN_DIR, "Strata", "serve", "web")
+        logf = os.path.join(_PLUGIN_DIR, "basalt-ui.log")
+        try:
+            with open(logf, "a", encoding="utf-8") as lf:
+                lf.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} BSAI basalt-ui @{BASALT_PORT} "
+                         f"-> engine @{BASALT_ENGINE_PORT} ---\n")
+                cls._proxy_proc = subprocess.Popen([cls.python(), script], cwd=_PLUGIN_DIR,
+                                                   env=env, stdout=lf, stderr=subprocess.STDOUT)
+            return True
+        except Exception as e:
+            print(f"[BSAI-LLM-Strata] 启动 basalt-ui 失败: {type(e).__name__}: {e}")
+            return False
+
+    @classmethod
+    def _stop(cls, timeout=20.0):
+        proc = cls._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(timeout)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+            if proc.poll() is None:
+                try:
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                                   capture_output=True, timeout=15)
+                except Exception:
+                    pass
+        cls._proc = None
+        cls._active_key = None
+        proxy = cls._proxy_proc
+        if proxy is not None and proxy.poll() is None:
+            try:
+                proxy.terminate()
+                proxy.wait(8)
+            except Exception:
+                pass
+        cls._proxy_proc = None
+        cls._kill_port(BASALT_PORT)
+        cls._kill_port(BASALT_ENGINE_PORT)
+
+    @classmethod
+    def stop(cls):
+        cls._stop()
+        return {"ok": True}
+
+    # ---------- HTTP call ----------
+    @staticmethod
+    def chat(messages, model=None, max_tokens=4096, temperature=0.7, timeout=1800,
+             enable_thinking=False):
+        if not model:
+            mids = BasaltManager.models()
+            model = mids[0] if mids else BASALT_DEFAULT_ALIAS
+        url = f"{BASALT_BASE_URL}/chat/completions"
+        payload = {
+            "model": model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "stream": False,
+        }
+        if not enable_thinking:
+            payload["reasoning_effort"] = "none"
+        body = json.dumps(payload).encode("utf-8")
+        status, raw = _blocking_post_json(url, body, timeout=timeout)
+        if status >= 400 and not enable_thinking and "reasoning_effort" in raw:
+            payload.pop("reasoning_effort", None)
+            status, raw = _blocking_post_json(url, json.dumps(payload).encode("utf-8"),
+                                              timeout=timeout)
+        if status >= 400:
+            raise RuntimeError(f"Basalt HTTP {status}: {raw[:300]}")
+        return json.loads(raw)
+
+
+__all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "StrataManager",
+           "NInferManager", "NemotronManager", "FlintManager", "DeepSeekManager",
+           "StrataQ4Manager", "BasaltManager",
+           "setup_web_routes",
+           "DEFAULT_STRATA_BASE_URL", "DEFAULT_STRATA_MODEL", "NINFER_BASE_URL",
+           "NINFER_PORT", "NEMOTRON_BASE_URL", "NEMOTRON_PORT",
+           "DEEPSEEK_BASE_URL", "DEEPSEEK_PORT"]

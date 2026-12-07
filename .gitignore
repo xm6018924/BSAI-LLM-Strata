@@ -16,6 +16,21 @@ Thumbs.db
 
 # Strata runtime (engine binary + full upstream source, fetched separately)
 Strata/
+Strata-0.1.75/
+
+# Installed engine binaries / staged downloads (huge, user-specific)
+engines/
+temp/
+
+# Local backups of plugin source
+*.bak*
+*.bak_*
+
+# Runtime state: generated run configs, session totals, manager stderr
+basalt-run-*.json
+strata-q4-run-*.json
+*.totals.json
+*.log.err
 
 # Nemotron llama.cpp runtime binaries (huge, user-specific)
 Nemotron/
