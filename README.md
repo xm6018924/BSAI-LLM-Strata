@@ -8,6 +8,22 @@
 
 ## Latest release / 最新版本
 
+### Qwen4-35B-A3B `.strata` 视觉单槽（2026-12-08）/ q4s solo-slot vision
+
+**中文**：`.strata` 档（`qwen4s`，端口 `8086`，`strata-q4-lite` 0.1.75.1）跑 Qwen4-35B-A3B-Compact + PLE-Q8_0 + MTP，视觉用 `Qwen4-35B-A3B-Vision.strata`。
+
+- **拒载根因**：Control 层按显存/上下文算并发槽数（24 GB @32K 算到上限 16）并下发 `--parallel 16`，把 q4_lite 开成 16 个 batch 槽。q4_lite 只允许图片作为单条 solo GEN 进入，且要求引擎当时无其他在跑请求；多槽打开时即拒载：`image: a picture request runs as a single request (GEN) while no other request is running`。
+- **单槽修复**：视觉 q4s 把并发固定为 1，服务端不再下发多槽标志，q4_lite 无标志即默认 1 槽（`concurrency 1/1`，启动横幅 `1 slot(s)`）。`--parallel 1` 会被 `qwen4_kind.strata_engine_args` 按服务端并发键消费（`parallel_args(n≤1)` 不发引擎标志），引擎回落单槽——这是设计内行为，不是参数丢失。
+- **并发覆盖**：环境变量 `BSAI_QWEN4S_PARALLEL` 可改槽位，默认 1；调到 >1 槽会让图片 solo 拒载复现。
+- **复测**：干净重启后 `loaded/images=true`、vision `enabled/available`；`vision_test.png`（红圆+蓝方）与 `vision_test2.png`（蓝字 `XYZ-999`）均 HTTP 200 正确作答，纯文本正常，日志无新拒载。
+
+**English**: the `.strata` tier (`qwen4s`, port `8086`, `strata-q4-lite` 0.1.75.1) runs Qwen4-35B-A3B-Compact + PLE-Q8_0 + MTP; vision uses `Qwen4-35B-A3B-Vision.strata`.
+
+- **Why pictures were refused**: the Control layer sizes concurrent slots by VRAM/context (capped at 16 on a 24 GB card @32K) and passes `--parallel 16`, opening 16 batch slots. q4_lite admits an image only as a solo GEN with no other live request, so a multi-slot engine rejects it: `image: a picture request runs as a single request (GEN) while no other request is running`.
+- **Single-slot fix**: vision q4s pins concurrency to 1; the server omits the multi-slot flag and q4_lite defaults to one slot (`concurrency 1/1`, startup banner `1 slot(s)`). The `--parallel 1` token is consumed server-side by `qwen4_kind.strata_engine_args` (`parallel_args(n≤1)` emits no engine flag); the engine falls back to solo by design — it is not a dropped argument.
+- **Override**: `BSAI_QWEN4S_PARALLEL` changes the slot count; default 1. More than one slot brings the solo-picture rejection back.
+- **Retest**: after a clean restart `loaded/images=true`, vision `enabled/available`; both `vision_test.png` (red circle + blue square) and `vision_test2.png` (blue `XYZ-999`) answered correctly with HTTP 200, plain text works, and no new rejection was logged.
+
 ### Qwen4 引擎接入（2026-12-05）/ Qwen4 backend
 
 **中文**：新增 `Qwen4Manager`，把 **Qwen4-35B-A3B（qwen4exp）** 作为第六个本地引擎接入，API 在 `http://127.0.0.1:8084/v1`。

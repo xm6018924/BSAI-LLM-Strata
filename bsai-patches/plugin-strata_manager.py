@@ -2825,8 +2825,9 @@ class Qwen4Manager:
     def ensure_running(cls, wait_timeout=600.0, poll_interval=2.0, model_path=None, n_ctx=None):
         """n_ctx：节点里填的 context_length。传了就按它启动（变了会重启引擎），
         否则用 BSAI_QWEN4_CTX / 32768。此前这个值完全没被使用，用户调大上下文是无效的。"""
-        # 切到 GGUF 前同样要清掉 Strata 残骸 + 等显存回收（18.5 GB 权重，抢显存就会起不来）
-        clear_orphan_engines()
+        # 切到 GGUF 前同样要清掉 Strata 残骸 + 等显存回收（18.5 GB 权重，抢显存就会起不来）；
+        # 自家 llama-server.exe 排除，避免把待复用的 GGUF 引擎一起清掉。
+        clear_orphan_engines(exclude_names=("llama-server.exe",))
         try:
             want_ctx = int(n_ctx) if n_ctx and int(n_ctx) >= 512 else None
         except (TypeError, ValueError):
@@ -3476,6 +3477,10 @@ class StrataQ4Manager:
                 print(f"[BSAI-LLM-Strata] Qwen4 Strata 切换: {cls._active_key} -> {key}")
                 cls._stop()
                 time.sleep(2)
+
+            # 自有 tracked 进程已停；再兜底清掉上一轮没被句柄回收的 Strata /
+            # q4-lite / llama-server 残骸（管理器重启后丢句柄时的孤儿），并等显存回收。
+            clear_orphan_engines()
 
             py = os.path.join(control, "python", "python.exe")
             if not os.path.isfile(py):
@@ -4224,31 +4229,120 @@ _BASALT_FAMILIES = (
 )
 
 
-def clear_orphan_engines(wait=True, need_free_mib=12000, timeout=90):
-    """清掉没人管的 Strata 引擎残骸，并等显存真正回收。
+# 本整合包自带/托管的本地 LLM 引擎二进制（小写）。兜底清理只在这些镜像名上做，
+# 绝不误杀用户自己起的服务。
+BSAI_ENGINE_EXES = (
+    "strata.exe", "strata-vision.exe", "strata-q4-lite.exe", "strata-dsv41.exe",
+    "llama-server.exe", "ninfer-serve.exe", "basalt.exe", "basalt-vision.exe",
+)
+# BSAI 本地 LLM 占用端口：8080 Strata GGUF / 8082 Flint / 8083 DeepSeek /
+# 8084 Qwen4 GGUF / 8085 Nemotron / 8086 Qwen4 .strata / 8087 Basalt 代理 / 8088 Basalt 引擎。
+BSAI_LLM_PORTS = (8080, 8082, 8083, 8084, 8085, 8086, 8087, 8088)
 
-    切模型时管理器只按端口杀进程，strata.exe / strata-vision.exe 有时会变成孤儿：
-    端口已经没了，但显存还被它们攥着（实测能占 19 GB）。下一个引擎再要 16 GB 时
-    就会 alloc 失败 —— 表现为「点了模型没反应」或
+
+def _ourside_exe(exe):
+    """True 当且仅当 exe 位于本整合包的 custom_nodes / 插件目录之下。"""
+    if not exe:
+        return False
+    low = os.path.normcase(exe.lower())
+    return low.startswith(os.path.normcase(_PLUGIN_DIR.lower())) or \
+        low.startswith(os.path.normcase(_CUSTOM_NODES_ROOT.lower()))
+
+
+def _pids_listening_on(port):
+    """监听指定 TCP 端口的 PID 集合（psutil，locale 无关；psutil 缺失返回空集）。"""
+    try:
+        import psutil  # type: ignore
+    except ImportError:
+        return set()
+    pids = set()
+    try:
+        for conn in psutil.net_connections(kind="tcp"):
+            if conn.status == psutil.CONN_LISTEN and conn.laddr \
+                    and int(conn.laddr.port) == int(port):
+                pids.add(conn.pid)
+    except Exception:
+        return set()
+    return pids
+
+
+def _pid_is_bsai_engine(pid):
+    """按 PID 反查镜像名，确认属于 BSAI 引擎清单（防误杀端口上的其它程序）。"""
+    try:
+        import psutil  # type: ignore
+        name = (psutil.Process(pid).name() or "").lower()
+        return name in BSAI_ENGINE_EXES
+    except Exception:
+        return False
+
+
+def clear_orphan_engines(wait=True, need_free_mib=12000, timeout=90, exclude_names=()):
+    """清掉没人管的本地 LLM 引擎残骸，并等显存真正回收。
+
+    切模型/重启后管理器会丢失引擎进程句柄，strata.exe / strata-vision.exe /
+    strata-q4-lite.exe / llama-server.exe / basalt.exe 等有时会变成孤儿：
+    端口已经没了，但显存还被它们攥着（实测能占 19 GB）。下一个引擎再要 16 GB
+    时就会 alloc 失败 —— 表现为「点了模型没反应」或
     「the KV pool's 0 MiB do not hold one conversation」。
+
+    兜底双门：镜像名 ∈ BSAI_ENGINE_EXES，且 exe 在自家目录之下 **或** 监听
+    BSAI LLM 端口之一；psutil 不可用时回退 tasklist 按镜像名匹配。
+    `exclude_names` 是当前启动档自家引擎镜像名（小写），避免把待复用/待启动的
+    本档引擎一起清掉。
     """
     import subprocess as _sp
-    names = ("strata.exe", "strata-vision.exe")
     killed = 0
+    our_exes = set(BSAI_ENGINE_EXES) - {n.lower() for n in exclude_names}
+
     try:
-        out = _sp.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True,
-                      text=True, timeout=20).stdout
-    except Exception:
-        out = ""
-    for line in out.splitlines():
-        parts = [p.strip('"') for p in line.split('","')]
-        if len(parts) < 2 or parts[0].lower() not in names:
-            continue
+        import psutil  # type: ignore
+        have_psutil = True
+    except ImportError:
+        have_psutil = False
+
+    if have_psutil:
+        for proc in psutil.process_iter(["name", "exe"]):
+            try:
+                name = (proc.info.get("name") or "").lower()
+                if name not in our_exes:
+                    continue
+                exe = proc.info.get("exe") or ""
+                ports = set()
+                try:
+                    for conn in proc.net_connections(kind="tcp"):
+                        if conn.status == psutil.CONN_LISTEN and conn.laddr:
+                            ports.add(int(conn.laddr.port))
+                except Exception:
+                    ports = set()
+                if not (_ourside_exe(exe) or bool(ports & set(BSAI_LLM_PORTS))):
+                    continue
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except Exception:
+                    pass
+                if proc.is_running():
+                    proc.kill()
+                    proc.wait(timeout=10)
+                killed += 1
+            except Exception:
+                continue
+    else:
         try:
-            _sp.run(["taskkill", "/F", "/T", "/PID", parts[1]], capture_output=True, timeout=15)
-            killed += 1
+            out = _sp.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True,
+                          text=True, timeout=20).stdout
         except Exception:
-            pass
+            out = ""
+        for line in out.splitlines():
+            parts = [p.strip('"') for p in line.split('","')]
+            if len(parts) < 2 or parts[0].lower() not in our_exes:
+                continue
+            try:
+                _sp.run(["taskkill", "/F", "/T", "/PID", parts[1]], capture_output=True, timeout=15)
+                killed += 1
+            except Exception:
+                pass
+
     if killed:
         print(f"[strata] cleared {killed} orphan engine process(es) holding VRAM")
     if not wait:
@@ -4456,19 +4550,38 @@ class BasaltManager:
     # ---------- process control ----------
     @staticmethod
     def _kill_port(port):
+        # psutil 优先：按端口找监听 PID，且只杀 BSAI 引擎镜像，避开中文 netstat
+        # 固定列序解析在 GBK 输出下漏杀/误杀的问题。
+        pids = _pids_listening_on(port)
+        for pid in pids:
+            if not _pid_is_bsai_engine(pid):
+                continue
+            try:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                               capture_output=True, timeout=15)
+            except Exception:
+                pass
+        if pids:
+            return
+        # 回退：netstat 正则（locale 无关，不依赖列序），仍按 BSAI 镜像门控。
         try:
             out = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True,
                                  text=True, timeout=20).stdout
         except Exception:
             return
-        pids = set()
+        import re as _re
         for line in out.splitlines():
+            if "LISTENING" not in line.upper():
+                continue
+            if not _re.search(rf":{int(port)}\b", line):
+                continue
             parts = line.split()
-            if len(parts) >= 5 and parts[1].endswith(f":{port}") and parts[3].upper() == "LISTENING":
-                pids.add(parts[4])
-        for pid in pids:
+            if not parts or not parts[-1].isdigit():
+                continue
+            if not _pid_is_bsai_engine(parts[-1]):
+                continue
             try:
-                subprocess.run(["taskkill", "/F", "/T", "/PID", pid],
+                subprocess.run(["taskkill", "/F", "/T", "/PID", parts[-1]],
                                capture_output=True, timeout=15)
             except Exception:
                 pass
@@ -4479,7 +4592,8 @@ class BasaltManager:
         # 先把上一轮切走时留下的 Strata 引擎残骸（strata.exe / strata-vision.exe）
         # 清掉并等显存真正回收：WDDM 下它们退出后显存要几十秒才释放，
         # 不清就会出现 "the KV pool's 0 MiB do not hold one conversation" 或引擎直接不起。
-        clear_orphan_engines()
+        # 自家 basalt.exe / basalt-vision.exe 排除，避免把待复用的 Basalt 引擎一起清掉。
+        clear_orphan_engines(exclude_names=("basalt.exe", "basalt-vision.exe"))
         try:
             want_ctx = int(ctx) if ctx and int(ctx) >= 512 else BASALT_DEFAULT_CTX
         except (TypeError, ValueError):
