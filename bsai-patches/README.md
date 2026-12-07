@@ -130,3 +130,18 @@ python -c "import strata_manager as sm; sm.build_llama_web_dir(force=True)"
   - `has_vision()` 的家族 OR 列表补入 `self.q4s`：此前只列了 hy4 / inkling / ling32，独立 q4-lite 即便 INFO 行上报 `images=1` 也被判成不可读图，`/health` 恒为 `images:false`。
 
 实测：`/health` 与 `/v1/status` 均 `images:true / vision.enabled:true`；发一张红圆+蓝方测试图，模型正确答出「圆形（红色）和矩形（蓝色）」，日志 `[vision] 1 picture(s), 256 picture rows, encoded in 4.30 s (gpu)`；纯文本对话回归正常。
+
+## 9. 各引擎视觉能力对照（2026-12-08 实测）
+
+| 端口 | 引擎 | 视觉通道 | 状态 |
+| --- | --- | --- | --- |
+| 8084 | Qwen4-35B GGUF（llama.cpp） | `--mmproj mmproj-Qwen4-35B-A3B-BF16.gguf` | 可用，实测读出图中文字与背景色 |
+| 8087/8088 | Basalt（qwen3.8-27b） | `--vision cpu`（默认开，`BSAI_BASALT_VISION=0` 可关） | 可用；GPU 编码器会把 KV 池挤成 0 MiB，必须 cpu。视频需 venv 内 avformat dll，当前未装 |
+| 8080 | Qwen3.8-Flash-Next Q2_0/IQ2_XS/IQ3_XXS/IQ3_S（strata.exe） | 配置里 `vision` 段（strata-vision.exe + mmproj） | 引擎会启动视觉编码器（`images:true`），但实测返回的是固定内容（红圆/蓝方），说明图像没有真正进入模型；维持原配置，等引擎侧修 |
+| 8083 | DeepSeek V4.1（strata-dsv41） | 配置可加 `vision` 段 | 阻塞：分片 00006 缺失，模型本身加载失败，先补权重 |
+| 8086 | Qwen4-35B-A3B .strata（strata-q4-lite 0.1.75.1） | `--vision Qwen4-35B-A3B-Vision.strata` | 可用；图片请求只能单槽跑，引擎给 `--parallel 1`（`BSAI_QWEN4S_PARALLEL` 可调）；实测红圆/蓝方识别正确 |
+| 8082 | Flint 40B（llama.cpp） | 无 | 模型仓库没有发布对应的 mmproj，挂别的模型的视觉塔会直接报架构不匹配 |
+
+Basalt 的 `--vision` 参数必须带值（`off|dynamic|cpu|GPU序号`），只写 `--vision` 会报 `use one of off, dynamic, cpu or a GPU number`。strata_manager 里已改成布尔值自动展开成 `dynamic`，管理器默认显式传 `cpu`。
+
+切换模型时管理器此前不会先释放别的引擎，8087 的 Basalt 会和 8080 抢显存（专家缓存被压到 0、KV 池不够）。已在 Strata 分支启动前调用 `clear_orphan_engines()`。`/api/switch` 现在也接受小写键名（`q2_0` → `Q2_0`）。

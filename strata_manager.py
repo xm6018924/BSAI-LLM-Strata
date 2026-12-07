@@ -3385,7 +3385,11 @@ class StrataQ4Manager:
                 "--max-ctx", str(int(ctx)),
                 "--device", str(int(gpu))]
         if info.get("vision"):
-            args += ["--vision", info["vision"]]
+            # 图片请求在 q4-lite 上只能单请求跑（引擎报 "a picture request runs as a single
+            # request (GEN) while no other request is running"）：不指定时引擎按显存开 16 个 slot，
+            # 发图必被拒；给 1 个 slot 才能读图（顺带把 KV 显存压下来留给 MTP）
+            par = os.environ.get("BSAI_QWEN4S_PARALLEL")
+            args += ["--vision", info["vision"], "--parallel", str(int(par) if par else 1)]
         cfg = {
             "exe": engine,
             "args": args,

@@ -9,6 +9,7 @@ import json
 import time
 import mimetypes
 import subprocess
+import shutil
 import threading
 import http.server
 import socketserver
@@ -626,9 +627,22 @@ def start_strata(model_name):
             time.sleep(3)
 
         sm = _import_strata_manager()
+        # Basalt 自带视觉通道（服务端 --vision 走 FFmpeg 抽帧），本机 FFmpeg 已就位就默认打开；
+        # 想关掉设 BSAI_BASALT_VISION=0
+        # Basalt 视觉编码器默认放 CPU：24 GB 卡上 18.4 GiB 权重 + 16 GiB cuda 分配已经吃满，
+        # vision=gpu0 会把 KV 池挤成 0 MiB（"the KV pool's 0 MiB ..."）。想试 GPU 版设
+        # BSAI_BASALT_VISION=gpu0；关掉视觉设 BSAI_BASALT_VISION=0
+        _vision_env = os.environ.get("BSAI_BASALT_VISION", "cpu").strip()
+        if not _vision_env:
+            _vision_env = "cpu"  # 空/空白视同未设，禁止把空串传给 --vision
+        _want_vision = _vision_env != "0"
+        if _want_vision and not shutil.which("ffmpeg"):
+            _want_vision = False
+        _vision_arg = _vision_env if _want_vision else False
+        print(f"[BSAI Manager] basalt vision={_vision_arg} (ffmpeg={shutil.which('ffmpeg')})")
         ok, msg = sm.BasaltManager.ensure_running(
             model_label=os.environ.get("BSAI_BASALT_PACK") or None,
-            ctx=16384, kv="Auto", wait_timeout=1800)
+            ctx=16384, kv="Auto", wait_timeout=1800, vision=_vision_arg)
         print(f"[BSAI Manager] basalt -> {ok} / {msg}")
         if not ok:
             raise RuntimeError(f"basalt 启动失败: {msg}")
@@ -737,6 +751,14 @@ def start_strata(model_name):
         
         # 启动前先释放端口: 杀掉残留/孤儿实例, 否则 server.py 报 port already in use
         free_port(STRATA_PORT)
+
+        # 8084 / 8086 / 8087 上的引擎会攥住 18~24 GB 显存，切到 8080 的 Strata 前必须让位，
+        # 否则引擎算出来的专家缓存/上下文会被压到 0，启动直接失败或极慢
+        try:
+            _sm = _import_strata_manager()
+            _sm.clear_orphan_engines(wait=True, need_free_mib=2000, timeout=60)
+        except Exception as e:
+            print(f"[BSAI Manager] 切 Strata 前的显存清理跳过: {e}")
 
         server_py = INSTALL_DIR / "serve" / "server.py"
         _vp = _find_venv_python()
@@ -964,6 +986,10 @@ class ManagerHandler(http.server.BaseHTTPRequestHandler):
             body = self.rfile.read(content_length)
             data = json.loads(body)
             model = data.get("model")
+            # 前端/脚本常把 Q2_0 写成 q2_0，MODELS 的键是大小写混合的，这里统一归一化
+            if isinstance(model, str) and model not in MODELS:
+                _low = {k.lower(): k for k in MODELS}
+                model = _low.get(model.lower(), model)
             try:
                 # Start in background thread
                 threading.Thread(target=start_strata, args=(model,), daemon=True).start()
