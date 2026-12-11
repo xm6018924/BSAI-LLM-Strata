@@ -429,6 +429,38 @@ def free_port(port, timeout=15):
     return not _pids_listening_on(port)
 
 
+def _free_ram_mib():
+    """当前可用物理内存（MiB）；ctypes 读取，无 psutil 依赖。失败返回 -1。"""
+    try:
+        import ctypes
+
+        class _MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+        ms = _MEMORYSTATUSEX()
+        ms.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms))
+        return int(ms.ullAvailPhys // (1024 * 1024))
+    except Exception:
+        return -1
+
+
+def _wait_free_ram(target_mib=6144, timeout=30):
+    """轮询等待可用物理内存回升到 target_mib 以上；超时返回 False。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        free = _free_ram_mib()
+        if free >= 0 and free >= target_mib:
+            return True
+        time.sleep(2)
+    return False
+
+
 def restore_ui_patches():
     """Strata 引擎目录被更新覆盖后，启动时自动把 BSAI 工作台界面补回来。
 
@@ -624,6 +656,18 @@ def start_strata(model_name):
             # 8084 Qwen4 GGUF / 8086 Qwen4 .strata 常驻会占 18~33 GB 内存，
             # Basalt 需要一次性把 19.7 GB 权重规划进 RAM，必须先让位
             _stop_qwen4_engines()
+            # 兜底孤儿清理：管理器重启后进程句柄已丢，仅按内存变量 / strata.exe
+            # 杀不到残留的 strata-dsv41 / flint 等；这里按镜像名 + BSAI 端口双门
+            # 清掉其他档残骸（排除 Basalt 自家 basalt.exe / basalt-vision.exe）。
+            try:
+                sm = _import_strata_manager()
+                sm.clear_orphan_engines(wait=False,
+                                        exclude_names=("basalt.exe", "basalt-vision.exe"))
+            except Exception as e:
+                print(f"[BSAI Manager] orphan reap skipped: {e}")
+            # 等可用 RAM 回升：Basalt 18.4G 权重 + CPU 视觉编码器需要足够空闲内存，
+            # 否则图片请求会被引擎以 "RAM critical ... hard floor" 拒绝。
+            _wait_free_ram(6144, timeout=30)
             time.sleep(3)
 
         sm = _import_strata_manager()
@@ -642,7 +686,7 @@ def start_strata(model_name):
         print(f"[BSAI Manager] basalt vision={_vision_arg} (ffmpeg={shutil.which('ffmpeg')})")
         ok, msg = sm.BasaltManager.ensure_running(
             model_label=os.environ.get("BSAI_BASALT_PACK") or None,
-            ctx=16384, kv="Auto", wait_timeout=1800, vision=_vision_arg)
+            ctx=8192, kv="Auto", wait_timeout=1800, vision=_vision_arg)
         print(f"[BSAI Manager] basalt -> {ok} / {msg}")
         if not ok:
             raise RuntimeError(f"basalt 启动失败: {msg}")
@@ -824,6 +868,22 @@ class ManagerHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(html.encode("utf-8"))
 
+    def _proxy_engine_get(self, port, path, timeout=3):
+        """按当前模型把引擎的 GET 响应透传给管理器页面（用于 /health 能力探测）。"""
+        import urllib.request
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=timeout) as r:
+                body = r.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except Exception as e:
+            self.send_json({"status": "error", "images": False,
+                            "error": f"{type(e).__name__}: {e}"}, 502)
+
     def _serve_web_file(self, rel):
         """安全吐出 WEB_DIR 下的 BSAI 工作台静态资源（/workbench 与 /web/<rel>）。"""
         if any(c in rel for c in ("\\", ":", "%", "\0")) or ".." in rel:
@@ -967,6 +1027,12 @@ class ManagerHandler(http.server.BaseHTTPRequestHandler):
             })
         elif self.path == "/api/current":
             self.send_json({"current": current_model})
+        elif parsed.path == "/health":
+            # 停留在 8081 工作台的页面也要拿到当前引擎的视觉能力，避免 /health 404
+            # 回退成 images:false 而被误判为纯文本模型。
+            _port = {"flint": FLINT_PORT, "deepseek": DEEPSEEK_PORT, "qwen4": QWEN4_PORT,
+                     "qwen4s": QWEN4S_PORT, "basalt": BASALT_PORT}.get(current_model, STRATA_PORT)
+            self._proxy_engine_get(_port, "/health")
         elif parsed.path == "/api/websearch":
             q = (qs.get("q", [""])[0] or "").strip()
             if not q:

@@ -17,6 +17,7 @@ Thumbs.db
 # Strata runtime (engine binary + full upstream source, fetched separately)
 Strata/
 Strata-0.1.75/
+Strata-0.1.78/
 
 # Installed engine binaries / staged downloads (huge, user-specific)
 engines/

@@ -8352,6 +8352,62 @@ def dsv41_find_shared(a, name: str, folder: Path, shared: Path, alt: tuple = ())
     return shared / name
 
 
+def dsv41_pin_of(name: str):
+    """(bytes, sha256) of a model file by name.  The sixth shard of IST-DAS's six-shard split has no pin of its own: it IS the Engram
+    (`...-IQ2_XXS-00006-of-00006.gguf` and `DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf` are the same bytes), so the Engram's pin answers for it."""
+    pin = DSV41_ALL_FILES.get(name)
+    if pin is None and name.endswith("-of-00006.gguf"):
+        pin = DSV41_ISTA_FILES.get(DSV41_ISTA_ENGRAM)
+    return pin
+
+
+def dsv41_pinned_twin(f: Path, folder: Path, shared_dir: Path) -> Path | None:
+    """The file `f` already on this disk under ANOTHER of its pinned names.  Two cases make this the difference between a link and 103 GB of
+    traffic (2026-12-08: a missing `...-IQ2_XXS-00006-of-00006.gguf` was answered by downloading the Engram a second time, into the set's own
+    folder): the Engram of IST-DAS's six-shard layout IS the sixth shard of that split (same bytes, different name), and the first release's
+    names (DSV41_LEGACY_FILES) hold the same weights.  Matched on the pinned size among names pinned at exactly that size, so a look-alike is
+    not taken for the file; the SHA-256 check after the link is still the last word."""
+    want = dsv41_pin_of(f.name)
+    if want is None or f.exists():
+        return None
+    size = want[0]
+    same = [n for n, pin in {**DSV41_ALL_FILES, DSV41_ISTA_ENGRAM: DSV41_ISTA_FILES[DSV41_ISTA_ENGRAM]}.items()
+            if pin[0] == size and n != f.name]
+    if not same:
+        return None
+    roots = [shared_dir, folder, folder.parent]              # the shared folder first: the Engram and the drafter live there once
+    try:
+        roots += [p for p in folder.parent.iterdir() if p.is_dir()]     # a sibling set's folder (2.00 next to 2.25, the first release's layout)
+    except OSError:
+        pass
+    seen = []
+    for r in roots:
+        if r in seen:
+            continue
+        seen.append(r)
+        for n in same:
+            cand = r / n
+            try:
+                if cand.is_file() and cand.stat().st_size == size:
+                    return cand
+            except OSError:
+                pass
+    return None
+
+
+def dsv41_link(f: Path, src: Path) -> bool:
+    """Name `src` also as `f` without a second copy of its bytes (an NTFS/EXT4 hardlink, which is what a Windows `mklink /H` makes).  False
+    when the disk will not link them (another volume): the caller then downloads as before."""
+    try:
+        if f.exists():
+            return True
+        f.parent.mkdir(parents=True, exist_ok=True)
+        os.link(src, f)
+        return True
+    except OSError:
+        return False
+
+
 def dsv41_pack_has_tower(pack: Path) -> bool:
     """Does the pack carry the vision tower (pack_gguf.py writes vision.* and image_token_id into ds4.txt when it found the mmproj)?"""
     try:
@@ -8570,12 +8626,22 @@ def install_dsv41(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted, 
     shared = [dsv41_find_shared(a, n, folder, shared_dir, (md["engram_shard"],) if (udlow and n == DSV41_ISTA_ENGRAM) else ()) for n in shared_names]
     mmproj_file = shared[len(md.get("shared", []))] if ds_vision == "on" else None
     own_files = {f: bool(a.gguf_dir) or f.parent != shared_dir for f in shared}         # a file found outside setup's own folder is the person's
+    # A file of this model that is not here may still be on the disk under another of its pinned names (the Engram is the sixth shard of the
+    # six-shard layout; the first release's names carry the same weights).  Linked, never fetched again: 103 GB of traffic for a file that is
+    # already sitting in the shared folder 20 cm away.
+    twins = {}
+    if not a.gguf_dir:
+        for f in [*shards, *shared]:
+            if not f.exists():
+                t = dsv41_pinned_twin(f, folder, shared_dir)
+                if t is not None:
+                    twins[f] = t
 
     def partial(f: Path) -> int:
         p = f.with_name(f.name + ".part")
         return p.stat().st_size if p.is_file() else 0
 
-    left = sum(0 if f.exists() and (done(f) or a.gguf_dir or own_files.get(f) or f.name in DSV41_LEGACY_FILES) else fam["sha256"][f.name][0] - partial(f)
+    left = sum(0 if f in twins or (f.exists() and (done(f) or a.gguf_dir or own_files.get(f) or f.name in DSV41_LEGACY_FILES)) else fam["sha256"][f.name][0] - partial(f)
                for f in [*shards, *shared]) / 1e9
     probe = folder if folder.exists() else (folder.parent if folder.parent.exists() else Path(a.models_dir))
     free = free_gb(probe)
@@ -8589,6 +8655,9 @@ def install_dsv41(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted, 
             f"is {left * 1e9 / 50e6 / 3600:.1f} hours. Files you already have: --gguf-dir DIR.")
     else:
         say("  Nothing to download: the files are already here.")
+    for f, t in twins.items():
+        say(f"  {f.name}: already on the disk as {t.name} ({t.parent}: the same pinned file); linking it, not downloading "
+            f"{dsv41_pin_of(f.name)[0] / 1e9:.0f} GB")
     unchecked = [f for f in [*shards, *shared] if f.exists() and not any(
         f"sha256 {x}" in (f.with_name(f.name + ".done").read_text(encoding="utf-8", errors="replace") if done(f) else "")
         for x in (fam['sha256'][f.name][1], *DSV41_SHA_ALSO.get(f.name, ())))]
@@ -8677,8 +8746,11 @@ def install_dsv41(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted, 
             ok(f"{f.name} already downloaded")
         else:
             if a.gguf_dir and not f.exists():
-                fail(f"{f} is missing", f"put {f.name} in {folder}, or drop --gguf-dir to download it")
-            if not a.gguf_dir and f.name not in DSV41_LEGACY_FILES:      # (a first-release file is checked, never fetched under its old name)
+                fail(f"{f} is missing", f"put {f.name} in {folder}, or drop --gguf-dir to download it (setup also takes the file already on "
+                     "the disk under another of its pinned names: the Engram is the sixth shard of this split)")
+            if f in twins and dsv41_link(f, twins[f]):
+                ok(f"{f.name}: linked to {twins[f].name} in {twins[f].parent} (the same pinned file; nothing downloaded)")
+            elif not a.gguf_dir and f.name not in DSV41_LEGACY_FILES:      # (a first-release file is checked, never fetched under its old name)
                 download((md.get("hf") or fam["hf"]) + f.name, f)
         if f.name in DSV41_LEGACY_FILES:
             ok(f"{f.name}: a file of the first release of this set (the same weights); it is used as it is")
@@ -8691,6 +8763,8 @@ def install_dsv41(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted, 
     for f in shared:                                  # the Engram, the drafter, the metadata shard: once for every official set
         if f.exists() and (done(f) or own_files[f]):
             ok(f"{f.name} already here ({f.parent})")
+        elif f in twins and dsv41_link(f, twins[f]):
+            ok(f"{f.name}: linked to {twins[f].name} in {twins[f].parent} (the same pinned file; nothing downloaded)")
         else:
             download(DSV41_SHARED[f.name] + f.name, f)
         verify_sha256(f, *fam["sha256"][f.name], own=own_files[f], also=DSV41_SHA_ALSO.get(f.name, ()))
@@ -8732,7 +8806,11 @@ def install_dsv41(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted, 
         if not good:
             tail = "\n".join(l for l in why.splitlines() if "MISSING" in l)[:600]
             fail(f"the model's pack is not complete ({tail or why[-300:]})",
-                 f"delete {pack} and run setup again; if it is still incomplete, the files in {folder} may be damaged (setup checks them)")
+                 f"delete {pack} and run setup again; if it is still incomplete, the files in {folder} may be damaged (setup checks them). "
+                 f"A missing ...-of-00006.gguf is not a missing download: that shard IS the Engram ({DSV41_ISTA_ENGRAM}), which usually sits in "
+                 f"{dsv41_shared_dir(a, fam)} already: link it instead of fetching 103 GB again "
+                 f"(Windows: mklink /H \"{folder}\\<the 00006 name>\" \"{dsv41_shared_dir(a, fam)}\\{DSV41_ISTA_ENGRAM}\"; "
+                 f"or run setup again, it links a pinned twin by itself)")
         ok(f"pack: {pack} (checked: every file the engine needs is there)")
         if os.environ.get("STRATA_DSV41_NO_SMOKE") == "1":
             warn("the 16-word test run was skipped (STRATA_DSV41_NO_SMOKE=1)")

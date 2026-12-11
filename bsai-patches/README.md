@@ -11,8 +11,9 @@ Strata 升级或重装会把现网文件覆盖回官方版，覆盖后跑一次 
 | `plugin-basalt_ui_proxy.py` | `basalt_ui_proxy.py` |
 | `serve-bsai-model-manager.py` | `Strata\bsai_model_manager.py` |
 | `serve-server.py` | `Strata\serve\server.py` |
-| `serve-server-0175.py` | `Strata-0.1.75\serve\server.py`（Qwen4 `.strata` 独立运行时，8086） |
-| `tools-qwen4_tokenizer.py` | `Strata-0.1.75\tools\qwen4_tokenizer.py`（tokenizer 四件套生成器） |
+| `serve-server-0175.py` | `Strata-0.1.78\serve\server.py`（Qwen4 `.strata` 独立运行时，8086） |
+| `serve-webfiles.py` | `Strata-0.1.78\serve\webfiles.py`（BSAI 共享皮肤 locales/vendor 回退） |
+| `tools-qwen4_tokenizer.py` | `Strata-0.1.78\tools\qwen4_tokenizer.py`（tokenizer 四件套生成器） |
 | `serve-web-app.js` | `Strata\serve\web\app.js` |
 | `serve-web-index.html` | `Strata\serve\web\index.html` |
 | `serve-web-bsai-logo.png` | `Strata\serve\web\bsai-logo.png` |
@@ -126,7 +127,7 @@ python -c "import strata_manager as sm; sm.build_llama_web_dir(force=True)"
   - `find_engine`：收集全部候选 exe，读同目录 `engine-component.json` 版本号按元组择优取最新，walk 深度上限放宽到 4（覆盖 `engines\shapes\q4_lite\engine\<ver>-...` 深层布局）。
   - `build_config`：`info["vision"]` 存在时追加 `--vision <Vision.strata 路径>`。
   - `ensure_running`：子进程环境注入 `STRATA_COMPONENTS_DIR=<插件 engines>`，版本扫描/组件清单才找得到新包。
-- `Strata-0.1.75\serve\server.py`（镜像 `serve-server-0175.py`）
+- `Strata-0.1.78\serve\server.py`（镜像 `serve-server-0175.py`）
   - `has_vision()` 的家族 OR 列表补入 `self.q4s`：此前只列了 hy4 / inkling / ling32，独立 q4-lite 即便 INFO 行上报 `images=1` 也被判成不可读图，`/health` 恒为 `images:false`。
 
 实测：`/health` 与 `/v1/status` 均 `images:true / vision.enabled:true`；发一张红圆+蓝方测试图，模型正确答出「圆形（红色）和矩形（蓝色）」，日志 `[vision] 1 picture(s), 256 picture rows, encoded in 4.30 s (gpu)`；纯文本对话回归正常。
@@ -138,12 +139,81 @@ python -c "import strata_manager as sm; sm.build_llama_web_dir(force=True)"
 | 8084 | Qwen4-35B GGUF（llama.cpp） | `--mmproj mmproj-Qwen4-35B-A3B-BF16.gguf` | 可用，实测读出图中文字与背景色 |
 | 8087/8088 | Basalt（qwen3.8-27b） | `--vision cpu`（默认开，`BSAI_BASALT_VISION=0` 可关） | 可用；GPU 编码器会把 KV 池挤成 0 MiB，必须 cpu。视频需 venv 内 avformat dll，当前未装 |
 | 8080 | Qwen3.8-Flash-Next Q2_0/IQ2_XS/IQ3_XXS/IQ3_S（strata.exe） | 配置 `vision.mmproj` = `models\LLM\Qwen3.8-Flash-Next\mmproj-Qwen3.8-Flash-Next-BF16.gguf` | 可用，Q2_0 与 IQ3_S 实测读出图中文字（白底蓝字 `XYZ-999`）。**不要用 LLM 根目录的 `mmproj-BF16.gguf`**（宽度 2560，与 Qwen3.8 不匹配，报 `bad embeddings file`） |
-| 8083 | DeepSeek V4.1（strata-dsv41） | 配置可加 `vision` 段 | 阻塞：分片 00006 缺失，模型本身加载失败，先补权重 |
+| 8083 | DeepSeek V4.1（strata-dsv41） | 配置 `vision` 段 + `--vision on` | 可用（2026-12-08 实测）：补上第 6 片 Engram 后加载成功（`/health` `images:true`，`n_ctx=131072`），发 `vision_test2.png` 正确答出「写着 XYZ-999 的图」。代价极大：专家走 CPU lane，prompt ≈1.5 tok/s、生成 ≈0.3–0.9 tok/s，读一张图要 2.5–5 分钟，仅作能力验证 |
 | 8086 | Qwen4-35B-A3B .strata（strata-q4-lite 0.1.75.1） | `--vision Qwen4-35B-A3B-Vision.strata` | 可用；图片请求只能单槽跑，`build_config()` 自动给 `--parallel 1`（`BSAI_QWEN4S_PARALLEL` 可调），代价是文本并发从 16 降到 1 |
 | 8082 | Flint 40B（llama.cpp） | 无 | Flint 是纯文本 coding MoE（Apache 2.0），官方仓库没有发布 mmproj；挂别的模型的视觉塔会架构不匹配 → 保持纯文本，UI 显示黄条提示 |
 
 排查记录（2026-12-08）：此前把 8080/8086 判成"图片没进模型"是**误判**——测试图 `temp\vision_test.png` 本身就是「白底 + 红圆 + 蓝方」，模型的回答一直是对的。重新用一张明确带文字的图（`temp\vision_test2.png`，白底蓝字 `XYZ-999`）复测，8080 Q2_0 / IQ3_S 与 8086 全部正确读出文字与配色，视觉链路本身没有问题。8080 唯一致命项是 mmproj 用错（根目录宽度 2560 那份）。
 
+DeepSeek 权重完整性（2026-12-08）：`DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf` 本地 SHA256 = `3dac4c54893ad7aa89103c0028500eadc78e74112cef3a2930a97e67dc9fb4f3`，与仓库 LFS oid 逐一比对一致（110,595,290,816 B）。硬链接为 `…-IQ2_XXS-00006-of-00006.gguf`，六片布局齐了才能起引擎。
+
 Basalt 的 `--vision` 参数必须带值（`off|dynamic|cpu|GPU序号`），只写 `--vision` 会报 `use one of off, dynamic, cpu or a GPU number`。strata_manager 里已改成布尔值自动展开成 `dynamic`，管理器默认显式传 `cpu`。
 
+### 9.1 Qwen4 视觉节点在真实 ComfyUI 里的验收（2026-12-08）
+
+`ComfyUI-QwenVL-Mod` 与 `ComfyUI-llama-cpp_vlm` 的 Qwen4 分支此前只做过模块导入和直连测试，本轮在 8181 用真实工作流跑通，过程中修掉三个真 bug：
+
+1. **图片被静默丢掉**（`AILab_QwenVL_GGUF.py` 原第 1043 行）：`images_b64=... if self.chat_handler is not None else []`。Qwen4 分支把 `chat_handler` 置 None 走 HTTP，于是图永远不进 messages，模型只会回「没有图」。改为显式标记 `is_qwen4_http=True`，条件改成 `chat_handler is not None or is_qwen4_http`。
+2. **vlm 插件直接抛错**（`ComfyUI-llama-cpp_vlm/nodes.py` 原第 657 行）：`chat_handler is None or mmproj in [None,"None"]` → `ValueError: ... not configured with a mmproj module`。改为 `chat_handler is None and not is_qwen4_http` 才算没视觉；`LLAMA_CPP_STORAGE` 增加 `is_qwen4_http` 类属性并在 load/clear 两处复位。
+3. **冷启动假超时**（`bsai_qwen4_http.py`）：8084 的 `/health` 只回 `{"status":"ok"}`，不带 `loaded` 字段，旧判断等 `loaded` 会一直空转；管理器 `ensure_running()` 在端口尚未稳定的窗口里返回后立刻 POST 会撞 `WinError 10061`。现在 `_ready()` 认 `status==ok`，`_ensure_server()` 无论管理器怎么答都以 `/health` 实测为准，轮询到就绪（`BSAI_QWEN4_HTTP_WAIT`，默认 420s），`create_chat_completion` 遇 URLError 会自动再拉起并重试一次。
+
+验收结果（测试图 `temp\vision_test2.png`，白底蓝字 `XYZ-999`，8181 `/prompt` 提交）：
+
+| 插件 | 节点链 | 结果 |
+| --- | --- | --- |
+| ComfyUI-QwenVL-Mod | LoadImage → AILab_QwenVL_GGUF → PreviewAny | 通过。答「图像中央显示蓝色粗体文字"XYZ-999"…纯白色背景」 |
+| ComfyUI-llama-cpp_vlm | LoadImage → llama_cpp_model_loader → llama_cpp_instruct_adv → PreviewAny | 通过。答「XYZ-999，白色背景」 |
+
+注意：`AILab_QwenVL_GGUF` 的 `max_tokens` 默认 8192 没问题，但把它调到 512 时 Qwen4 的 reasoning 会把预算吃光、`content` 返回空串（表现是节点成功但输出空白）；给 Qwen4 用建议 ≥1024。
+
 切换模型时管理器此前不会先释放别的引擎，8087 的 Basalt 会和 8080 抢显存（专家缓存被压到 0、KV 池不够）。已在 Strata 分支启动前调用 `clear_orphan_engines()`。`/api/switch` 现在也接受小写键名（`q2_0` → `Q2_0`）。
+
+## 10. DeepSeek V4.1 两个模型目录，谁在用（2026-12-08）
+
+`models\LLM\DeepSeek\` 下的 `deepseek-v4.1-flash-IST-DAS-2.00bpw` 与 `deepseek-v4.1-flash-shared` **都是运行时依赖，不能整目录删**。判据是 pack 里的权重文件清单 `packs\deepseek-v4.1-flash-ist-das-2.00bpw\tensors.txt`：
+
+```
+file 0..4  DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-0000N-of-00006.gguf   ← 相对 model_dir，即 IST-DAS 目录
+file 5     ../deepseek-v4.1-flash-shared/DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf
+file 6     ../deepseek-v4.1-flash-shared/dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf
+```
+
+即：**5 个骨干分片在 IST-DAS 目录，103 GB 的 Engram 和 7.4 GB 的 DSpark 投机层在 shared 目录**。这两个文件正是 `Strata\setup.py` 里 `DSV41_SHARED`（第 774 行）定义、`dsv41_find_shared()`（第 8326 行）优先在 shared 里查找的官方共享文件；删掉 shared 会让 8083 加载失败，也会让以后 `setup.py` 重新下载 103 GB。
+
+本轮清理掉的是另一份**冗余**：IST-DAS 目录里手工下载的 `DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf`（110,595,290,816 B）以及指向它的硬链接 `…-00006-of-00006.gguf`。两份是同尺寸同内容的独立文件（file id 不同、无硬链接关系），而 pack 根本不引用这一份。已用改名屏蔽 → 冷启动 8083 → `/health` 返回 `loaded:true` → 对话返回「正常」验证后彻底删除，G 盘从 100.6 GB 回到 203.6 GB。
+
+结论：IST-DAS 目录现在 130.0 GB（5 分片 + mmproj-BF16 + 小文件），shared 目录 110.4 GB（Engram + DSpark）——**两个都要留，冗余的 103 GB 已清掉**。
+
+`Strata\setup.py` 也补了防呆，避免下次再手动复制这 103 GB：
+
+- 新增 `dsv41_pin_of()`：`...-of-00006.gguf` 没有独立 pin，按 Engram 的 `(110595290816, sha)` 认，因为六分片布局的第六片就是 Engram 本体。
+- 新增 `dsv41_pinned_twin()` / `dsv41_link()`：安装时某个文件不在，先按「同名不同名的同尺寸已 pin 文件」在 shared 目录、本目录、父目录和各兄弟 set 目录里找孪生，找到就 `os.link()` 硬链接，不下载。只认同尺寸的已 pin 名字，不会误把近似大小的文件当权重。
+- `install_dsv41` 的下载清单据此扣减体积，并在控制台直接打印 `xxx: already on the disk as yyy (the same pinned file); linking it, not downloading 111 GB`。
+- `--gguf-dir` 缺片报错与「pack 不完整」报错里加了明确指引：缺的 `...-of-00006.gguf` 不是缺下载，而是 Engram，贴出 `mklink /H` 的完整命令。
+
+用真实目录验证：`dsv41_pinned_twin(<IST-DAS>\...-IQ2_XXS-00006-of-00006.gguf, ...)` 正确指向 `shared\DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf`，建链后两路径 inode 相同、无第二份数据；临时目录里合成用例也通过（同尺寸建链、无孪生返回 None）。
+
+### 10.1 给 shared 里两个大权重上只读锁（2026-12-08）
+
+shared 目录的 Engram（103 GB）与 DSpark（7.43 GB）是 8083 的运行权重，误删就得重下 111 GB。锁法走过的弯路值得记下来：
+
+- **不能用 icacls 的 DENY 项**。在这台机器/G 盘上 `/deny "用户:(D)"` 甚至 `/deny "用户:(W)"` 会连**读取**一起封死——加完 `FileStream` 打不开文件、去掉立刻能读，实测可复现。DENY 一旦把读挡了，引擎直接加载失败。
+- 目录级 `/deny "用户:(DC)"`（禁止删除子项）在本机也不生效，探针文件照样能删。
+- **可用做法**：对文件 `/inheritance:r` 切断继承，只授 `用户:(R)` + `SYSTEM:(F)` + `Administrators:(F)`。实测结果：可读、不可写、`Remove-Item -Force` 与 `cmd del /f` 都被拒。
+
+已施加的命令（两个文件各一次）：
+
+```
+icacls "<shared>\DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf" /inheritance:r /grant:r "BSAI\xm204:(R)" "SYSTEM:(F)" "BUILTIN\Administrators:(F)"
+icacls "<shared>\dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf" /inheritance:r /grant:r "BSAI\xm204:(R)" "SYSTEM:(F)" "BUILTIN\Administrators:(F)"
+```
+
+撤销（想删模型时先跑这个，再删）：
+
+```
+icacls "<shared>\<文件>" /grant:r "BSAI\xm204:(F)"
+```
+
+注意：管理员**提权**进程仍可删（有 `Administrators:(F)`），这是有意的——真正的删除动作应当显式提权才做得到。
+
+写完之后 8083 冷启动复验：`/health` 返回 `loaded:true`，对话正常，说明只读 ACL 不影响引擎 mmap 权重。

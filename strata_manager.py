@@ -921,6 +921,10 @@ if errorlevel 1 pause
         cls._proc = None
         return {"ok": True}
 
+    @classmethod
+    def base_url(cls):
+        return DEFAULT_STRATA_BASE_URL
+
     # ---------- health ----------
     @classmethod
     def health(cls, timeout=1.5):
@@ -4209,17 +4213,21 @@ BASALT_BASE_URL = f"http://{BASALT_HOST}:{BASALT_PORT}/v1"
 BASALT_ENGINE_URL = f"http://{BASALT_HOST}:{BASALT_ENGINE_PORT}/v1"
 BASALT_LLM_DIR = os.path.join(folder_paths.models_dir, "LLM")
 BASALT_ENGINE_ENV = "BSAI_BASALT_ENGINE"
-BASALT_DEFAULT_CTX = 16384
+# 27B 官方默认 8192；24 GB 卡上 16384 上下文的 KV 池（835 MiB）装不下整段会话
+# （需 938 MiB）会直接拒载。实测 8192 双槽可起，图片 / 视频通道均通过。
+BASALT_DEFAULT_CTX = 8192
 BASALT_MAX_CTX = 262144
 BASALT_DEFAULT_ALIAS = "basalt-local"
 
 # 文件名关键字 → (家族 id, 默认别名, 建议 KV 类型)
+# 27B 这个包 19.7 GB：int8 KV 下 16K 要 938 MiB，权重装完池子只剩 200~530 MiB，
+# 直接拒载（实测反复复现）。nvfp4 是 int8 的一半（约 470 MiB），24 GB 卡才装得下。
 _BASALT_FAMILIES = (
     ("qwen4", "qwen4-35b-a3b", "int8"),
     ("qwen3.8-fn", "qwen3.8-flash-next", "int8"),
     ("qwen3.8-flash-next", "qwen3.8-flash-next", "int8"),
     ("qwen3.6", "qwen3.6-35b-a3b", "int8"),
-    ("qwen3.8-27b", "qwen3.8-27b", "int8"),
+    ("qwen3.8-27b", "qwen3.8-27b", "nvfp4"),
     ("gemma", "gemma-4", "fp16"),
     ("deepseek", "deepseek-v4.1-flash", "fp8"),
     ("inkling", "inkling-2-mini", "int8"),
@@ -4267,12 +4275,58 @@ def _pids_listening_on(port):
 
 
 def _pid_is_bsai_engine(pid):
-    """按 PID 反查镜像名，确认属于 BSAI 引擎清单（防误杀端口上的其它程序）。"""
+    """按 PID 反查镜像名/命令行，确认属于 BSAI 引擎清单（防误杀端口上的其它程序）。
+
+    basalt 的 8088 是被 `python -m serve.server --engine-bin ...basalt.exe` 的
+    serve 包装进程占着的，真引擎 basalt.exe 是它的子进程：只认镜像名会把包装进程
+    漏掉，结果 stop 之后端口还在、16 GB 显存也不放。
+    """
     try:
         import psutil  # type: ignore
-        name = (psutil.Process(pid).name() or "").lower()
-        return name in BSAI_ENGINE_EXES
+        p = psutil.Process(pid)
+        name = (p.name() or "").lower()
+        if name in BSAI_ENGINE_EXES:
+            return True
+        try:
+            cmd = " ".join(p.cmdline() or []).lower()
+        except Exception:
+            return False
+        return (("serve.server" in cmd or "basalt serve" in cmd or "basalt_ui_proxy" in cmd)
+                and "basalt" in cmd)
     except Exception:
+        return False
+
+
+def _free_comfyui_vram(port=8181, timeout=6.0):
+    """让同机 ComfyUI 把缓存的模型吐出来（只在它完全空闲时才动手）。
+
+    Basalt 的 27B 包本身要吃 ~19 GB 显存；ComfyUI 只要还留着上一轮的视频/图像
+    模型缓存，KV 池就只剩两三百 MiB，引擎必然拒载。队列里有任务时绝不清，
+    否则会把用户正在跑的画/视频打断。
+    关掉这个行为：设环境变量 BSAI_BASALT_AUTO_FREE=0。
+    """
+    if os.environ.get("BSAI_BASALT_AUTO_FREE", "1") == "0":
+        return False
+    base = f"http://127.0.0.1:{int(port)}"
+    try:
+        _status, q_body = _blocking_get_json(f"{base}/queue", timeout=timeout)
+        q = json.loads(q_body)
+        if (q.get("queue_running") or q.get("queue_pending")):
+            print(f"[BSAI-LLM-Strata] ComfyUI @{port} 队列还在跑，跳过显存清理")
+            return False
+    except Exception:
+        return False
+    try:
+        req = urllib.request.Request(f"{base}/free",
+                                     data=json.dumps({"unload_models": True,
+                                                      "free_memory": True}).encode(),
+                                     headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=timeout).read()
+        print(f"[BSAI-LLM-Strata] 已请 ComfyUI @{port} 释放模型缓存（队列空闲）")
+        time.sleep(3)
+        return True
+    except Exception as e:
+        print(f"[BSAI-LLM-Strata] 清理 ComfyUI 显存失败（忽略）: {type(e).__name__}")
         return False
 
 
@@ -4371,6 +4425,9 @@ class BasaltManager:
     _proxy_proc = None
     _active_key = None
     _model_ids = []
+    # pack -> 实测能装下的最大上下文：KV 池被权重挤小后（ComfyUI 还占着显存），
+    # 16384 会直接拒载；把降级结果记住，后续直接按这个值启动，不再白等一次失败。
+    _kv_ceiling = {}
 
     # ---------- discovery ----------
     @classmethod
@@ -4518,7 +4575,8 @@ class BasaltManager:
 
     # ---------- run config ----------
     @classmethod
-    def build_config(cls, pack_path, ctx, kv="Auto", gpu=0, alias=None):
+    def build_config(cls, pack_path, ctx, kv="Auto", gpu=0, alias=None, vision="off",
+                     max_running=1):
         if not pack_path or not os.path.isfile(pack_path):
             return None, f".basalt 包不存在: {pack_path}"
         fam_alias, fam_kv = cls.family_of(pack_path)
@@ -4537,14 +4595,20 @@ class BasaltManager:
                 # 700 MiB 的保留在 24 GB 卡上会把 KV 池挤到 751 MiB，
                 # 16K 上下文需要 938 MiB 而直接拒载；降到 256 MiB 让 KV 池够用
                 "vram-reserve-mib": 256,
-                # 默认会按模型上限开 64 个 slot、每个都能吃满 16384 ctx，
-                # KV 池要 2466 MiB；别的引擎占着显存时直接拒载。
-                # 限到 2 个并发后只需 ~77 MiB，显存紧张也能起来。
-                "max-running": 2,
+                # 引擎按 slot 预留 KV：max-running=2 时 16384 ctx 要 ~2466 MiB，
+                # 24 GB 卡被权重占掉后常常只剩 3 GB 可借，直接拒载；
+                # 单 slot 只需一半，配合 ctx 自适应基本不会起不来。
+                "max-running": max(1, int(max_running or 1)),
                 "fit-max-tokens": True,
             },
             "server": {"host": BASALT_HOST, "port": int(BASALT_ENGINE_PORT)},
         }
+        # 视觉：basalt 0.7.x 只认配置里的 vision（off/dynamic/cpu/GPU 序号），
+        # 命令行 `--vision <值>` 会被 serve 吞掉、引擎端仍是 images=off。
+        # dynamic：编码器按请求临时借 expert cache，静止时不占显存。
+        _vis = str(vision or "off").strip()
+        if _vis.lower() not in ("", "off", "0", "false", "none"):
+            cfg["engine"]["vision"] = _vis
         return cfg, None
 
     # ---------- process control ----------
@@ -4588,7 +4652,7 @@ class BasaltManager:
 
     @classmethod
     def ensure_running(cls, wait_timeout=1800.0, poll_interval=3.0, model_label=None,
-                       ctx=None, kv="Auto", gpu=0, vision=False):
+                       ctx=None, kv="Auto", gpu=0, vision=False, max_running=1):
         # 先把上一轮切走时留下的 Strata 引擎残骸（strata.exe / strata-vision.exe）
         # 清掉并等显存真正回收：WDDM 下它们退出后显存要几十秒才释放，
         # 不清就会出现 "the KV pool's 0 MiB do not hold one conversation" 或引擎直接不起。
@@ -4601,7 +4665,20 @@ class BasaltManager:
         want_ctx = max(2048, min(want_ctx, BASALT_MAX_CTX))
 
         pack = cls.resolve_pack(model_label)
-        key = f"{pack}|{want_ctx}|{kv}|{bool(vision)}"
+        # 之前这个 pack 因为 KV 池装不下被降过上下文：直接按记下来的上限起步
+        _ceil = cls._kv_ceiling.get(pack)
+        if _ceil and want_ctx > _ceil:
+            print(f"[BSAI-LLM-Strata] Basalt：{os.path.basename(pack or '')} 上次 KV 池只够 {_ceil}，"
+                  f"本次按 {_ceil} 启动（要更大上下文请先腾显存）")
+            want_ctx = _ceil
+        # 视觉模式归一化：True -> dynamic；False/None -> off；字符串原样（dynamic/cpu/GPU 序号）。
+        if vision is True:
+            vision_val = "dynamic"
+        elif vision in (None, False, "", "off", "0", "false", "False", "none"):
+            vision_val = "off"
+        else:
+            vision_val = str(vision)
+        key = f"{pack}|{want_ctx}|{kv}|{vision_val}|{int(max_running or 1)}"
         mock = os.environ.get("BSAI_BASALT_MOCK", "") == "1"
 
         _h = cls.health(timeout=1.2)
@@ -4627,7 +4704,8 @@ class BasaltManager:
                        "engine": {"max-context": want_ctx},
                        "server": {"host": BASALT_HOST, "port": int(BASALT_ENGINE_PORT)}}
             else:
-                cfg, err = cls.build_config(pack, want_ctx, kv, gpu)
+                cfg, err = cls.build_config(pack, want_ctx, kv, gpu, vision=vision_val,
+                                            max_running=max_running)
                 if err:
                     return False, err
             cfg_path = os.path.join(_PLUGIN_DIR, f"basalt-run-{BASALT_PORT}.json")
@@ -4646,12 +4724,13 @@ class BasaltManager:
                 cls._kill_port(BASALT_PORT)
                 cls._kill_port(BASALT_ENGINE_PORT)
 
+            # 27B 包要 ~19 GB 显存：先让同机空闲的 ComfyUI 把模型缓存吐出来，
+            # 否则 KV 池只剩两三百 MiB，引擎一定拒载（队列有任务时不会动它）。
+            _free_comfyui_vram()
             root = cls.engine_root()
             args = [exe, "serve", "--config", cfg_path, "--python", cls.python()]
-            if vision:
-                # --vision 需要一个值：off / dynamic / cpu / GPU 序号。
-                # True 时用 dynamic（按需加载编码器，平时不吃显存）
-                args += ["--vision", vision if isinstance(vision, str) else "dynamic"]
+            # 视觉开关走 config 的 engine.vision，不再往命令行塞 --vision <值>
+            # （0.7.x 的 serve 只把 --vision 当布尔，值会被丢弃，引擎端仍是 images=off）。
             if mock:
                 args.append("--mock-engine")
             log_path = os.path.join(_PLUGIN_DIR, "basalt-startup.log")
@@ -4659,7 +4738,7 @@ class BasaltManager:
                 with open(log_path, "a", encoding="utf-8") as lf:
                     lf.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} BSAI Basalt start "
                              f"@{BASALT_PORT} pack={os.path.basename(pack or "mock")} ctx={want_ctx} "
-                             f"kv={kv} vision={bool(vision)} ---\n")
+                             f"kv={kv} vision={vision_val} ---\n")
                     cls._proc = subprocess.Popen(args, cwd=root, stdout=lf,
                                                  stderr=subprocess.STDOUT)
             except Exception as e:
@@ -4674,11 +4753,47 @@ class BasaltManager:
                 if h.get("ok") and h.get("models"):
                     engine_ready = True
                     break
+                # 引擎在“装载权重”阶段就把 KV 不足写进日志了；别等 serve 自己重试 3 次
+                # （每次 ~90 s），看到就立刻按减半上下文重起。
+                try:
+                    with open(log_path, encoding="utf-8", errors="replace") as _f:
+                        _f.seek(max(0, os.path.getsize(log_path) - 4000))
+                        _tail_txt = _f.read()
+                except Exception:
+                    _tail_txt = ""
+                if ("do not hold one conversation" in _tail_txt or "KV pool" in _tail_txt):
+                    if want_ctx > 4096:
+                        new_ctx = max(4096, int(want_ctx) // 2)
+                        print(f"[BSAI-LLM-Strata] Basalt：KV 池装不下 {want_ctx} 上下文，"
+                              f"自动降到 {new_ctx} 重启重试")
+                        cls._kv_ceiling[pack] = new_ctx
+                        cls._stop()
+                        time.sleep(3)
+                        return cls.ensure_running(wait_timeout=wait_timeout,
+                                                  poll_interval=poll_interval,
+                                                  model_label=model_label, ctx=new_ctx,
+                                                  kv=kv, gpu=gpu, vision=vision, max_running=max_running)
+                    return False, (f"Basalt 的 KV 池连 4096 上下文都装不下（{want_ctx}）。"
+                                   f"请先关掉占显存的节点/渲染，或换更小的 .basalt 包。")
                 if cls._proc.poll() is not None:
                     try:
                         tail = open(log_path, encoding="utf-8", errors="replace").read().splitlines()[-15:]
                     except Exception:
                         tail = []
+                    blob = "\n".join(tail)
+                    # KV 池装不下整段上下文（权重先把显存吃掉，池子只剩几百 MiB）：
+                    # 上下文减半重起，并把结果记进 _kv_ceiling 供后续直接复用。
+                    if ("do not hold one conversation" in blob or "KV pool" in blob) and want_ctx > 4096:
+                        new_ctx = max(4096, int(want_ctx) // 2)
+                        print(f"[BSAI-LLM-Strata] Basalt：KV 池装不下 {want_ctx} 上下文，"
+                              f"自动降到 {new_ctx} 重启重试")
+                        cls._kv_ceiling[pack] = new_ctx
+                        cls._stop()
+                        time.sleep(3)
+                        return cls.ensure_running(wait_timeout=wait_timeout,
+                                                  poll_interval=poll_interval,
+                                                  model_label=model_label, ctx=new_ctx,
+                                                  kv=kv, gpu=gpu, vision=vision, max_running=max_running)
                     return False, ("basalt 进程退出了。日志尾部：\n" + "\n".join(tail)
                                    + "\n（常见原因：显卡不是 Blackwell sm_120 / venv 缺依赖 / 包不完整）")
             if not engine_ready:
@@ -4796,10 +4911,114 @@ class BasaltManager:
         return json.loads(raw)
 
 
+# ---------------------------------------------------------------------------
+# 公共卸载：停掉所有在运行的本地 HTTP LLM 引擎 + 清 ComfyUI 缓存
+# 供各提示词增强节点 / 电影工厂在推理输出后、进入渲染前统一调用。
+# ---------------------------------------------------------------------------
+def _stop_port_orphan(port, timeout=15.0):
+    """按监听端口兜底 taskkill 占用进程及其整棵子进程树。
+
+    Manager.stop() 对外部 adopted（非本进程拉起）的实例只释放引用、不杀进程；
+    残留实例仍占着端口和显存/内存，这里按 netstat 监听端口补齐兜底。
+    """
+    if not port:
+        return False
+    try:
+        net = subprocess.run(["netstat", "-ano", "-p", "TCP"],
+                             capture_output=True, timeout=timeout)
+        text = net.stdout.decode("utf-8", "replace") if net.stdout else ""
+        killed = False
+        for line in text.splitlines():
+            if f":{port}" in line and "LISTENING" in line.upper():
+                pid = line.split()[-1]
+                if pid.isdigit():
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", pid],
+                                   capture_output=True, timeout=timeout)
+                    killed = True
+        return killed
+    except Exception:
+        return False
+
+
+def stop_all_running_engines(except_label=None, release_cache=True, verbose=True):
+    """停掉所有当前在运行的 BSAI 本地 HTTP LLM 引擎，并可选回收显存/内存。
+
+    流程：① 遍历 8 个 Manager，health 命中即 ``stop()``（终止本进程拉起的
+    引擎整棵进程树）；② 按监听端口 taskkill 兜底孤儿残留；③ ``release_cache``
+    为真时再 ``gc.collect()`` + ``torch.cuda.empty_cache()`` + ComfyUI 软缓存回收。
+
+    参数：
+      except_label: 需要跳过的引擎标签前缀（当前正在激活的后端），大小写不敏感。
+      release_cache: 是否在停引擎后清 ComfyUI 进程内缓存与 CUDA 缓存。
+      verbose: 是否打印卸载日志。
+
+    返回：被停止/清理的引擎标签列表。
+    """
+    except_label = str(except_label or "").lower()
+    # (标签, Manager 类, 兜底端口常量)
+    targets = [
+        ("BSAI Basalt", getattr(sys.modules[__name__], "BasaltManager", None), BASALT_PORT),
+        ("BSAI Strata Qwen4", getattr(sys.modules[__name__], "StrataQ4Manager", None), QWEN4S_PORT),
+        ("BSAI Strata", StrataManager, DEFAULT_STRATA_PORT),
+        ("BSAI NInfer", NInferManager, NINFER_PORT),
+        ("BSAI Nemotron", NemotronManager, NEMOTRON_PORT),
+        ("BSAI Flint", FlintManager, FLINT_PORT),
+        ("BSAI DeepSeek", DeepSeekManager, DEEPSEEK_PORT),
+        ("BSAI Qwen4", getattr(sys.modules[__name__], "Qwen4Manager", None), QWEN4_PORT),
+    ]
+    stopped = []
+    for label, mgr, fallback_port in targets:
+        if mgr is None:
+            continue
+        if except_label and label.lower().startswith(except_label):
+            continue
+        port = fallback_port
+        try:
+            h = mgr.health(timeout=0.6)
+            if isinstance(h, dict) and not h.get("ok"):
+                continue
+            try:
+                port = _urlparse(mgr.base_url()).port or fallback_port
+            except Exception:
+                port = fallback_port
+            mgr.stop()
+            stopped.append(label)
+            if verbose:
+                print(f"[BSAI-LLM-Strata] Auto-unloaded {label} engine (VRAM/RAM freed).")
+        except Exception:
+            # health/stop 抛异常视为引擎未运行，跳过；不阻断后续清理。
+            pass
+        try:
+            if _stop_port_orphan(port) and verbose:
+                print(f"[BSAI-LLM-Strata] Killed orphan engine on port {port}.")
+        except Exception:
+            pass
+
+    if release_cache:
+        try:
+            import gc as _gc
+            _gc.collect()
+        except Exception:
+            pass
+        try:
+            import torch as _torch
+            if _torch.cuda.is_available():
+                _torch.cuda.empty_cache()
+        except Exception:
+            pass
+        try:
+            import comfy.model_management as _mm
+            if hasattr(_mm, "soft_empty_cache"):
+                _mm.soft_empty_cache()
+        except Exception:
+            pass
+    return stopped
+
+
 __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "StrataManager",
            "NInferManager", "NemotronManager", "FlintManager", "DeepSeekManager",
            "StrataQ4Manager", "BasaltManager",
-           "setup_web_routes",
+           "setup_web_routes", "stop_all_running_engines",
            "DEFAULT_STRATA_BASE_URL", "DEFAULT_STRATA_MODEL", "NINFER_BASE_URL",
            "NINFER_PORT", "NEMOTRON_BASE_URL", "NEMOTRON_PORT",
            "DEEPSEEK_BASE_URL", "DEEPSEEK_PORT"]
