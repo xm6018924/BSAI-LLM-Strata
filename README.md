@@ -508,51 +508,31 @@ After installation, you don't need to manually start Strata anymore. Just select
 
 ---
 
-## Video Analysis / 视频分析
+## Video & Audio Analysis / 视频与音频分析
 
-**English**: The Strata Web UI now supports video file upload! You can upload video files directly and the model will analyze them.
+**English**: The workbench sends each attachment the way the *loaded engine* can actually read it. Capabilities are re-read from `GET /v1/models` (`architecture.input_modalities`) and `GET /health` every time you attach something, so switching models no longer leaves the page stuck on "text only".
 
-### How it works:
-1. Upload a video file (`.mp4`, `.avi`, `.mov`, etc.) — max 500 MB
-2. The backend automatically extracts 3 keyframes (at 25%, 50%, and 75% of the video duration)
-3. These keyframes are sent to the model as images
-4. The model can analyze the video content: scenes, people, actions, text, etc.
+| Attachment | Basalt (8087, `text,image,video`) | Engines without a video/vision modality |
+|---|---|---|
+| Picture | `image_url` with a data URL, read by the vision tower (CPU sidecar by default) | preview only, plus a note that it was not delivered |
+| Video | **native** `video_url`: the engine decodes with FFmpeg and samples 2 fps (4–768 frames, `max_frames`/`fps` per part), so motion and order are understood | browser extracts 3 keyframes (25/50/75 %) and sends them as images |
+| Audio | **local ASR** turns speech into text (`POST 127.0.0.1:8081/api/transcribe`), the waveform image goes along for timbre/mood | same — audio has no native channel in any Basalt pack |
 
-### How to use:
-1. Open the Strata Web UI at `http://127.0.0.1:8080/`
-2. Click the attachment button (paperclip icon) or drag & drop a video file into the chat
-3. Wait a few seconds while the backend extracts keyframes
-4. You'll see the video file and 3 keyframe screenshots in the attachment area
-5. Type your question and send — the model will analyze the video content!
+Native video needs FFmpeg **shared libraries** (`avformat-63.dll`, `avcodec-63.dll`, `avutil-61.dll`, `swresample-7.dll`, `swscale-10.dll`) beside `basalt.exe`. The manager copies them from any older `engines/basalt-*/bin` at startup; without them the engine answers `this server cannot read video: no FFmpeg libraries found`.
 
-### Example questions:
-- "What is happening in this video?"
-- "Describe the main scene and characters"
-- "Is there any text or logo in the video?"
-- "What is the overall mood of this video?"
+Audio ASR runs on CPU with FunASR `paraformer-zh` + `fsmn-vad` + `ct-punc` (`bsai_asr_worker.py`), model cache on `G:\BSAI\ModelCache\modelscope` (`BSAI_MODELSCOPE_CACHE`). First call loads the model (~25 s), then ~0.4 s for a 8 s clip; if FunASR fails the manager falls back to `whisper/large-v3-turbo`. Music and ambience are described from the waveform by the vision model — no engine here "listens" to raw audio.
 
----
+**中文**：工作台现在按"当前引擎真正能吃的能力"投递附件：每次挂附件都会重新读 `GET /v1/models` 的 `input_modalities` 和 `GET /health`，切模型后不会再卡在"纯文本模型"的旧状态。
 
-**中文**: Strata Web UI 现在支持视频文件上传了！你可以直接上传视频文件，模型会自动分析视频内容。
+| 附件 | Basalt（8087，`text,image,video`） | 没有视频/视觉模态的引擎 |
+|---|---|---|
+| 图片 | `image_url`（data URL），视觉塔读取（默认 CPU 侧车） | 只在页面预览，并明确提示"未送达模型" |
+| 视频 | **原生** `video_url`：引擎用 FFmpeg 解码，按 2 fps 采样（4–768 帧），能理解动作与先后顺序 | 浏览器抽 3 帧（25/50/75%）当图片发送 |
+| 音频 | **本地 ASR** 把语音转成文字（`POST 127.0.0.1:8081/api/transcribe`），波形图一并给模型看音色/情绪 | 同上——所有 Basalt 包都没有 audio 输入模态 |
 
-### 工作原理：
-1. 上传视频文件（`.mp4`、`.avi`、`.mov` 等格式）——最大 500 MB
-2. 后端自动提取 3 张关键帧（视频时长的 25%、50%、75% 位置）
-3. 这些关键帧会作为图片发送给模型
-4. 模型可以分析视频内容：场景、人物、动作、文字等
+原生视频要求 `basalt.exe` 同级目录有 FFmpeg 共享库（`avformat-63.dll`、`avcodec-63.dll`、`avutil-61.dll`、`swresample-7.dll`、`swscale-10.dll`）。管理器启动时会从其它 `engines/basalt-*/bin` 自动补齐；缺库时引擎会回 `this server cannot read video: no FFmpeg libraries found`。
 
-### 使用方法：
-1. 打开 Strata Web UI：`http://127.0.0.1:8080/`
-2. 点击附件按钮（回形针图标），或者直接把视频文件拖放到聊天窗口
-3. 等待几秒钟，后端正在提取关键帧
-4. 你会在附件区域看到视频文件和 3 张关键帧截图
-5. 输入你的问题并发送——模型就会分析视频内容了！
-
-### 示例问题：
-- "这个视频里发生了什么？"
-- "描述一下主要场景和人物"
-- "视频里有什么文字或 logo 吗？"
-- "这个视频的整体氛围是什么？"
+音频转写走 CPU 上的 FunASR `paraformer-zh` + `fsmn-vad` + `ct-punc`（`bsai_asr_worker.py`），模型缓存固定在 `G:\BSAI\ModelCache\modelscope`（`BSAI_MODELSCOPE_CACHE`）。首次调用约 25 s 加载模型，之后 8 s 音频约 0.4 s；FunASR 失败时回退 `whisper/large-v3-turbo`。音乐/环境声只能靠波形图由视觉模型描述，任何引擎都不会"直接听"原始音频。
 
 ---
 
@@ -680,6 +660,18 @@ Make sure you extracted the model package into `ComfyUI/models/LLM/Qwen3.8-Flash
 ### "Engine binary not found"
 
 Make sure the `engine/` folder exists in your model directory (`models/LLM/Qwen3.8-Flash-Next/engine/`). It should contain `strata.exe` and `strata-vision.exe`. If not, re-download the full model package from the network drive.
+
+### Basalt refuses pictures or videos / Basalt 拒收图片或视频
+
+- `this server cannot read video: no FFmpeg libraries found` — the engine lacks the FFmpeg **DLLs** (an `ffmpeg.exe` on PATH is not enough). Copy `avformat-63.dll`, `avcodec-63.dll`, `avutil-61.dll`, `swresample-7.dll`, `swscale-10.dll` next to `basalt.exe`, then restart Basalt. The manager does this automatically from another `engines/basalt-*/bin` if one still has them.
+- The page says "text only" but `/health` returns `"images": true` — the page was loaded before the vision engine came up. Reload it; capabilities are re-read on every attachment now.
+- `/v1/models` shows only `["text","image"]` — the engine was started without video (missing FFmpeg DLLs at launch). Restart the engine after fixing the DLLs.
+
+### Basalt 拒收图片或视频
+
+- 报 `no FFmpeg libraries found`：缺的是 FFmpeg **动态库**，PATH 里有 `ffmpeg.exe` 不算。把 `avformat-63.dll`、`avcodec-63.dll`、`avutil-61.dll`、`swresample-7.dll`、`swscale-10.dll` 放到 `basalt.exe` 同级再重启引擎；管理器启动时也会自动从其它 `engines/basalt-*/bin` 补齐。
+- 页面提示"纯文本模型"但 `/health` 已是 `"images": true`：页面在引擎就绪前就加载了，刷新即可；现在每次挂附件都会重读能力。
+- `/v1/models` 只有 `["text","image"]`：启动时缺 FFmpeg 库，补库后重启引擎。
 
 ### ComfyUI window closes automatically after starting / ComfyUI 窗口启动后自动关闭
 

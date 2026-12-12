@@ -98,28 +98,55 @@ $("api-key").value = store.get("apikey", "");
 $("api-key").onchange = () => { store.set("apikey", $("api-key").value.trim()); toast("success", "API key saved", "Kept in this browser only."); };
 
 let health = {model: "strata", images: false, max_context: 0};
-async function loadHealth() {
+// 引擎的真实能力：/health 的 images 随"模型 + 视觉开关"变化，/v1/models 的
+// architecture.input_modalities 才说明这一档到底吃不吃 image / video。
+// 只在页面加载时取一次、切模型后不刷新，正是 Basalt 明明是视觉模型却被当纯文本的根源。
+let caps = {images: false, video: false, model: "", at: 0};
+async function refreshCaps(force = false) {
+  if (!force && Date.now() - caps.at < 8000) return caps;
+  let ok = false;
   try {
-    health = await (await fetch("health")).json();
-    // llama-server（8084）的 /health 只回 {"status":"ok"}，没有 images 字段：
-    // 这时读启动时写下的 bsai-capabilities.json，才知道有没有挂 --mmproj 视觉塔
-    if (typeof health.images !== "boolean") {
-      try {
-        const cap = await (await fetch("bsai-capabilities.json", {cache: "no-store"})).json();
-        if (typeof cap.images === "boolean") {
-          health.images = cap.images;
-          if (!health.model && cap.model) health.model = cap.model;
-        }
-      } catch (e) { health.images = false; }
-    }
-    $("attach-btn").title = health.images ? "Attach a text file, picture, or video (or drop it here)"
-                                          : "Attach a text file or video (or drop it here)";
-    $("chat-empty-sub").textContent = `${health.model} runs on this PC. Nothing leaves it.`;
-    $("tab-btn-images").hidden = !health.image_generation;
-    if (location.hash === "#images" && health.image_generation) showTab("images");
-  } catch (e) {
-    setTimeout(loadHealth, 2000);
+    const h = await (await fetch("health", {cache: "no-store"})).json();
+    // 整份替换，不做合并：切换模型后旧引擎的 images=true 不能残留到纯文本档
+    if (h && typeof h === "object") { health = h; ok = true; }
+  } catch (e) { /* engine still loading */ }
+  // llama-server（8084）的 /health 只回 {"status":"ok"}：读启动时写下的能力文件
+  if (typeof health.images !== "boolean") {
+    try {
+      const cap = await (await fetch("bsai-capabilities.json", {cache: "no-store"})).json();
+      if (typeof cap.images === "boolean") {
+        health.images = cap.images;
+        if (!health.model && cap.model) health.model = cap.model;
+      }
+    } catch (e) { /* no capability file: leave it unknown */ }
   }
+  try {
+    const m = await (await fetch("v1/models", {cache: "no-store"})).json();
+    const first = (m.data || m.models || [])[0] || {};
+    const mods = (first.architecture && first.architecture.input_modalities) || [];
+    caps.model = first.id || health.model || caps.model;
+    caps.images = health.images === true || mods.includes("image");
+    caps.video = mods.includes("video");
+    ok = true;
+  } catch (e) {
+    caps.images = health.images === true;
+    caps.video = false;
+  }
+  if (ok) { caps.at = Date.now(); paintCaps(); }
+  return caps;
+}
+function paintCaps() {
+  const name = caps.model || health.model;
+  const sub = $("chat-empty-sub");
+  if (sub) sub.textContent = `${name} runs on this PC. Nothing leaves it.`;
+  const ab = $("attach-btn");
+  if (ab) ab.title = `Attach text, ${caps.images ? "pictures, " : ""}${caps.video ? "videos (native), " : ""}audio (local ASR) - or drop it here`;
+}
+async function loadHealth() {
+  const c = await refreshCaps(true);
+  if (!c.at) { setTimeout(loadHealth, 2000); return; }   // engine still coming up
+  $("tab-btn-images").hidden = !health.image_generation;
+  if (location.hash === "#images" && health.image_generation) showTab("images");
 }
 
 // ------------------------------------------------------------------ Monitor
@@ -780,15 +807,19 @@ function apiMessages() {
 If the user needs the latest news, the newest technology, or anything from the past week, you may emit a single line: SEARCH: keywords (short keywords), and the system will run a Bing search and hand you the results to base your answer on. Never invent last-week information - when unsure, use SEARCH.`});
   for (const m of messages) {
     if (m.role === "user") {
-      const imgs = health.images ? (m.images || []).filter((i) => i.url) : [];
+      const imgs = caps.images ? (m.images || []).filter((i) => i.url) : [];
+      const vids = caps.video ? (m.videos || []).map((v) => v.dataUrl).filter(Boolean) : [];
       let text = userText(m);
       // 纯文本引擎上挂过图：告诉模型"图没送到你这里"，免得它张口就说用户没上传
-      if (!health.images && (m.images || []).length) {
+      if (!caps.images && (m.images || []).length) {
         text += `\n\n[System note: the user attached ${m.images.length} image(s), but this engine is text only, so the images were NOT delivered to you. `
           + `Do not claim the user sent no image; say plainly that you cannot see them unless a vision model is loaded.]`;
       }
-      out.push({role: "user", content: imgs.length ? [{type: "text", text},
-        ...imgs.map((i) => ({type: "image_url", image_url: {url: i.url}}))] : text});
+      const parts = [{type: "text", text}];
+      // Basalt 原生视频：引擎自己用 FFmpeg 以 2 fps 采样（4–768 帧），比浏览器抓 3 帧强得多
+      for (const u of vids) parts.push({type: "video_url", video_url: {url: u}});
+      for (const i of imgs) parts.push({type: "image_url", image_url: {url: i.url}});
+      out.push({role: "user", content: parts.length > 1 ? parts : text});
     } else if (!(busy && busy.msg === m)) {            // the answer being asked for now is not history yet
       out.push(...assistantMessages(m));
     }
@@ -834,16 +865,20 @@ async function send(autoText, searchDepth = 0) {
   const auto = autoText != null;
   const text = (auto ? String(autoText) : $("input").value).trim();
   if ((!text && !attachments.length) || busy) return;
+  // 附件一来就强制重探一次能力：切模型后 health 可能还是上一个引擎的旧值
+  if (attachments.length) await refreshCaps(true);
+  const imgsAttached = attachments.some((a) => a.kind === "image");
   messages.push({role: "user", text,
                  images: attachments.filter((a) => a.kind === "image"),
                  videos: attachments.filter((a) => a.kind === "video"),
                  files: attachments.filter((a) => a.kind === "file"),
-                 notice: (!health.images && attachments.some((a) => a.kind === "image"))
-                   ? `⚠️ 当前引擎（${health.model || "this model"}）是纯文本模型，不能接受图片输入：这张图只在这里显示，没有发送给模型。模型看不到图不是它说谎，是它真的没收到。`
+                 notice: (!caps.images && imgsAttached)
+                   ? `⚠️ 当前模型（${caps.model || health.model || "this model"}）这一档没有开视觉通道（health.images=false），图片没有发送给模型。`
+                     + `模型看不到图不是它说谎，是它真的没收到；打开 BSAI_BASALT_VISION 或换视觉档再试。`
                    : "",
                  time: Date.now()});
-  if (!health.images && attachments.some((a) => a.kind === "image")) {
-    toast("warn", "Picture not sent", "This model is text only, so only the text of your message went to the model.");
+  if (!caps.images && imgsAttached) {
+    toast("warn", "Picture not sent", "This model has no vision channel: only the text of your message went to the model.");
   }
   attachments = [];
   if (!auto) {
@@ -1006,25 +1041,81 @@ $("export-btn").onclick = () => {
 // pictures and text files: the attach button, dropping them on the chat, or pasting a picture (issue #30)
 const TEXT_EXT = /\.(txt|md|markdown|rst|tex|py|pyi|ipynb|js|mjs|cjs|ts|tsx|jsx|vue|svelte|json|jsonl|csv|tsv|log|ya?ml|toml|ini|cfg|conf|env|xml|html?|css|scss|less|c|cc|cpp|cxx|h|hh|hpp|cu|cuh|rs|go|java|kt|kts|swift|rb|php|pl|lua|r|jl|scala|sql|sh|bash|zsh|fish|ps1|psm1|bat|cmd|diff|patch|gradle|cmake|mk|dockerfile|gitignore|proto|graphql)$/i;
 const MAX_TEXT_FILE = 512 * 1024;
+const VIDEO_REVERSE_PROMPT = `Analyse this video and reverse-engineer a detailed prompt for generating it.
+
+Use the real frames the engine sampled (2 fps) - not a guess. Output:
+1. **Subject**: who or what, appearance, clothing, distinguishing features
+2. **Action and motion**: what happens, in temporal order, plus the motion path
+3. **Scene**: background, indoors/outdoors, key objects
+4. **Art style**: realistic, anime, oil painting, cyberpunk...
+5. **Camera movement**: static, push/pull/pan/tilt, close-up or wide
+6. **Light and colour**: bright/dim, warm/cool, palette
+7. **Full prompt**: one complete prompt usable with video models such as AnimateDiff or SVD`;
+const AUDIO_REVERSE_PROMPT = `Analyse this audio: use the local transcript for what is said, and the waveform for dynamics and timbre.
+
+Output:
+1. **Audio type**: music, song, narration, sound effect, ambience, podcast?
+2. **Content**: summarise the speech/lyrics (or say it is non-verbal)
+3. **Length and tempo**: duration, fast/slow, strong beat?
+4. **Timbre**: bright/low, warm/cold, full/thin
+5. **Instruments/sources**: dominant instruments, vocals or instrumental
+6. **Mood**: cheerful, sad, tense, calm, excited
+7. **Genre**: pop, classical, rock, electronic, folk...
+8. **Full description**: a detailed audio prompt usable with audio models`;
+// 音频上传给管理器做本地转写（Basalt 各档没有 audio 输入模态）
+async function transcribeAudio(file) {
+  try {
+    const r = await fetch(`${MANAGER_URL}/api/transcribe?name=${encodeURIComponent(file.name || "audio")}`,
+                          {method: "POST", headers: {"Content-Type": "application/octet-stream"}, body: file});
+    if (!r.ok) return {ok: false, error: `HTTP ${r.status}`};
+    return await r.json();
+  } catch (e) {
+    return {ok: false, error: String((e && e.message) || e)};
+  }
+}
 function isTextFile(f) {
   return f.type.startsWith("text/") || /json|xml|javascript|yaml|toml|x-sh|x-python/.test(f.type) ||
          TEXT_EXT.test(f.name) || /(^|[\\/])(makefile|dockerfile|readme|license)$/i.test(f.name);
 }
 function addFiles(files) {
+  refreshCaps();                       // 附件类型决定要不要视觉/视频通道，先把能力刷新起来
   for (const f of files) {
     if (f.type.startsWith("image/")) {
-      // 纯文本模型也允许挂图（能预览、能点开放大），只是发请求时不带 image_url
-      if (!health.images) toast("info", "Preview only", "This model is text only: the picture is attached for viewing and will not be sent.");
+      // 没有视觉通道也允许挂图（能预览、能点开放大），只是发请求时不带 image_url
+      if (!caps.images) toast("info", "Preview only", "This model has no vision channel: the picture is attached for viewing and will not be sent.");
       if (f.size > 20e6) { toast("warn", "Picture too large", `${f.name} is over 20 MB.`); continue; }
       const r = new FileReader();
       r.onload = () => { attachments.push({kind: "image", name: f.name || "pasted image", url: r.result}); renderAttachments(); };
       r.readAsDataURL(f);
       continue;
     }
-    // Video files: keep a playable handle for preview + extract keyframes in browser using Canvas
+    // Video files: Basalt 档原生吃视频（引擎 FFmpeg 2 fps 采样，最多 768 帧）；
+    // 老引擎没有 video 模态时才退回浏览器抓 3 帧
     if (f.type.startsWith("video/")) {
       if (f.size > 500e6) { toast("warn", "Video too large", `${f.name} is over 500 MB.`); continue; }
-      try { attachments.push({kind: "video", name: f.name, url: URL.createObjectURL(f)}); renderAttachments(); } catch (e) {}
+      const vatt = {kind: "video", name: f.name, url: URL.createObjectURL(f)};
+      attachments.push(vatt);
+      renderAttachments();
+      if (caps.video && f.size <= 160e6) {
+        toast("info", "Loading video", `${f.name}: native video input (engine samples 2 fps, up to 768 frames)...`);
+        const rd = new FileReader();
+        rd.onload = () => {
+          vatt.dataUrl = rd.result;
+          vatt.native = true;
+          renderAttachments();
+          $("input").value = VIDEO_REVERSE_PROMPT;
+          autosize();
+          $("input").focus();
+          toast("ok", "Video ready", `${f.name} goes to the model as native video (2 fps sampling).`);
+        };
+        rd.onerror = () => {
+          toast("warn", "Video read failed", `Could not read ${f.name}`);
+          attachments.push({kind: "file", name: f.name, text: `[Video file: ${f.name}, size: ${(f.size / 1024 / 1024).toFixed(1)} MB]`});
+          renderAttachments();
+        };
+        rd.readAsDataURL(f);
+        continue;
+      }
       toast("info", "Processing video", `Extracting keyframes from ${f.name}...`);
       extractVideoFrames(f).then(result => {
         if (result.frames && result.frames.length) {
@@ -1035,18 +1126,7 @@ function addFiles(files) {
             attachments.push({kind: "image", name: `${f.name} @ ${frame.timestamp}s`, url: frame.data});
           });
           renderAttachments();
-          // Auto-fill video reverse prompt template
-          const reversePrompt = `Using these video keyframes, reverse-engineer a detailed prompt for generating this video.
-
-Output in this format:
-1. **Subject**: Who or what is the main subject? Appearance, clothing, distinguishing features?
-2. **Action and motion**: What is the subject doing? What is the motion path?
-3. **Scene**: What is the background? Indoors or outdoors? Which objects?
-4. **Art style**: Realistic, anime, oil painting, cyberpunk, etc.?
-5. **Camera movement**: Static, push/pull/pan/tilt? Close-up or wide shot?
-6. **Light and colour**: Bright or dim? Warm or cool tones?
-7. **Full prompt**: Combine everything above into one complete prompt usable directly with video models such as AnimateDiff or SVD.`;
-          $("input").value = reversePrompt;
+          $("input").value = VIDEO_REVERSE_PROMPT;
           autosize();
           $("input").focus();
           toast("ok", "Video ready", `Extracted ${result.frames.length} keyframes. Reverse prompt template filled in the input box.`);
@@ -1062,42 +1142,44 @@ Output in this format:
       });
       continue;
     }
-    // Audio files: extract waveform visualization in browser
-    if (f.type.startsWith("audio/") || /\.(mp3|wav|flac|m4a|ogg|aac|wma)$/i.test(f.name)) {
+    // Audio files: 波形给视觉看轮廓，本地 ASR 把"说了什么"变成文字给模型读
+    if (f.type.startsWith("audio/") || /\.(mp3|wav|flac|m4a|ogg|aac|wma|opus|webm)$/i.test(f.name)) {
       if (f.size > 100e6) { toast("warn", "Audio too large", `${f.name} is over 100 MB.`); continue; }
-      toast("info", "Processing audio", `Analyzing ${f.name}...`);
+      toast("info", "Processing audio", `Transcribing ${f.name} on this PC...`);
+      const aatt = {kind: "file", name: f.name,
+                    text: `[Audio: ${f.name}, size: ${(f.size / 1024 / 1024).toFixed(1)} MB; local speech-to-text running...]`};
+      attachments.push(aatt);
+      renderAttachments();
       extractAudioVisualization(f).then(result => {
-        // Add audio info text
-        attachments.push({kind: "file", name: f.name, text: `[Audio: ${f.name}, duration: ${result.duration?.toFixed(1) || "?"}s, sampleRate: ${result.sampleRate || "?"}Hz, channels: ${result.channels || "?"}]`});
+        aatt.text = `[Audio: ${f.name}, duration: ${result.duration?.toFixed(1) || "?"}s, sampleRate: ${result.sampleRate || "?"}Hz, channels: ${result.channels || "?"}]`;
         // Add waveform image
         if (result.waveformData) {
           attachments.push({kind: "image", name: `${f.name} waveform`, url: result.waveformData});
         }
         renderAttachments();
         // Auto-fill audio reverse prompt template
-        const reversePrompt = `Using this audio file's information and waveform, describe this audio in detail.
-
-Output in this format:
-1. **Audio type**: What kind of audio is it? Music, song, narration, sound effect, ambience, podcast?
-2. **Length and tempo**: How long? Fast or slow? Strong sense of beat?
-3. **Timbre**: Bright or low? Warm or cold? Full or thin?
-4. **Instruments/sources**: Which instruments or sources dominate? Vocals or instrumental only?
-5. **Mood**: What is the overall mood? Cheerful, sad, tense, calm, excited?
-6. **Genre**: If it is music, what genre? Pop, classical, rock, electronic, folk?
-7. **Full description**: Combine everything above into a detailed audio description usable directly as a prompt for audio models.`;
-        $("input").value = reversePrompt;
+        $("input").value = AUDIO_REVERSE_PROMPT;
         autosize();
         $("input").focus();
         toast("ok", "Audio ready", `Processed ${f.name}. Reverse prompt template filled in the input box.`);
       }).catch(err => {
         console.error("Audio processing failed:", err);
-        attachments.push({kind: "file", name: f.name, text: `[Audio file: ${f.name}, size: ${(f.size / 1024 / 1024).toFixed(1)} MB]`});
+        toast("warn", "Waveform failed", `Could not draw the waveform of ${f.name}`);
+      });
+      // 语音转写走管理器 8081：Basalt 没有 audio 输入模态，这是音频"被听懂"的唯一通道
+      transcribeAudio(f).then(j => {
+        if (j && j.ok && j.text) {
+          aatt.text = `[Audio: ${f.name}; 本地语音转写（${j.engine}）]\n${j.text}`;
+          toast("ok", "Transcript ready", `${j.text.slice(0, 60)}${j.text.length > 60 ? "..." : ""}`, 6000);
+        } else {
+          aatt.text += `\n[本地语音转写失败: ${(j && j.error) || "unknown error"}]`;
+          toast("warn", "Transcript failed", (j && j.error) || "The local ASR did not return text.", 6000);
+        }
         renderAttachments();
-        toast("warn", "Audio processing failed", `Could not process ${f.name}`);
       });
       continue;
     }
-    if (!isTextFile(f)) { toast("warn", "Not a text file", `${f.name}: attach text files (code, notes, logs, data)${health.images ? ", pictures" : ""}, videos or audio.`); continue; }
+    if (!isTextFile(f)) { toast("warn", "Not a text file", `${f.name}: attach text files (code, notes, logs, data)${caps.images ? ", pictures" : ""}, videos or audio.`); continue; }
     if (f.size > MAX_TEXT_FILE) { toast("warn", "File too large", `${f.name} is over 512 KB.`); continue; }
     const r = new FileReader();
     r.onload = () => {
@@ -1334,7 +1416,7 @@ for (const id of ["chat", "composer"]) {
 }
 $("file").onchange = () => { addFiles($("file").files); $("file").value = ""; };
 $("input").addEventListener("paste", (e) => {
-  if (!health.images) return;
+  if (!caps.images && !caps.video) return;
   const files = [...(e.clipboardData || {}).files || []].filter((f) => f.type.startsWith("image/"));
   if (files.length) { e.preventDefault(); addFiles(files); }
 });

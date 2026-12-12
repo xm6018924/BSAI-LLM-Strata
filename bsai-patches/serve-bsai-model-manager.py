@@ -89,6 +89,120 @@ def _find_llama_server():
         "llama-server.exe 未找到（整合包根/BSAI-llama.cpp 或 /llama.cpp）: %s" % root)
 
 
+def _engines_dir():
+    """引擎目录：管理器可能跑在插件根，也可能跑在 Strata/ 子目录里。"""
+    for base in (INSTALL_DIR, INSTALL_DIR.parent):
+        d = base / "engines"
+        if d.is_dir():
+            return d
+    return None
+
+
+def _ensure_basalt_ffmpeg_dlls():
+    """Basalt 读视频要的是 FFmpeg 共享库（avformat-63.dll 等），不是 ffmpeg.exe。
+
+    0.7.1 的归档里带这些 DLL，0.7.3 的 bin 目录只有 exe；引擎启动时按 exe 同级目录加载，
+    缺库就会在请求时报 "this server cannot read video: no FFmpeg libraries found"。
+    这里在拉起引擎前把任意一份 basalt-*/bin 里的 av*.dll 补齐到当前引擎 bin。
+    """
+    engines = _engines_dir()
+    if not engines:
+        return
+    bins = [p / "bin" for p in engines.glob("basalt-*") if (p / "bin").is_dir()]
+    if not bins:
+        return
+    # 当前引擎 = 版本号最大的那个；源 = 任意一个已经带 avformat 的 bin
+    bins.sort(key=lambda p: p.parent.name, reverse=True)
+    target = bins[0]
+    if list(target.glob("avformat-*.dll")):
+        return
+    for src in bins[1:]:
+        dlls = list(src.glob("av*.dll")) + list(src.glob("sw*.dll"))
+        if not any(d.name.startswith("avformat-") for d in dlls):
+            continue
+        for d in dlls:
+            try:
+                shutil.copy2(d, target / d.name)
+            except Exception as e:
+                print(f"[BSAI Manager] ffmpeg dll copy failed {d.name}: {e}")
+        print(f"[BSAI Manager] basalt ffmpeg dlls <- {src} ({len(dlls)} files)")
+        return
+    print("[BSAI Manager] basalt ffmpeg dlls: none found, video input will be refused")
+
+
+# ---------------------------------------------------------------- local ASR
+# 音频没有"原生"多模态通道：Basalt 各档的 input 只有 text/image/video，
+# 所以工作台把音频先本地转写成文字，再交给模型做理解/推理。
+ASR_MODELSCOPE_CACHE = os.environ.get("BSAI_MODELSCOPE_CACHE", r"G:\BSAI\ModelCache\modelscope")
+ASR_MAX_BYTES = 300 * 1024 * 1024
+_asr_model = None
+_asr_lock = threading.Lock()
+
+
+def _funasr_model():
+    """FunASR paraformer-zh（CPU，RTF≈0.08）。首次调用加载约 45 s，之后常驻内存。"""
+    global _asr_model
+    if _asr_model is None:
+        os.environ.setdefault("MODELSCOPE_CACHE", ASR_MODELSCOPE_CACHE)
+        from funasr import AutoModel
+        _asr_model = AutoModel(model="paraformer-zh", vad_model="fsmn-vad", punc_model="ct-punc",
+                               device="cpu", disable_update=True, disable_pbar=True,
+                               log_level="ERROR")
+    return _asr_model
+
+
+def _audio_duration(path):
+    try:
+        import wave
+        with wave.open(path, "rb") as w:
+            return round(w.getnframes() / float(w.getframerate()), 2)
+    except Exception:
+        pass
+    try:
+        import soundfile as sf
+        info = sf.info(path)
+        return round(info.frames / float(info.samplerate), 2)
+    except Exception:
+        return None
+
+
+def transcribe_audio(path):
+    """返回 {ok,text,engine,duration,elapsed_s}；FunASR 失败时退到 whisper 子进程。"""
+    t0 = time.time()
+    out = {"ok": False, "duration": _audio_duration(path)}
+    try:
+        with _asr_lock:
+            res = _funasr_model().generate(input=path, batch_size_s=300, hotword="")
+        text = "".join(str(r.get("text", "")) for r in res).strip()
+        if text:
+            out.update({"ok": True, "engine": "funasr/paraformer-zh", "text": text,
+                        "elapsed_s": round(time.time() - t0, 1)})
+            return out
+        out["error"] = "funasr returned an empty transcript"
+    except Exception as e:
+        out["error"] = f"funasr: {type(e).__name__}: {e}"
+
+    worker = next((b / "bsai_asr_worker.py" for b in (INSTALL_DIR, INSTALL_DIR.parent)
+                   if (b / "bsai_asr_worker.py").is_file()), None)
+    if worker:
+        try:
+            env = dict(os.environ, PYTHONIOENCODING="utf-8",
+                       MODELSCOPE_CACHE=os.environ.get("MODELSCOPE_CACHE", ASR_MODELSCOPE_CACHE))
+            r = subprocess.run([PYTHON_EXE, str(worker), str(path), "--engine", "whisper"],
+                               capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=1800, env=env)
+            line = (r.stdout or "").strip().splitlines()
+            j = json.loads(line[-1]) if line else {}
+            if j.get("ok"):
+                j["elapsed_s"] = round(time.time() - t0, 1)
+                return j
+            out["error"] += f" | whisper: {j.get('error') or (r.stderr or '')[-300:]}"
+        except Exception as e:
+            out["error"] += f" | whisper worker: {type(e).__name__}: {e}"
+    out["elapsed_s"] = round(time.time() - t0, 1)
+    return out
+
+
 def _find_flint_model():
     """在 models/LLM/flint/ 下寻找 Flint GGUF（优先 Q3_K_XL）。"""
     try:
@@ -683,6 +797,7 @@ def start_strata(model_name):
         if _want_vision and not shutil.which("ffmpeg"):
             _want_vision = False
         _vision_arg = _vision_env if _want_vision else False
+        _ensure_basalt_ffmpeg_dlls()
         print(f"[BSAI Manager] basalt vision={_vision_arg} (ffmpeg={shutil.which('ffmpeg')})")
         ok, msg = sm.BasaltManager.ensure_running(
             model_label=os.environ.get("BSAI_BASALT_PACK") or None,
@@ -1046,7 +1161,60 @@ class ManagerHandler(http.server.BaseHTTPRequestHandler):
         else:
             self.send_json({"error": "Not found"}, 404)
     
+    def _handle_transcribe(self, parsed):
+        """POST /api/transcribe?name=clip.mp3，请求体就是音频原始字节。
+
+        浏览器不能把本地路径交给服务端，所以直接上传字节；落盘到临时目录、
+        本地 ASR 出文字、删临时文件，返回 {"ok": true, "text": ...}。
+        """
+        import tempfile
+        import uuid
+        from urllib.parse import parse_qs
+        qs = parse_qs(parsed.query)
+        name = (qs.get("name") or ["audio"])[0]
+        ext = os.path.splitext(str(name))[1].lower()
+        if ext not in (".wav", ".mp3", ".m4a", ".flac", ".ogg", ".aac", ".wma", ".webm", ".mp4", ".opus"):
+            ext = ".wav"
+        n = int(self.headers.get("Content-Length") or 0)
+        if n <= 0:
+            self.send_json({"ok": False, "error": "empty body"}, 400)
+            return
+        if n > ASR_MAX_BYTES:
+            self.send_json({"ok": False, "error": f"audio too large: {n} bytes"}, 413)
+            return
+        tmpdir = os.path.join(tempfile.gettempdir(), "bsai-asr")
+        os.makedirs(tmpdir, exist_ok=True)
+        path = os.path.join(tmpdir, uuid.uuid4().hex + ext)
+        try:
+            with open(path, "wb") as f:
+                left = n
+                while left > 0:
+                    chunk = self.rfile.read(min(1 << 20, left))
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    left -= len(chunk)
+            print(f"[BSAI Manager] ASR {name} ({n/1048576:.1f} MB) ...")
+            t = time.time()
+            res = transcribe_audio(path)
+            print(f"[BSAI Manager] ASR -> {res.get('ok')} {round(time.time()-t,1)}s "
+                  f"{res.get('engine') or res.get('error')}")
+            res["name"] = name
+            self.send_json(res)
+        except Exception as e:
+            self.send_json({"ok": False, "error": f"{type(e).__name__}: {e}"}, 500)
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
     def do_POST(self):
+        from urllib.parse import urlparse
+        parsed = urlparse(self.path)
+        if parsed.path == "/api/transcribe":
+            self._handle_transcribe(parsed)
+            return
         if self.path == "/api/switch":
             content_length = int(self.headers.get("Content-Length", 0))
             body = self.rfile.read(content_length)
