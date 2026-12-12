@@ -43,7 +43,8 @@ chat_handlers = ["None", "LLaVA-1.5", "LLaVA-1.6", "Moondream2", "nanoLLaVA", "l
 
 try:
     from llama_cpp.llama_chat_format import MTMDChatHandler
-    chat_handlers += ["DeepSeek-OCR"]
+    # "Qwen4" = 本地直连 qwen4exp（mtmd 投影器），不走 8084；本机 0.3.38 已实测可出图
+    chat_handlers += ["DeepSeek-OCR", "Qwen4"]
     _MTMD = True
 except Exception:
     _MTMD = False
@@ -260,7 +261,7 @@ class LLAMA_CPP_STORAGE:
                     return LFM25VLChatHandler
                 case "Granite-Docling":
                     return GraniteDoclingChatHandler
-                case "DeepSeek-OCR":
+                case "DeepSeek-OCR"|"Qwen4":
                     return MTMDChatHandler
                 case "PaddleOCR-VL-1.5":
                     return PaddleOCRChatHandler
@@ -286,9 +287,10 @@ class LLAMA_CPP_STORAGE:
         
         model_path = os.path.join(folder_paths.models_dir, 'LLM', model)
 
-        # BSAI: Qwen4 走 8084 的 llama-server。本机 llama_cpp 0.3.38 没有 Qwen4/Qwen3VL
-        # chat handler、也没有 mtmd 绑定，本地跑不出图；8084 是 b12977 + --mmproj。
-        if is_qwen4_model(model):
+        # BSAI: Qwen4 默认仍走 8084（b12977 + --mmproj，带 MTP 投机解码，最快）。
+        # 若用户把 chat_handler 选成 "Qwen4"，则走本地 qwen4exp + mtmd 投影器
+        # （llama-cpp-python 0.3.38 的 mtmd 绑定实测可读 Qwen4 mmproj）。
+        if is_qwen4_model(model) and chat_handler != "Qwen4":
             if Qwen4HTTPBackend is None:
                 raise RuntimeError("bsai_qwen4_http 不可用，无法把 Qwen4 转到 8084")
             cls.llm = Qwen4HTTPBackend(model_name=os.path.basename(model))
@@ -333,6 +335,15 @@ class LLAMA_CPP_STORAGE:
 
             try:
                 cls.chat_handler = handler_cls(**kwargs)
+            except TypeError:
+                # 通用 MTMDChatHandler（DeepSeek-OCR / Qwen4）不收 image_min/max_tokens，
+                # 去掉这两个约束再建一次；其余参数（clip/verbose）保持不变。
+                kwargs.pop("image_max_tokens", None)
+                kwargs.pop("image_min_tokens", None)
+                try:
+                    cls.chat_handler = handler_cls(**kwargs)
+                except Exception as e:
+                    raise RuntimeError(f"{e}\nPlease update llama-cpp-python from 'https://github.com/JamePeng/llama-cpp-python/releases'")
             except Exception as e:
                 raise RuntimeError(f"{e}\nPlease update llama-cpp-python from 'https://github.com/JamePeng/llama-cpp-python/releases'")
 
