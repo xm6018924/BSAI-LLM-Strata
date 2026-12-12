@@ -802,3 +802,21 @@ This plugin code is MIT. The bundled [Strata](https://github.com/Niko1221/Strata
 
 ### v1.0.0
 - Initial release — health/start/setup web routes, 3 nodes, OpenAI-compatible proxy.
+
+## DeepSeek V4.1 档（8083）的多模态与慢引擎超时
+
+`strata-dsv41` 支持 `--vision on|off`，视觉塔是 pack 上一级目录的 `mmproj-BF16.gguf`：
+
+- 引擎在 `models\LLM\DeepSeek\mmproj-BF16.gguf` 找塔，而 2.00bpw pack 把它放在 `...\DeepSeek\deepseek-v4.1-flash-IST-DAS-2.00bpw\mmproj-BF16.gguf`。
+  用同盘硬链接即可零占用解决：`mklink /H "...\DeepSeek\mmproj-BF16.gguf" "...\DeepSeek\deepseek-v4.1-flash-IST-DAS-2.00bpw\mmproj-BF16.gguf"`。
+- 视频：该引擎不认 `video_url`（`input_modalities` 只报 `text/image`），前端按抽帧走（25/50/75% 三帧 + 文字标注时间点），实测三帧提问回答正确。
+- 音频：与模型无关，走管理器 `POST /api/transcribe`（FunASR），文本进对话、波形图作为图片附件。
+
+这一档的 2.00bpw 路由专家（14525 个 / 125 GB）跑在内存 CPU 上，速度是硬约束：单图约 1–3 分钟，三帧 5–6 分钟。
+`Strata serve` 默认「引擎静默太久就 kill 引擎」（`the engine said nothing for N s ... the server ended the engine`），
+所以管理器在启动 DeepSeek 档前会幂等抬高 `engine_silence_s=1800`、`engine_ready_s=3600`（只升不降，0=永不结束不采用）。
+前端对慢引擎把 `max_tokens` 压到 640，并在多帧时弹出「约 X–Y 分钟」的提示。
+
+实测（RTX 5090 Laptop 24 GB / 128 GB RAM，2.00bpw）：
+单图首答 231 s、热态 73–175 s（"a red circle and a blue square"）；三帧红红绿 371 s（"solid red → solid green in the third"）；
+ASR 纯音乐 2.3 s 返回 `no speech detected`。

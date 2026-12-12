@@ -948,6 +948,21 @@ async function send(autoText, searchDepth = 0) {
   body.max_tokens = +settings.max || 16384;  // Max output length for all models
   // 引擎从不截断：prompt + max_tokens 超过上下文就整单拒绝。这里先按上下文留足余量。
   if (caps.ctx) body.max_tokens = Math.max(256, Math.min(body.max_tokens, caps.ctx - Math.min(4096, Math.round(caps.ctx * 0.25))));
+  // 慢引擎（DeepSeek 2bpw：路由专家在内存里跑，一张图 1-3 分钟，三帧 5-10 分钟）。
+  // 回答压到 640 tokens（长回答纯属白等），多帧时先讲清要等多久，免得用户以为死机。
+  const slowEngine = /deepseek/i.test(String(caps.model || health.model || ""));
+  if (slowEngine) {
+    body.max_tokens = Math.min(body.max_tokens, 640);
+    let pics = 0;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].role === "user") { pics = (messages[i].images || []).length; break; }
+    }
+    if (pics > 1) {
+      toast("info", "Slow engine",
+            `${pics} frames on this engine take roughly ${pics * 2}-${pics * 3} minutes (the experts run from RAM). `
+            + "Keep the page open: the server now waits up to 30 minutes before giving up.", 9000);
+    }
+  }
   if (projectionLoaded()) body.experimental_speed_projection = !!settings.esp;
   if (settings.mcp !== false && mcpInfo.tools > 0) body.strata_mcp = true;   // this server may run MCP tools for it
 

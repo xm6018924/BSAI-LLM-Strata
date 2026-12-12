@@ -207,6 +207,29 @@ def transcribe_audio(path):
     return out
 
 
+def _ensure_slow_engine_timeouts(json_file):
+    """DeepSeek 2bpw 的专家跑在 RAM 里：一张图 1-3 分钟，三帧视频 5 分钟起步。
+
+    Strata serve 默认一批静默几秒到几分钟就判「the engine said nothing ... the server
+    ended the engine」，图片稍多就白跑。这里把静默上限抬到 30 分钟、首字等待抬到 1 小时；
+    只往上抬，不覆盖用户已经设得更大的值。0（=永远等）不采用，卡死时还得能收尸。
+    """
+    try:
+        cfg = json.loads(json_file.read_text(encoding="utf-8-sig"))
+    except Exception as e:
+        print(f"[BSAI Manager] 慢引擎超时配置跳过: {e}")
+        return
+    changed = False
+    for key, floor in (("engine_silence_s", 1800), ("engine_ready_s", 3600)):
+        cur = cfg.get(key)
+        if not isinstance(cur, (int, float)) or cur < floor:
+            cfg[key] = floor
+            changed = True
+    if changed:
+        json_file.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+        print("[BSAI Manager] 慢引擎超时已放宽: engine_silence_s=1800, engine_ready_s=3600")
+
+
 def _find_flint_model():
     """在 models/LLM/flint/ 下寻找 Flint GGUF（优先 Q3_K_XL）。"""
     try:
@@ -870,6 +893,7 @@ def start_strata(model_name):
 
             json_file = INSTALL_DIR / MODELS[model_name]["json"]
             _ensure_setup_json(model_name, json_file)
+            _ensure_slow_engine_timeouts(json_file)
 
             # 启动前先释放端口: 杀掉上一实例/孤儿进程(可能不是本管理器启动的), 否则 server.py 报 port already in use
             free_port(DEEPSEEK_PORT)
