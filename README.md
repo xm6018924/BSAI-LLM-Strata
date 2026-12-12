@@ -491,6 +491,22 @@ Console output looks like:
 
 ---
 
+## Launchers & Portability / 启动器与可移植性
+
+启动器一律以 `%~dp0` 为锚点，不认识盘符：`BSAI_Strata服务.bat`、`BSAI_Qwen4-Strata服务.bat`、`BSAI_Basalt服务.bat`、`BSAI_DeepSeek服务.bat`、`BSAI-Python…-8181/8182/8183.bat`、`_run8181_debug.bat`、`BSAI-models链接一键修复.bat` 都是「本目录 + 相对子路径」。所以整包搬到 `D:\`、改目录名、复制给另一台机器都不影响启动逻辑。
+
+版本号相关有三处已经做成动态解析，不需要跟着改脚本：
+
+- 运行时目录：先认 `BSAI-LLM-Strata\Strata\`，没有就按修改时间取最新的 `Strata-<ver>\`（该目录里得有 `bsai_model_manager.py`）。
+- Control 选择：`strata_manager.StrataQ4Manager.find_control()` 扫描所有带 `serve/server.py` 的目录，挑认得 q4s 的那些，再**按版本号取最高**（以前是 `sorted()` 字典序，`Strata` 会排在 `Strata-0.1.78` 前面而抢位）。
+- q4_lite 引擎：`find_engine()` 用 `os.walk` 找任意深度的 `strata-q4-lite.exe`，按同目录 `engine-component.json` 的版本号取最高。
+
+真正跟盘符绑定的只有模型层：`ComfyUI\models\*` 是 124 个指向 `G:\BSAI-ComfyUI-intel-XPU-GPU-NPU-aki\ComfyUI\models\...` 的 junction（绝对路径），`models\LLM` 也是 junction。**换盘或换库路径后必须重跑一次 `BSAI-models链接一键修复.bat`**，否则 ComfyUI 能起来但看不到模型。脚本解析顺序是 `BSAI_MODELS_LIB` → `BSAI-Models-LibRoot.txt` → 默认 `G:\…\models` → 全盘扫描；扫描会跳过包内自己的 `models`，避免把 junction 指向自身。`strata-q4-run-8086.json` 里的绝对路径每次切换都会重建，属于自愈项。
+
+嵌入 Python 也搬得动：`python\python313._pth` 里只有 `../ComfyUI`、`python313.zip`、`.` 三个相对项，`site-packages` 下没有写绝对路径的 `.pth`。
+
+---
+
 ## Quick Start / 快速开始
 
 After installation, you don't need to manually start Strata anymore. Just select "BSAI Strata" as the backend in any BSAI node, and it will handle the rest.

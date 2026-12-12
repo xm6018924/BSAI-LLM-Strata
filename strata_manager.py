@@ -8,6 +8,7 @@ Exposes:
   - Web routes: /bsai/strata/health, /bsai/strata/config
 """
 import os
+import re
 import sys
 import json
 import time
@@ -3269,7 +3270,7 @@ class StrataQ4Manager:
                 p = os.path.join(d, sub)
                 if os.path.isfile(os.path.join(p, "serve", "server.py")):
                     cands.append(p)
-        good, any_ok = None, None
+        good, any_ok = [], None
         for d in cands:
             srv = os.path.join(d, "serve", "server.py")
             if not os.path.isfile(srv):
@@ -3281,9 +3282,16 @@ class StrataQ4Manager:
             except OSError:
                 continue
             if "q4s_engine" in head or "qwen4_kind" in head:
-                good = d
-                break
-        cls._control = good or any_ok
+                good.append(d)
+        # 多个 Control 都能跑 q4s 时按版本号取最高，别被 sorted() 的字典序把旧版顶上来
+        # （Strata 排在 Strata-0.1.78 前面这条老 bug）。
+        if good:
+            def _vkey(p):
+                m = re.search(r"(\d+)\.(\d+)\.(\d+)", os.path.basename(p.rstrip("\\/")))
+                return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
+            cls._control = max(good, key=_vkey)
+        else:
+            cls._control = any_ok
         return cls._control
 
     @classmethod
