@@ -520,6 +520,8 @@ After installation, you don't need to manually start Strata anymore. Just select
 
 Native video needs FFmpeg **shared libraries** (`avformat-63.dll`, `avcodec-63.dll`, `avutil-61.dll`, `swresample-7.dll`, `swscale-10.dll`) beside `basalt.exe`. The manager copies them from any older `engines/basalt-*/bin` at startup; without them the engine answers `this server cannot read video: no FFmpeg libraries found`.
 
+**Context budget for video.** A video is read as image tokens, so an 8192-token context cannot hold any clip: the engine's own video budget is 8192 image tokens, leaving nothing to answer, and the request is refused with `request exceeds the context window: prompt (N tokens) leaves no room to answer in the context (M)`. Basalt therefore starts at **16384** tokens (`BSAI_BASALT_CTX`, auto-halved if the KV pool does not fit), the config caps one video at 55 % of that (`engine.video-max-tokens`), and the page sizes `max_frames` from the context (≈ `ctx×0.25/140`, 4–64 frames). If a request is still refused, `send()` in `app.js` halves the frames and shortens the answer once more before giving up (`fitToContext`).
+
 Audio ASR runs on CPU with FunASR `paraformer-zh` + `fsmn-vad` + `ct-punc` (`bsai_asr_worker.py`), model cache on `G:\BSAI\ModelCache\modelscope` (`BSAI_MODELSCOPE_CACHE`). First call loads the model (~25 s), then ~0.4 s for a 8 s clip; if FunASR fails the manager falls back to `whisper/large-v3-turbo`. Music and ambience are described from the waveform by the vision model — no engine here "listens" to raw audio.
 
 **中文**：工作台现在按"当前引擎真正能吃的能力"投递附件：每次挂附件都会重新读 `GET /v1/models` 的 `input_modalities` 和 `GET /health`，切模型后不会再卡在"纯文本模型"的旧状态。
@@ -531,6 +533,8 @@ Audio ASR runs on CPU with FunASR `paraformer-zh` + `fsmn-vad` + `ct-punc` (`bsa
 | 音频 | **本地 ASR** 把语音转成文字（`POST 127.0.0.1:8081/api/transcribe`），波形图一并给模型看音色/情绪 | 同上——所有 Basalt 包都没有 audio 输入模态 |
 
 原生视频要求 `basalt.exe` 同级目录有 FFmpeg 共享库（`avformat-63.dll`、`avcodec-63.dll`、`avutil-61.dll`、`swresample-7.dll`、`swscale-10.dll`）。管理器启动时会从其它 `engines/basalt-*/bin` 自动补齐；缺库时引擎会回 `this server cannot read video: no FFmpeg libraries found`。
+
+**视频的上下文预算**：视频按 image token 计费，8192 上下文装不下任何片段——引擎默认视频预算就是 8192 image token，一帧都不剩给回答，服务端直接拒绝：`request exceeds the context window: prompt (N tokens) leaves no room to answer in the context (M)`。所以 Basalt 现在默认以 **16384** 启动（`BSAI_BASALT_CTX`，KV 池不够会自动减半），配置里把单条视频封顶在 55% 上下文（`engine.video-max-tokens`），页面按上下文算 `max_frames`（≈ `ctx×0.25/140`，4–64 帧）。万一还是超，`app.js` 的 `fitToContext()` 会把帧数减半、回答长度再压一档后重试，不会只丢一行红字给用户。
 
 音频转写走 CPU 上的 FunASR `paraformer-zh` + `fsmn-vad` + `ct-punc`（`bsai_asr_worker.py`），模型缓存固定在 `G:\BSAI\ModelCache\modelscope`（`BSAI_MODELSCOPE_CACHE`）。首次调用约 25 s 加载模型，之后 8 s 音频约 0.4 s；FunASR 失败时回退 `whisper/large-v3-turbo`。音乐/环境声只能靠波形图由视觉模型描述，任何引擎都不会"直接听"原始音频。
 
@@ -666,12 +670,14 @@ Make sure the `engine/` folder exists in your model directory (`models/LLM/Qwen3
 - `this server cannot read video: no FFmpeg libraries found` — the engine lacks the FFmpeg **DLLs** (an `ffmpeg.exe` on PATH is not enough). Copy `avformat-63.dll`, `avcodec-63.dll`, `avutil-61.dll`, `swresample-7.dll`, `swscale-10.dll` next to `basalt.exe`, then restart Basalt. The manager does this automatically from another `engines/basalt-*/bin` if one still has them.
 - The page says "text only" but `/health` returns `"images": true` — the page was loaded before the vision engine came up. Reload it; capabilities are re-read on every attachment now.
 - `/v1/models` shows only `["text","image"]` — the engine was started without video (missing FFmpeg DLLs at launch). Restart the engine after fixing the DLLs.
+- `request exceeds the context window: prompt (9767 tokens) leaves no room to answer in the context (8192)` — the engine is running with too small a context for video. Start Basalt with `BSAI_BASALT_CTX=16384` (the default now) and keep `engine.video-max-tokens` below 60 % of it; the page already sizes `max_frames` and halves them on retry.
 
 ### Basalt 拒收图片或视频
 
 - 报 `no FFmpeg libraries found`：缺的是 FFmpeg **动态库**，PATH 里有 `ffmpeg.exe` 不算。把 `avformat-63.dll`、`avcodec-63.dll`、`avutil-61.dll`、`swresample-7.dll`、`swscale-10.dll` 放到 `basalt.exe` 同级再重启引擎；管理器启动时也会自动从其它 `engines/basalt-*/bin` 补齐。
 - 页面提示"纯文本模型"但 `/health` 已是 `"images": true`：页面在引擎就绪前就加载了，刷新即可；现在每次挂附件都会重读能力。
 - `/v1/models` 只有 `["text","image"]`：启动时缺 FFmpeg 库，补库后重启引擎。
+- 报 `request exceeds the context window: prompt (9767 tokens) leaves no room to answer in the context (8192)`：引擎上下文对视频太小。用 `BSAI_BASALT_CTX=16384` 启动（现在是默认值），并让 `engine.video-max-tokens` 不超过上下文的 60%；页面已会自动算 `max_frames`，超限时减半重试。
 
 ### ComfyUI window closes automatically after starting / ComfyUI 窗口启动后自动关闭
 

@@ -4213,9 +4213,11 @@ BASALT_BASE_URL = f"http://{BASALT_HOST}:{BASALT_PORT}/v1"
 BASALT_ENGINE_URL = f"http://{BASALT_HOST}:{BASALT_ENGINE_PORT}/v1"
 BASALT_LLM_DIR = os.path.join(folder_paths.models_dir, "LLM")
 BASALT_ENGINE_ENV = "BSAI_BASALT_ENGINE"
-# 27B 官方默认 8192；24 GB 卡上 16384 上下文的 KV 池（835 MiB）装不下整段会话
-# （需 938 MiB）会直接拒载。实测 8192 双槽可起，图片 / 视频通道均通过。
-BASALT_DEFAULT_CTX = 8192
+# 8192 装不下一段视频反推：引擎的默认视频预算就是 8192 image tokens，
+# 光帧就吃满整个上下文，服务端会直接回 "prompt (9767 tokens) leaves no room to answer"。
+# 默认抬到 16384（KV 池不够会自动减半重试，见 ensure_running 的 _kv_ceiling 逻辑），
+# 并用 BSAI_BASALT_CTX 覆盖。
+BASALT_DEFAULT_CTX = int(os.environ.get("BSAI_BASALT_CTX", "16384") or 16384)
 BASALT_MAX_CTX = 262144
 BASALT_DEFAULT_ALIAS = "basalt-local"
 
@@ -4600,6 +4602,10 @@ class BasaltManager:
                 # 单 slot 只需一半，配合 ctx 自适应基本不会起不来。
                 "max-running": max(1, int(max_running or 1)),
                 "fit-max-tokens": True,
+                # 视频预算：引擎默认给 8192 image tokens，正好等于原来的 8192 上下文，
+                # 一帧视频就把回复空间挤没了。按上下文的 55% 封顶，剩下的留给提示词和回答。
+                # 放在 engine 级而不是模型条目里：不支持视频的包会被引擎自动忽略，不会拒载。
+                "video-max-tokens": max(1024, min(262144, int(int(ctx) * 0.55))),
             },
             "server": {"host": BASALT_HOST, "port": int(BASALT_ENGINE_PORT)},
         }

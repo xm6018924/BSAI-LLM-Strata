@@ -101,7 +101,7 @@ let health = {model: "strata", images: false, max_context: 0};
 // 引擎的真实能力：/health 的 images 随"模型 + 视觉开关"变化，/v1/models 的
 // architecture.input_modalities 才说明这一档到底吃不吃 image / video。
 // 只在页面加载时取一次、切模型后不刷新，正是 Basalt 明明是视觉模型却被当纯文本的根源。
-let caps = {images: false, video: false, model: "", at: 0};
+let caps = {images: false, video: false, model: "", ctx: 0, at: 0};
 async function refreshCaps(force = false) {
   if (!force && Date.now() - caps.at < 8000) return caps;
   let ok = false;
@@ -127,13 +127,23 @@ async function refreshCaps(force = false) {
     caps.model = first.id || health.model || caps.model;
     caps.images = health.images === true || mods.includes("image");
     caps.video = mods.includes("video");
+    // 上下文长度：决定视频帧预算和 max_tokens 上限（引擎从不截断，超出就整单拒绝）
+    caps.ctx = +(first.context_length || (first.architecture && first.architecture.context_length) ||
+                 health.max_context || caps.ctx) || 0;
     ok = true;
   } catch (e) {
     caps.images = health.images === true;
     caps.video = false;
+    if (!caps.ctx) caps.ctx = +health.max_context || 0;
   }
   if (ok) { caps.at = Date.now(); paintCaps(); }
   return caps;
+}
+// 视频帧预算：帧数越多 token 越多；引擎一侧还有 video-max-tokens 兜底，
+// 这里先按上下文的四分之一留出余量（约 1 帧 ≈ 140 tokens）。
+function videoFrameBudget(ctx) {
+  const budget = (ctx > 0 ? ctx * 0.25 : 2048) / 140;   // 粗略：帧 → token
+  return Math.max(4, Math.min(64, Math.floor(budget)));
 }
 function paintCaps() {
   const name = caps.model || health.model;
@@ -808,7 +818,7 @@ If the user needs the latest news, the newest technology, or anything from the p
   for (const m of messages) {
     if (m.role === "user") {
       const imgs = caps.images ? (m.images || []).filter((i) => i.url) : [];
-      const vids = caps.video ? (m.videos || []).map((v) => v.dataUrl).filter(Boolean) : [];
+      const vids = caps.video ? (m.videos || []).filter((v) => v.dataUrl) : [];
       let text = userText(m);
       // 纯文本引擎上挂过图：告诉模型"图没送到你这里"，免得它张口就说用户没上传
       if (!caps.images && (m.images || []).length) {
@@ -816,8 +826,13 @@ If the user needs the latest news, the newest technology, or anything from the p
           + `Do not claim the user sent no image; say plainly that you cannot see them unless a vision model is loaded.]`;
       }
       const parts = [{type: "text", text}];
-      // Basalt 原生视频：引擎自己用 FFmpeg 以 2 fps 采样（4–768 帧），比浏览器抓 3 帧强得多
-      for (const u of vids) parts.push({type: "video_url", video_url: {url: u}});
+      // Basalt 原生视频：引擎自己用 FFmpeg 采样（默认 2 fps，4–768 帧），比浏览器抓 3 帧强得多。
+      // max_frames 由时长和上下文预算算出来：8192 上下文的引擎一帧视频就会把回复空间吃光。
+      for (const v of vids) {
+        const part = {type: "video_url", video_url: {url: v.dataUrl}};
+        if (v.maxFrames) part.max_frames = v.maxFrames;
+        parts.push(part);
+      }
       for (const i of imgs) parts.push({type: "image_url", image_url: {url: i.url}});
       out.push({role: "user", content: parts.length > 1 ? parts : text});
     } else if (!(busy && busy.msg === m)) {            // the answer being asked for now is not history yet
@@ -851,6 +866,34 @@ function assistantMessages(m) {
   const rest = m.text.slice(pos).trim();
   if (rest) out.push({role: "assistant", content: rest});
   return out;
+}
+
+// 引擎报 "prompt (N tokens) leaves no room to answer in the context (M)" 时，
+// 先砍视频帧（每帧上百 token），帧到底了再压回答长度；返回 false 表示没得救了。
+// 引擎从不截断请求，所以超上下文只能由这里主动瘦身，不然用户就只看到一行红字。
+function fitToContext(body, m, errText) {
+  const hit = /context window[^(]*\((\d+)\s*tokens\)[^(]*\((\d+)\)/i.exec(errText || "");
+  const promptTok = hit ? +hit[1] : 0, ctxTok = hit ? +hit[2] : 0;
+  if (ctxTok > 0) { caps.ctx = ctxTok; health.max_context = ctxTok; }
+  let videos = 0, frames = 0;
+  for (const msg of body.messages) {
+    if (msg.role !== "user" || !Array.isArray(msg.content)) continue;
+    for (const p of msg.content) {
+      if (p.type !== "video_url") continue;
+      p.max_frames = Math.max(4, Math.floor((p.max_frames || 64) / 2));
+      frames = p.max_frames;
+      videos++;
+    }
+  }
+  m.text = ""; m.reasoning = ""; m.thinkSecs = null;
+  if (videos && frames > 4) {
+    body.max_tokens = Math.max(512, Math.min(body.max_tokens, Math.floor((caps.ctx || 8192) * 0.45)));
+    m.meta = `${frames} video frames`;
+    return true;
+  }
+  const room = ctxTok && promptTok ? ctxTok - promptTok - 128 : 0;
+  if (room >= 512) { body.max_tokens = room; m.meta = `answer capped at ${room} tokens`; return true; }
+  return false;
 }
 
 function setBusy(on) {
@@ -903,11 +946,14 @@ async function send(autoText, searchDepth = 0) {
   }
   if (settings.seed) body.seed = +settings.seed;
   body.max_tokens = +settings.max || 16384;  // Max output length for all models
+  // 引擎从不截断：prompt + max_tokens 超过上下文就整单拒绝。这里先按上下文留足余量。
+  if (caps.ctx) body.max_tokens = Math.max(256, Math.min(body.max_tokens, caps.ctx - Math.min(4096, Math.round(caps.ctx * 0.25))));
   if (projectionLoaded()) body.experimental_speed_projection = !!settings.esp;
   if (settings.mcp !== false && mcpInfo.tools > 0) body.strata_mcp = true;   // this server may run MCP tools for it
 
   let firstAt = null, thinkStart = null, usage = null, frame = 0;
   const paint = () => { frame = 0; updateAssistant(el, m, true); scrollDown(true); };
+  for (let attempt = 0; ; attempt++) {
   try {
     const r = await fetch("v1/chat/completions", {method: "POST", headers: headers(true), body: JSON.stringify(body),
                                                    signal: controller.signal});
@@ -952,9 +998,18 @@ async function send(autoText, searchDepth = 0) {
         if (!frame) frame = requestAnimationFrame(paint);
       }
     }
+    break;                       // the turn streamed to its end
   } catch (e) {
-    if (e.name === "AbortError") m.stopped = true;
-    else { m.error = e.message || String(e); toast("error", "The request failed", m.error, 6000); }
+    if (e.name === "AbortError") { m.stopped = true; break; }
+    // 上下文放不下：先砍视频帧，再压回答长度，最多重试两轮（引擎不截断，只能我们自己瘦身）
+    if (attempt < 2 && /context window/i.test(e.message || "") && fitToContext(body, m, e.message)) {
+      toast("info", "Refitting the request", `${m.meta || ""}Retrying with fewer video frames / shorter answer.`);
+      continue;
+    }
+    m.error = e.message || String(e);
+    toast("error", "The request failed", m.error, 6000);
+    break;
+  }
   }
   if (thinkStart && m.thinkSecs == null) m.thinkSecs = (performance.now() - thinkStart) / 1000;
   const n = usage ? usage.completion_tokens : null;
@@ -1097,7 +1152,18 @@ function addFiles(files) {
       attachments.push(vatt);
       renderAttachments();
       if (caps.video && f.size <= 160e6) {
-        toast("info", "Loading video", `${f.name}: native video input (engine samples 2 fps, up to 768 frames)...`);
+        toast("info", "Loading video", `${f.name}: native video input (engine samples the frames itself)...`);
+        // 时长决定帧数；上下文小的时候必须限量，否则 8K 上下文一发视频就"没地方回答"
+        const probe = document.createElement("video");
+        probe.preload = "metadata";
+        probe.onloadedmetadata = () => {
+          const cap = videoFrameBudget(caps.ctx);
+          const want = Math.ceil((probe.duration || 0) * 2);       // 引擎默认 2 fps
+          vatt.maxFrames = Math.max(4, Math.min(64, cap, want || cap));
+          renderAttachments();
+        };
+        probe.onerror = () => { vatt.maxFrames = videoFrameBudget(caps.ctx); };
+        probe.src = vatt.url;
         const rd = new FileReader();
         rd.onload = () => {
           vatt.dataUrl = rd.result;
@@ -1106,7 +1172,7 @@ function addFiles(files) {
           $("input").value = VIDEO_REVERSE_PROMPT;
           autosize();
           $("input").focus();
-          toast("ok", "Video ready", `${f.name} goes to the model as native video (2 fps sampling).`);
+          toast("ok", "Video ready", `${f.name} goes to the model as native video (${vatt.maxFrames || "auto"} frames).`);
         };
         rd.onerror = () => {
           toast("warn", "Video read failed", `Could not read ${f.name}`);

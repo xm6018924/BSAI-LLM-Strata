@@ -799,9 +799,17 @@ def start_strata(model_name):
         _vision_arg = _vision_env if _want_vision else False
         _ensure_basalt_ffmpeg_dlls()
         print(f"[BSAI Manager] basalt vision={_vision_arg} (ffmpeg={shutil.which('ffmpeg')})")
+        # 上下文：8192 装不下任何一段视频（引擎默认视频预算就是 8192 image tokens），
+        # 用户发视频会直接撞 "leaves no room to answer"。默认 16384，可用 BSAI_BASALT_CTX 调；
+        # KV 池不够时 BasaltManager 会自动减半重试并把上限记进 _kv_ceiling。
+        try:
+            _ctx = int(os.environ.get("BSAI_BASALT_CTX", "16384") or 16384)
+        except ValueError:
+            _ctx = 16384
+        print(f"[BSAI Manager] basalt ctx={_ctx}")
         ok, msg = sm.BasaltManager.ensure_running(
             model_label=os.environ.get("BSAI_BASALT_PACK") or None,
-            ctx=8192, kv="Auto", wait_timeout=1800, vision=_vision_arg)
+            ctx=_ctx, kv="Auto", wait_timeout=1800, vision=_vision_arg)
         print(f"[BSAI Manager] basalt -> {ok} / {msg}")
         if not ok:
             raise RuntimeError(f"basalt 启动失败: {msg}")
