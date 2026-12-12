@@ -575,6 +575,102 @@ def _wait_free_ram(target_mib=6144, timeout=30):
     return False
 
 
+def _free_vram_mib():
+    """当前 GPU 空闲显存（MiB）；nvidia-smi 不可用时返回 -1。"""
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=memory.used,memory.total",
+                              "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=10).stdout.strip()
+        used, total = [int(x) for x in out.splitlines()[0].split(",")]
+        return total - used
+    except Exception:
+        return -1
+
+
+def _wait_free_vram(target_mib=7000, timeout=90):
+    """轮询等显存真正回收：引擎退出后 WDDM 要几十秒才把显存还给系统。"""
+    deadline = time.time() + timeout
+    best = -1
+    while time.time() < deadline:
+        free = _free_vram_mib()
+        if free > best:
+            best = free
+        if free >= target_mib or free < 0:
+            return True
+        time.sleep(2)
+    print(f"[BSAI Manager] 显存回收等待超时：仍只剩 {best} MiB 空闲")
+    return False
+
+
+# 每个档固定的端口。切换时按端口清，管理器重启丢了进程句柄也能清干净。
+_ENGINE_PORTS = {
+    "strata": (STRATA_PORT,),
+    "flint": (FLINT_PORT,),
+    "deepseek": (DEEPSEEK_PORT,),
+    "qwen4": (QWEN4_PORT,),
+    "qwen4s": (QWEN4S_PORT,),
+    "basalt": (BASALT_PORT, BASALT_PORT + 1),   # 8087 工作台代理 + 8088 引擎
+}
+# 目标引擎自己的镜像名：兜底清理时不能把马上要启动/正在启动的自家引擎一起清掉。
+_TARGET_ENGINE_EXES = {
+    "strata": ("strata.exe", "strata-vision.exe"),
+    "flint": ("llama-server.exe",),
+    "deepseek": ("strata-dsv41.exe", "strata-vision.exe"),
+    "qwen4": ("llama-server.exe",),
+    "qwen4s": ("strata-q4-lite.exe", "strata-vision.exe"),
+    "basalt": ("basalt.exe", "basalt-vision.exe"),
+}
+
+
+def _unload_other_models(target):
+    """切换前先卸载旧模型的驻留：同一时刻只允许一个引擎占显存/内存。
+
+    三步按顺序做，缺一不可：
+    1. 有进程句柄的直接 taskkill /t（连同子进程）；
+    2. 没有句柄的按固定端口清（覆盖管理器重启后的孤儿）；
+    3. 镜像级兜底 clear_orphan_engines（排除目标档自家镜像），再等显存回到可用水位。
+    Basalt 的 19.7 GB 权重还要靠 RAM，所以切 Basalt 时额外等可用内存。
+    """
+    if target not in MODELS:
+        return
+    for attr, tier in (("strata_process", "strata"), ("flint_process", "flint"),
+                       ("deepseek_process", "deepseek")):
+        if tier == target:
+            continue
+        proc = globals().get(attr)
+        if not proc:
+            continue
+        try:
+            subprocess.run(["taskkill", "/f", "/t", "/pid", str(proc.pid)],
+                           capture_output=True, timeout=20)
+            print(f"[BSAI Manager] 切换前卸载旧模型: {tier} (pid {proc.pid})")
+        except Exception:
+            pass
+        globals()[attr] = None
+
+    for tier, ports in _ENGINE_PORTS.items():
+        if tier == target:
+            continue
+        for port in ports:
+            if _pids_listening_on(port):
+                print(f"[BSAI Manager] 切换前释放 {tier} @{port}")
+            free_port(port, timeout=12)
+
+    try:
+        sm = _import_strata_manager()
+        sm.clear_orphan_engines(wait=False,
+                                exclude_names=_TARGET_ENGINE_EXES.get(target, ()))
+    except Exception as e:
+        print(f"[BSAI Manager] 切换前引擎兜底清理跳过: {e}")
+
+    # 引擎进程退出后显存由 WDDM 异步回收；不等它，新引擎会把 KV/专家缓存算成 0
+    if target == "basalt":
+        _wait_free_ram(6144, timeout=60)
+    else:
+        _wait_free_vram(7000, timeout=90)
+    time.sleep(2)
+
+
 def restore_ui_patches():
     """Strata 引擎目录被更新覆盖后，启动时自动把 BSAI 工作台界面补回来。
 
@@ -601,6 +697,10 @@ def start_strata(model_name):
 
     if model_name not in MODELS:
         raise ValueError(f"Unknown model: {model_name}")
+
+    # 切换前先卸载旧模型驻留（句柄杀 -> 端口清 -> 镜像兜底 -> 等显存/内存回收），
+    # 只留下目标档；否则旧引擎攥着 16~24 GB 显存，新档要么起不来要么被算成 0 专家缓存。
+    _unload_other_models(model_name)
 
     # --- Flint 40B：独立 llama.cpp 引擎，端口 8082，不影响 8080 上的 Strata ---
     if model_name == "flint":
