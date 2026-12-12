@@ -539,6 +539,10 @@ Audio ASR runs on CPU with FunASR `paraformer-zh` + `fsmn-vad` + `ct-punc` (`bsa
 
 音频转写走 CPU 上的 FunASR `paraformer-zh` + `fsmn-vad` + `ct-punc`（`bsai_asr_worker.py`），模型缓存固定在 `G:\BSAI\ModelCache\modelscope`（`BSAI_MODELSCOPE_CACHE`）。首次调用约 25 s 加载模型，之后 8 s 音频约 0.4 s；FunASR 失败时回退 `whisper/large-v3-turbo`。音乐/环境声只能靠波形图由视觉模型描述，任何引擎都不会"直接听"原始音频。
 
+**纯音乐不再白等 whisper**：VAD 一帧人声都框不到的音频（纯音乐、音效、伴奏）现在直接返回 `ok:true, text:""` + `note:"no speech detected"`，页面把它标成"纯音乐/音效，按波形分析"，不会再为一段 BGM 跑一次 40 s 的 whisper。
+
+**Qwen4 Strata 档（8086）的视觉上报**：q4_lite 引擎自己吃 `--vision Qwen4-35B-A3B-Vision.strata`（能识图），但 Strata 服务层的 `/health`、`/v1/models` 只按配置里的侧车编码器判断，于是长期报 `"images": false`，页面据此把图片和波形图拦在浏览器里。管理器启动时会给 `serve/server.py` 打一个幂等补丁（`svc.native_vision` 由 run config 的 `--vision` 参数置位，`has_vision()` / `input_modalities` / `/health` 都认它），升级覆盖后自动重打；补丁同时覆盖 `Strata-0.1.78` 这类版本目录，不只 `Strata/`。该档不支持 `video_url`（发过去会被静默丢弃，`prompt_tokens` 只剩几十），所以视频照旧走浏览器抽关键帧当图片，协议里也不会谎报 `video`。
+
 ---
 
 ## Integration with BSAI Ecosystem / 与 BSAI 全家桶的联动

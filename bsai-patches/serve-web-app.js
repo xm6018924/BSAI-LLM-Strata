@@ -1237,6 +1237,11 @@ function addFiles(files) {
         if (j && j.ok && j.text) {
           aatt.text = `[Audio: ${f.name}; 本地语音转写（${j.engine}）]\n${j.text}`;
           toast("ok", "Transcript ready", `${j.text.slice(0, 60)}${j.text.length > 60 ? "..." : ""}`, 6000);
+        } else if (j && j.ok) {
+          // VAD 框不到人声 = 纯音乐/纯音效，波形图仍然交给视觉模型看结构
+          aatt.text = `[Audio: ${f.name}; 本地 ASR 未检出人声（纯音乐/音效），`
+                    + `请依据附带的波形图分析音色、节奏、动态与曲式]`;
+          toast("info", "Instrumental audio", "No speech found - analysing the waveform instead.", 6000);
         } else {
           aatt.text += `\n[本地语音转写失败: ${(j && j.error) || "unknown error"}]`;
           toast("warn", "Transcript failed", (j && j.error) || "The local ASR did not return text.", 6000);

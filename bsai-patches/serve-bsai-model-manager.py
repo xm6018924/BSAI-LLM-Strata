@@ -178,7 +178,11 @@ def transcribe_audio(path):
             out.update({"ok": True, "engine": "funasr/paraformer-zh", "text": text,
                         "elapsed_s": round(time.time() - t0, 1)})
             return out
-        out["error"] = "funasr returned an empty transcript"
+        # VAD 一帧人声都没框到：纯音乐/纯音效。这不是失败，别再去跑 40 s 的 whisper。
+        out.update({"ok": True, "engine": "funasr/paraformer-zh", "text": "",
+                    "note": "no speech detected (instrumental or sound-only audio)",
+                    "elapsed_s": round(time.time() - t0, 1)})
+        return out
     except Exception as e:
         out["error"] = f"funasr: {type(e).__name__}: {e}"
 
@@ -681,14 +685,105 @@ def restore_ui_patches():
     if not patches_dir.is_dir():
         return
     import shutil
+    targets = [INSTALL_DIR] + [p.parent.parent for p in _serve_server_copies()]
     for name, rel in (("serve-web-index.html", Path("serve") / "web" / "index.html"),
                       ("serve-web-app.js", Path("serve") / "web" / "app.js"),
                       ("serve-web-bsai-logo.png", Path("serve") / "web" / "bsai-logo.png")):
         src = patches_dir / name
-        dst = INSTALL_DIR / rel
-        if src.is_file() and (not dst.exists() or dst.stat().st_size != src.stat().st_size):
-            shutil.copy2(src, dst)
-            print(f"[BSAI Manager] UI 补丁已恢复: {name}")
+        if not src.is_file():
+            continue
+        for base in dict.fromkeys(targets):
+            dst = base / rel
+            if not dst.parent.is_dir():
+                continue
+            if not dst.exists() or dst.stat().st_size != src.stat().st_size:
+                shutil.copy2(src, dst)
+                print(f"[BSAI Manager] UI 补丁已恢复: {name} -> {base.name}")
+    _patch_serve_server_modal()
+
+
+# serve/server.py 的能力上报只认 cfg["vision"]（侧车编码器）。q4_lite 是引擎自己吃
+# --vision <Vision.strata>（实测能识图），服务层却始终报 text-only，工作台就把图片
+# 拦在浏览器里，用户看到"这一档没有开视觉通道"。这里给 server.py 打一个幂等补丁：
+# 按 run config 的 --vision 参数置 svc.native_vision，并让 health / models / live /
+# MCP 四处能力上报都认它。引擎升级覆盖 server.py 后，管理器启动时会自动重打。
+_SERVE_MODAL_MARKER = "# BSAI: native vision advertising"
+
+
+def _serve_server_copies():
+    """运行中的 Strata 可能装在 Strata-0.1.78 这类版本目录，不只是 Strata。"""
+    base = INSTALL_DIR.parent
+    seen = set()
+    for cand in [INSTALL_DIR] + sorted(base.glob("Strata*")):
+        if cand.name.endswith("_backup") or cand in seen:
+            continue
+        seen.add(cand)
+        p = cand / "serve" / "server.py"
+        if p.is_file():
+            yield p
+
+
+def _patch_serve_server_modal():
+    for server_py in _serve_server_copies():
+        _patch_one_serve_server(server_py)
+
+
+def _patch_one_serve_server(server_py):
+    try:
+        text = server_py.read_text(encoding="utf-8")
+    except OSError as e:
+        print(f"[BSAI Manager] server.py 能力补丁跳过（读取失败）: {e}")
+        return
+    if _SERVE_MODAL_MARKER in text:
+        return
+    native = "(self.vision is not None or getattr(self, 'native_vision', False))"
+    native_svc = "(svc.vision is not None or getattr(svc, 'native_vision', False))"
+    edits = [
+        ('self.model_arch = None                        # the config\'s family',
+         "self.native_vision = False                   " + _SERVE_MODAL_MARKER + "\n"
+         "        self.model_arch = None                        # the config's family"),
+        ('svc.model_arch = cfg.get("arch") or "qwen4exp"',
+         'svc.model_arch = cfg.get("arch") or "qwen4exp"\n'
+         '        svc.native_vision = any(str(_a) == "--vision" for _a in (cfg.get("args") or []))'
+         '   ' + _SERVE_MODAL_MARKER),
+    ]
+    # 0.1.78 起能力判断收口到 Service.has_vision()；更早的版本各处直接写 self.vision is not None。
+    if "def has_vision(self)" in text:
+        edits.append((
+            '        if self.vision is not None:\n            return True\n        return bool((self.hy4',
+            '        if self.vision is not None or getattr(self, "native_vision", False):   '
+            + _SERVE_MODAL_MARKER + '\n            return True\n        return bool((self.hy4'))
+    else:
+        edits += [
+            ('engine = {"model": self.model, "max_context": self.reported_ctx(), "images": self.vision is not None',
+             'engine = {"model": self.model, "max_context": self.reported_ctx(), "images": ' + native),
+            ('"vision": svc.vision is not None} if r.get("images") else {}',
+             '"vision": ' + native_svc + '} if r.get("images") else {}'),
+            ('results.append(r.get("model_content", r["text"]) if svc.vision is not None else r["text"])',
+             'results.append(r.get("model_content", r["text"]) if ' + native_svc + ' else r["text"])'),
+            ('"images": svc.vision is not None, "api_key": bool(svc.api_key)',
+             '"images": ' + native_svc + ', "api_key": bool(svc.api_key)'),
+            ('"input_modalities": ["text", "image"] if svc.vision is not None else ["text"]',
+             '"input_modalities": ["text", "image"] if ' + native_svc + ' else ["text"]'),
+            ('"modalities": {"vision": svc.vision is not None}',
+             '"modalities": {"vision": ' + native_svc + '}'),
+        ]
+    changed = 0
+    for old, new in edits:
+        if old in text:
+            text = text.replace(old, new, 1)
+            changed += 1
+    if changed < len(edits):
+        print(f"[BSAI Manager] server.py 能力补丁未生效（命中 {changed}/{len(edits)} 处，版式可能已变）")
+        return
+    try:
+        backup = server_py.with_suffix(".py.bak_before_native_vision")
+        if not backup.exists():
+            backup.write_text(server_py.read_text(encoding="utf-8"), encoding="utf-8")
+        server_py.write_text(text, encoding="utf-8")
+        print(f"[BSAI Manager] server.py 已补丁：视觉得分按引擎自带 --vision 上报（{changed} 处）")
+    except OSError as e:
+        print(f"[BSAI Manager] server.py 能力补丁写入失败: {e}")
 
 
 def start_strata(model_name):
