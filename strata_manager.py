@@ -2931,7 +2931,7 @@ class Qwen4Manager:
                     except Exception:
                         tail = []
                     return False, ("The llama-server process exited. Engine log:\n" + "\n".join(tail) +
-                                   "\n(Qwen4 需要 b12977 及以上的 llama.cpp；旧引擎会报 unknown architecture qwen4exp)")
+                                   "\n(Qwen4 requires llama.cpp b12977 or newer; older engines report: unknown architecture qwen4exp)")
             return False, f"timed out waiting for Qwen4 to start ({wait_timeout:.0f}s). See qwen4-startup.log."
 
     @classmethod
@@ -3178,7 +3178,7 @@ class StrataQ4Manager:
                 "tiers": {}, "ple": {}, "mtp": None, "vision": None, "loop": None,
                 "tokenizer": None, "downloading": [], "missing": []}
         if not pack_dir or not os.path.isdir(pack_dir):
-            info["missing"].append("pack 目录不存在")
+            info["missing"].append("pack directory does not exist")
             return info
         for t in QWEN4S_TIERS:
             p = _qwen4s_find_tier_file(pack_dir, t)
@@ -3200,11 +3200,11 @@ class StrataQ4Manager:
             if f.lower().endswith(".qkdownloading"):
                 info["downloading"].append(f)
         if not info["tiers"]:
-            info["missing"].append("三个 .strata 档位都还没有")
+            info["missing"].append("none of the three .strata tiers is present yet")
         if not info["ple"]:
-            info["missing"].append("PLE 表（PLE-Q4.gguf / PLE-Q8_0.gguf）还没有")
+            info["missing"].append("PLE tables (PLE-Q4.gguf / PLE-Q8_0.gguf) are missing")
         if not info["tokenizer"]:
-            info["missing"].append("tokenizer/ 目录缺失")
+            info["missing"].append("tokenizer/ directory is missing")
         return info
 
     @classmethod
@@ -3389,10 +3389,10 @@ class StrataQ4Manager:
         control = cls.find_control()
         engine = cls.find_engine(control)
         if not engine:
-            return None, "找不到 strata-q4-lite.exe（需要 Strata 0.2.26+ 的 q4_lite 组件）"
+            return None, "strata-q4-lite.exe not found (requires the q4_lite component of Strata 0.2.26+)"
         tokenizer = info.get("tokenizer") or cls.find_tokenizer_fallback()
         if not tokenizer:
-            return None, "pack 目录里没有 tokenizer/（Qwen4 的 tokenizer.json 等 4 个文件）"
+            return None, "no tokenizer/ in the pack directory (Qwen4 needs tokenizer.json and its 3 companion files)"
         args = ["--model", info["tiers"][tier],
                 "--ple-gguf", ple_path,
                 "--max-ctx", str(int(ctx)),
@@ -3457,23 +3457,23 @@ class StrataQ4Manager:
                 return True, f"already_running ({chosen})"
 
             if not pack:
-                return False, (f"没找到 Qwen4-35B-A3B 的 .strata 模型。请把 "
-                               f"Compact/Balanced/Ultra.strata + PLE 表放到 "
-                               f"models/LLM/{QWEN4S_DIRNAME}/ 下。")
+                return False, (f"Qwen4-35B-A3B .strata model not found. Please put "
+                               f"Compact/Balanced/Ultra.strata plus the PLE tables under "
+                               f"models/LLM/{QWEN4S_DIRNAME}/.")
             if not chosen:
                 extra = ""
                 if info.get("downloading"):
-                    extra = "（还在下载：" + ", ".join(info["downloading"][:5]) + "）"
-                return False, ("这个 pack 里还没有可用的 .strata 档位" + extra)
+                    extra = " (still downloading: " + ", ".join(info["downloading"][:5]) + ")"
+                return False, ("this pack has no usable .strata tier yet" + extra)
             if not ple_path:
                 extra = ""
                 if info.get("downloading"):
-                    extra = "（还在下载：" + ", ".join(info["downloading"][:5]) + "）"
-                return False, "缺少 PLE 表（PLE-Q4.gguf 或 PLE-Q8_0.gguf）" + extra
+                    extra = " (still downloading: " + ", ".join(info["downloading"][:5]) + ")"
+                return False, "PLE tables (PLE-Q4.gguf or PLE-Q8_0.gguf) are missing" + extra
             control = cls.find_control()
             if not control:
-                return False, ("找不到 Strata Control（需要 0.2.28 的 strata-control 包，"
-                               "serve/server.py 里要认得 q4s）。设 BSAI_QWEN4S_CONTROL 指过去。")
+                return False, ("Strata Control not found (requires the 0.2.28 strata-control package, "
+                               "whose serve/server.py must recognize q4s). Point BSAI_QWEN4S_CONTROL at it.")
             cfg, err = cls.build_config(pack, chosen, ple_path, want_ctx, use_mtp, use_loop, gpu)
             if err:
                 return False, err
@@ -3483,7 +3483,7 @@ class StrataQ4Manager:
                 with open(cfg_path, "w", encoding="utf-8") as fh:
                     json.dump(cfg, fh, ensure_ascii=False, indent=2)
             except OSError as e:
-                return False, f"写 run config 失败: {type(e).__name__}: {e}"
+                return False, f"failed to write the run config: {type(e).__name__}: {e}"
 
             if cls._proc is not None and cls._proc.poll() is None:
                 print(f"[BSAI-LLM-Strata] Qwen4 Strata 切换: {cls._active_key} -> {key}")
@@ -3517,7 +3517,7 @@ class StrataQ4Manager:
                                                  cwd=control, env=env,
                                                  stdout=lf, stderr=subprocess.STDOUT)
             except Exception as e:
-                return False, f"启动 Strata Control 失败: {type(e).__name__}: {e}"
+                return False, f"failed to start Strata Control: {type(e).__name__}: {e}"
 
             cls._active_key = key
             deadline = time.time() + wait_timeout
@@ -3535,10 +3535,10 @@ class StrataQ4Manager:
                             tail += open(lp, encoding="utf-8", errors="replace").read().splitlines()[-12:]
                         except Exception:
                             pass
-                    return False, ("Strata Control 进程退出了。日志尾部：\n" + "\n".join(tail)
-                                   + "\n（常见原因：引擎版本低于 0.1.74 / 显存不够 / pack 或 PLE 还在下载）")
-            return False, (f"等待 Qwen4 Strata 启动超时（{wait_timeout:.0f}s）。"
-                           f"看 strata-q4-startup.log 与 strata-q4-engine.log。")
+                    return False, ("Strata Control exited. Log tail:\n" + "\n".join(tail)
+                                   + "\n(common causes: engine older than 0.1.74 / not enough VRAM / pack or PLE still downloading)")
+            return False, (f"timed out waiting for Qwen4 Strata to start ({wait_timeout:.0f}s). "
+                           f"See strata-q4-startup.log and strata-q4-engine.log.")
 
     @classmethod
     def _stop(cls, timeout=20.0):
@@ -4588,7 +4588,7 @@ class BasaltManager:
     def build_config(cls, pack_path, ctx, kv="Auto", gpu=0, alias=None, vision="off",
                      max_running=1):
         if not pack_path or not os.path.isfile(pack_path):
-            return None, f".basalt 包不存在: {pack_path}"
+            return None, f".basalt package does not exist: {pack_path}"
         fam_alias, fam_kv = cls.family_of(pack_path)
         entry = {"model": pack_path, "alias": alias or fam_alias, "gpu": str(gpu)}
         kv_val = (kv or "Auto")
@@ -4705,13 +4705,13 @@ class BasaltManager:
 
         with cls._lock:
             if not pack and not mock:
-                return False, ("没有找到 .basalt 模型包。Basalt 只吃自有 .basalt 格式（不是 .gguf / .strata），"
-                               "从 https://huggingface.co/jesdga 下对应 -Basalt 仓库，放进 "
-                               "ComfyUI/models/LLM/<任意子目录>/ 即可。")
+                return False, ("No .basalt model package found. Basalt only reads its own .basalt format (not .gguf / .strata); "
+                               "download the matching -Basalt repo from https://huggingface.co/jesdga and put it under "
+                               "ComfyUI/models/LLM/<any subdirectory>/.")
             exe = cls.engine_exe()
             if not exe:
-                return False, ("找不到 basalt 引擎。需要 engines/basalt-<版本>/bin/basalt.exe"
-                               "（或设 BSAI_BASALT_ENGINE 指向解包目录）。")
+                return False, ("basalt engine not found. Expected engines/basalt-<version>/bin/basalt.exe"
+                               "(or set BSAI_BASALT_ENGINE to the unpacked directory).")
             if mock:
                 cfg = {"version": 2,
                        "models": [{"model": "mock.basalt", "alias": "mock"}],
@@ -4727,7 +4727,7 @@ class BasaltManager:
                 with open(cfg_path, "w", encoding="utf-8") as fh:
                     json.dump(cfg, fh, ensure_ascii=False, indent=2)
             except OSError as e:
-                return False, f"写 basalt config 失败: {type(e).__name__}: {e}"
+                return False, f"failed to write the basalt config: {type(e).__name__}: {e}"
 
             if cls._proc is not None and cls._proc.poll() is None:
                 print(f"[BSAI-LLM-Strata] Basalt 切换: {cls._active_key} -> {key}")
@@ -4756,7 +4756,7 @@ class BasaltManager:
                     cls._proc = subprocess.Popen(args, cwd=root, stdout=lf,
                                                  stderr=subprocess.STDOUT)
             except Exception as e:
-                return False, f"启动 basalt 失败: {type(e).__name__}: {e}"
+                return False, f"failed to start basalt: {type(e).__name__}: {e}"
 
             cls._active_key = key
             deadline = time.time() + wait_timeout
@@ -4787,8 +4787,8 @@ class BasaltManager:
                                                   poll_interval=poll_interval,
                                                   model_label=model_label, ctx=new_ctx,
                                                   kv=kv, gpu=gpu, vision=vision, max_running=max_running)
-                    return False, (f"Basalt 的 KV 池连 4096 上下文都装不下（{want_ctx}）。"
-                                   f"请先关掉占显存的节点/渲染，或换更小的 .basalt 包。")
+                    return False, (f"The Basalt KV pool cannot hold even a 4096 context ({want_ctx}). "
+                                   f"Close VRAM-heavy nodes/renders first, or switch to a smaller .basalt pack.")
                 if cls._proc.poll() is not None:
                     try:
                         tail = open(log_path, encoding="utf-8", errors="replace").read().splitlines()[-15:]
@@ -4808,14 +4808,14 @@ class BasaltManager:
                                                   poll_interval=poll_interval,
                                                   model_label=model_label, ctx=new_ctx,
                                                   kv=kv, gpu=gpu, vision=vision, max_running=max_running)
-                    return False, ("basalt 进程退出了。日志尾部：\n" + "\n".join(tail)
-                                   + "\n（常见原因：显卡不是 Blackwell sm_120 / venv 缺依赖 / 包不完整）")
+                    return False, ("basalt process exited. Log tail:\n" + "\n".join(tail)
+                                   + "\n(common causes: GPU is not Blackwell sm_120 / venv missing dependencies / incomplete pack)")
             if not engine_ready:
-                return False, (f"等待 Basalt 启动超时（{wait_timeout:.0f}s），看 basalt-startup.log。")
+                return False, (f"timed out waiting for Basalt to start ({wait_timeout:.0f}s); see basalt-startup.log.")
 
             # 引擎就绪：再把 BSAI 工作台代理挂到 8087 上（浏览器看到的是 BSAI 皮肤）
             if not cls._start_ui_proxy():
-                return False, "basalt 引擎已就绪，但 BSAI 工作台代理没起来（看 basalt-ui.log）"
+                return False, "basalt engine is ready, but the BSAI workbench proxy did not come up (see basalt-ui.log)"
             deadline2 = time.time() + 60
             while time.time() < deadline2:
                 time.sleep(1.0)
@@ -4823,7 +4823,7 @@ class BasaltManager:
                     print(f"[BSAI-LLM-Strata] Basalt 就绪 @{BASALT_PORT}（BSAI 工作台页）: "
                           f"{cls._model_ids} ({os.path.basename(pack or 'mock')}, ctx={want_ctx})")
                     return True, f"started_and_ready @{BASALT_PORT}"
-            return False, "BSAI 工作台代理 60 s 内没就绪（看 basalt-ui.log）"
+            return False, "the BSAI workbench proxy was not ready within 60 s (see basalt-ui.log)"
 
     # ---------- helpers ----------
     @classmethod
