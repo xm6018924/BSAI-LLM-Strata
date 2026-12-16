@@ -11,7 +11,7 @@ from pathlib import Path
 
 WEB = Path(__file__).resolve().parent / "web"
 # BSAI: 共享皮肤目录（常驻管理器 Strata/serve/web）优先，缺失再回退内置 stock web。
-SHARED_WEB = WEB.parent.parent / "Strata" / "serve" / "web"
+SHARED_WEB = WEB.parent.parent.parent / "Strata" / "serve" / "web"
 
 
 def _web_dirs():

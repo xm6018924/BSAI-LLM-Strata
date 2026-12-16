@@ -26,6 +26,24 @@ QWEN4S_PORT = 8086   # Qwen4-35B-A3B .strata，strata-q4-lite 引擎（Strata Co
 BASALT_PORT = 8087   # Basalt 0.7.x（Blackwell 专属），读自有 .basalt 包
 INSTALL_DIR = Path(__file__).parent
 PYTHON_EXE = sys.executable
+# 上游组件的角色映射（tools/upstream_sync.py 写）：哪个 control 目录服务哪一档。
+# 0.1.82 起官方 retired 了 DeepSeek，8080/8086 走新 control，8083 只能留在最后一个支持的旧 control。
+_UPSTREAM_STATE = INSTALL_DIR.parent / "tools" / "upstream_state.json"
+
+
+def _control_dir_for(role):
+    """按 upstream_state.json 选 control 目录；读不到/目录不完整就回落到安装目录（老行为）。"""
+    try:
+        st = json.loads(_UPSTREAM_STATE.read_text(encoding="utf-8"))
+        cand = INSTALL_DIR.parent / st["roles"][role]["control_dir"]
+        if (cand / "serve" / "server.py").is_file():
+            return cand
+        print(f"[BSAI Manager] 角色 {role} 指定的 {cand.name} 不完整，回落到 {INSTALL_DIR.name}")
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        print(f"[BSAI Manager] 角色 {role} 映射读取失败，回落到 {INSTALL_DIR.name}: {e}")
+    return INSTALL_DIR
 # BSAI 工作台静态页（与引擎 8080 同一套皮肤），由常驻管理器 8081 兜底托管，
 # 这样任何引擎没起来时，"返回 BSAI 工作台"都有页面可回。
 WEB_DIR = INSTALL_DIR / "serve" / "web"
@@ -37,8 +55,8 @@ MODELS = {
     "IQ3_XXS": {"json": "strata-iq3_xxs.json", "desc": "更好 / good"},
     "IQ3_S": {"json": "strata-iq3_s.json", "desc": "最好质量 / best quality"},
     "flint": {"json": None, "desc": "Flint 40B 编程模型 / coding"},
-    "deepseek": {"json": "strata-deepseek-v4.1-flash-ist-das-2.00bpw.json",
-                 "desc": "DeepSeek V4.1 推理 / reasoning"},
+    "deepseek": {"json": "strata-deepseek-v4.1-flash-1214-ist-das-2.00bpw.json",
+                 "desc": "DeepSeek V4.1-Flash 1214 推理 / reasoning"},
     "qwen4": {"json": None, "desc": "Qwen4-35B-A3B GGUF（llama.cpp 8084）"},
     "qwen4s": {"json": None, "desc": "Qwen4-35B-A3B .strata（strata-q4-lite 8086）"},
     "basalt": {"json": None, "desc": "Basalt（.basalt 包 · Blackwell 8087）"},
@@ -291,6 +309,7 @@ def _stop_qwen4_engines():
 
 # --------- 自动生成缺失的 strata-*.json 配置 ----------
 _DEEPSEEK_BUILD_PATTERNS = [
+    ("1214-UD-IQ2_XXS", "1214-IST-DAS-2.00bpw"),
     ("GSQ-RCO-IQ2_XXS", "IST-DAS-2.00bpw"),
     ("GSQ-RCO-IQ2_XS",  "IST-DAS-2.25bpw"),
     ("GSQ-RCO-IQ1_M",   "IST-DAS-1.75bpw"),
@@ -898,7 +917,7 @@ def start_strata(model_name):
             # 启动前先释放端口: 杀掉上一实例/孤儿进程(可能不是本管理器启动的), 否则 server.py 报 port already in use
             free_port(DEEPSEEK_PORT)
 
-            server_py = INSTALL_DIR / "serve" / "server.py"
+            server_py = _control_dir_for("deepseek") / "serve" / "server.py"
             _vp = _find_venv_python()
             deepseek_process = subprocess.Popen(
                 [_vp, str(server_py), "--engine", "strata", "--config", str(json_file),
@@ -1146,7 +1165,7 @@ def start_strata(model_name):
         except Exception as e:
             print(f"[BSAI Manager] 切 Strata 前的显存清理跳过: {e}")
 
-        server_py = INSTALL_DIR / "serve" / "server.py"
+        server_py = _control_dir_for("main") / "serve" / "server.py"
         _vp = _find_venv_python()
 
         strata_process = subprocess.Popen(

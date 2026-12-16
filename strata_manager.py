@@ -3422,6 +3422,41 @@ class StrataQ4Manager:
             cfg["qwen4_loop"] = info["loop"]
         return cfg, None
 
+    # ---------- 主引擎路线（Strata 0.2.32+）----------
+    @classmethod
+    def _reuse_main_cfg(cls, cfg_path, tier, want_ctx):
+        """Strata 0.2.32 起 NVIDIA 上没有 strata-q4-lite.exe 了：Qwen4 的 Compact/Balanced/Ultra
+        .strata 档改成由统一 strata.exe 以 --serve --pack ... 起（一次性本地转换由
+        setup.py --move-to-main 完成）。磁盘上的 run config 已经是这个形态时直接沿用，
+        否则 build_config 会用 q4-lite 的 --model 形态把转换结果覆盖掉。
+        返回 cfg 或 None（不是主引擎形态 / 档位不符 / 读不了 -> 交回 build_config）。"""
+        try:
+            with open(cfg_path, encoding="utf-8-sig") as fh:
+                cfg = json.load(fh)
+        except (OSError, ValueError):
+            return None
+        args = [str(a) for a in (cfg.get("args") or [])]
+        if "--pack" not in args or "--native" not in args:
+            return None                       # 还是 q4-lite 的 --model 形态
+        exe = str(cfg.get("exe") or "")
+        if not exe:
+            return None
+        if not exe.startswith("component:") and not os.path.isfile(exe):
+            return None                       # component:<id> 由 Control 自己解析，别的必须是真实路径
+        if str(cfg.get("model_name") or "") != f"qwen4-35b-a3b-{str(tier).lower()}":
+            return None                       # 换了档位：主引擎形态得重做
+        if want_ctx:                          # 上下文是启动参数，就地改，不为它退回 q4-lite
+            for i, a in enumerate(args[:-1]):
+                if a == "--max-context":
+                    if str(args[i + 1]) != str(int(want_ctx)):
+                        args[i + 1] = str(int(want_ctx))
+                        cfg["args"] = args
+                    break
+            else:
+                cfg["args"] = args + ["--max-context", str(int(want_ctx))]
+        print(f"[BSAI-LLM-Strata] 沿用主引擎路线 run config: {os.path.dirname(exe)}")
+        return cfg
+
     # ---------- ensure running ----------
     @classmethod
     def ensure_running(cls, wait_timeout=1200.0, poll_interval=2.0, model_label=None,
@@ -3474,11 +3509,13 @@ class StrataQ4Manager:
             if not control:
                 return False, ("Strata Control not found (requires the 0.2.28 strata-control package, "
                                "whose serve/server.py must recognize q4s). Point BSAI_QWEN4S_CONTROL at it.")
-            cfg, err = cls.build_config(pack, chosen, ple_path, want_ctx, use_mtp, use_loop, gpu)
-            if err:
-                return False, err
-
             cfg_path = os.path.join(_PLUGIN_DIR, f"strata-q4-run-{QWEN4S_PORT}.json")
+            cfg = cls._reuse_main_cfg(cfg_path, chosen, want_ctx)
+            if cfg is None:
+                cfg, err = cls.build_config(pack, chosen, ple_path, want_ctx, use_mtp, use_loop, gpu)
+                if err:
+                    return False, err
+
             try:
                 with open(cfg_path, "w", encoding="utf-8") as fh:
                     json.dump(cfg, fh, ensure_ascii=False, indent=2)
@@ -3621,7 +3658,27 @@ DEEPSEEK_DEFAULT_ALIAS = "deepseek-v4.1-flash"
 
 # 按 shard 文件名前缀识别 build → setup.py 的 --model 值
 # (setup.py deepseek41 family 接受的 model 名)
+#
+# 2026-12-16: 增加 1214 版。上游 Strata 在 0.2.13 之后已不再支持 DeepSeek，
+# 1214 没有官方 setup.py 通道，pack 由 tools/dsv41/pack_gguf.py 手工打（权重是
+# unsloth 的 1214 UD 集），引擎本体（strata-dsv41 0.1.56）与 ds4.txt 几何原样复用。
+# 可见性由 pack 是否打好决定：pack 没就绪时 1214 不出现在 build 列表里，仍走 1017。
+_DEEPSEEK_1214_LABEL = "1214-IST-DAS-2.00bpw"
+_DEEPSEEK_1214_PACK = "deepseek-v4.1-flash-1214-ist-das-2.00bpw"
+_DEEPSEEK_1214_JSON = "strata-deepseek-v4.1-flash-1214-ist-das-2.00bpw.json"
+DEEPSEEK_PACKS_DIR = os.path.join(folder_paths.models_dir, "LLM", "Qwen3.8-Flash-Next",
+                                  "Strata-data", "packs")
+# label → pack 目录名（run json 的 --pack 也指向同一目录）
+_DEEPSEEK_PACK_NAMES = {
+    _DEEPSEEK_1214_LABEL: _DEEPSEEK_1214_PACK,
+    "IST-DAS-2.00bpw": "deepseek-v4.1-flash-ist-das-2.00bpw",
+    "IST-DAS-2.25bpw": "deepseek-v4.1-flash-ist-das-2.25bpw",
+    "IST-DAS-1.75bpw": "deepseek-v4.1-flash-ist-das-1.75bpw",
+    "UD-Q8_K_XL": "deepseek-v4.1-flash-ud-q8_k_xl",
+}
+
 _DEEPSEEK_BUILD_PATTERNS = [
+    ("1214-UD-IQ2_XXS", _DEEPSEEK_1214_LABEL),
     ("GSQ-RCO-IQ2_XXS", "IST-DAS-2.00bpw"),
     ("GSQ-RCO-IQ2_XS",  "IST-DAS-2.25bpw"),
     ("GSQ-RCO-IQ1_M",   "IST-DAS-1.75bpw"),
@@ -3638,6 +3695,16 @@ class DeepSeekManager:
     _proc = None
     _model_ids = []
     _active_build = None
+
+    @classmethod
+    def pack_ready(cls, label):
+        """pack 目录里 tensors.txt + tokenizer/vocab.json 都在，引擎才认这一套权重。"""
+        name = _DEEPSEEK_PACK_NAMES.get(label)
+        if not name:
+            return False
+        base = os.path.join(DEEPSEEK_PACKS_DIR, name)
+        return (os.path.isfile(os.path.join(base, "tensors.txt"))
+                and os.path.isfile(os.path.join(base, "tokenizer", "vocab.json")))
 
     # ---------- discovery ----------
     @classmethod
@@ -3656,8 +3723,12 @@ class DeepSeekManager:
                     if pat.lower() in low and "engram" not in low and "mmproj" not in low and "dspark" not in low:
                         found.add(label)
                         break
-        # 优先级: 2.00bpw (官方推荐 12GB) > 2.25 > 1.75 > UD-Q8
-        order = {"IST-DAS-2.00bpw": 0, "IST-DAS-2.25bpw": 1, "IST-DAS-1.75bpw": 2, "UD-Q8_K_XL": 3}
+        # 1214 只有在自建 pack 就绪后才进入候选（否则会抢走默认档却没得跑）
+        if _DEEPSEEK_1214_LABEL in found and not cls.pack_ready(_DEEPSEEK_1214_LABEL):
+            found.discard(_DEEPSEEK_1214_LABEL)
+        # 优先级: 1214 (最新) > 2.00bpw (官方推荐 12GB) > 2.25 > 1.75 > UD-Q8
+        order = {_DEEPSEEK_1214_LABEL: 0, "IST-DAS-2.00bpw": 1,
+                 "IST-DAS-2.25bpw": 2, "IST-DAS-1.75bpw": 3, "UD-Q8_K_XL": 4}
         return sorted(found, key=lambda x: order.get(x, 99))
 
     @classmethod
@@ -3761,6 +3832,11 @@ class DeepSeekManager:
                 cls._stop()
                 time.sleep(2)
 
+            # 1214 没有官方 setup.py 通道：直接按 run json 起引擎（与 8081 管理器同一条路）
+            if target == _DEEPSEEK_1214_LABEL:
+                return cls._launch_via_json(install, wait_timeout=wait_timeout,
+                                            poll_interval=poll_interval)
+
             log_path = os.path.join(_PLUGIN_DIR, "deepseek-setup.log")
             args = [
                 venv_py or sys.executable, setup_py,
@@ -3826,6 +3902,54 @@ class DeepSeekManager:
                         tail = []
                     return False, "The DeepSeek service process exited. Log:\n" + "\n".join(tail)
             return False, f"timed out waiting for DeepSeek to start ({wait_timeout:.0f}s). See deepseek-setup.log."
+
+    @classmethod
+    def _launch_via_json(cls, install, wait_timeout=1800.0, poll_interval=3.0):
+        """起 1214 档：Strata 自带 serve/server.py + run json（exe/args/port/env 都在 json 里）。
+        setup.py 只认 1017 的固定文件名与 sha256，1214 的权重名完全不同，所以绕开它。"""
+        cfg = os.path.join(install, _DEEPSEEK_1214_JSON)
+        server_py = os.path.join(install, "serve", "server.py")
+        pack = os.path.join(DEEPSEEK_PACKS_DIR, _DEEPSEEK_1214_PACK)
+        if not os.path.isfile(os.path.join(pack, "tensors.txt")):
+            return False, f"1214 pack 未就绪: {pack}"
+        if not (os.path.isfile(cfg) and os.path.isfile(server_py)):
+            return False, f"缺少 run json 或 serve/server.py: {install}"
+
+        py = StrataManager.ensure_strata_venv() or sys.executable
+        try:
+            cls._stop()
+        except Exception:
+            pass
+        log_path = os.path.join(_PLUGIN_DIR, "deepseek-1214-engine.log")
+        creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        print(f"[BSAI-LLM-Strata] 启动 DeepSeek-V4.1-Flash {_DEEPSEEK_1214_LABEL} (run json) ...")
+        try:
+            with open(log_path, "a", encoding="utf-8", errors="replace") as lf:
+                lf.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} launch 1214 ---\n")
+                cls._proc = subprocess.Popen(
+                    [py, server_py, "--engine", "strata", "--config", cfg,
+                     "--port", str(DEEPSEEK_PORT)],
+                    cwd=install, creationflags=creationflags,
+                    stdout=lf, stderr=subprocess.STDOUT,
+                )
+        except Exception as e:
+            return False, f"启动 1214 引擎失败: {type(e).__name__}: {e}"
+
+        deadline = time.time() + wait_timeout
+        while time.time() < deadline:
+            time.sleep(poll_interval)
+            h = cls.health(timeout=2.0)
+            if h.get("ok") and h.get("models"):
+                cls._active_build = _DEEPSEEK_1214_LABEL
+                print(f"[BSAI-LLM-Strata] DeepSeek 1214 就绪 @{DEEPSEEK_PORT}: {h.get('models')}")
+                return True, f"started_and_ready @{DEEPSEEK_PORT}"
+            if cls._proc is not None and cls._proc.poll() is not None:
+                try:
+                    tail = open(log_path, encoding="utf-8", errors="replace").read().splitlines()[-20:]
+                except Exception:
+                    tail = []
+                return False, "1214 服务进程已退出。日志:\n" + "\n".join(tail)
+        return False, f"等待 1214 引擎超时 ({wait_timeout:.0f}s)，见 deepseek-1214-engine.log"
 
     @classmethod
     def _stop(cls, timeout=15.0):

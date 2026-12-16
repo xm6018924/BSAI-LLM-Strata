@@ -1,0 +1,51 @@
+{
+  "schema": 1,
+  "checked_at": "2026-12-16 14:19:01",
+  "feed": {
+    "app": "0.2.32",
+    "control": "0.1.82",
+    "engine": "0.1.81",
+    "shapes": {
+      "hy4": "0.1.81",
+      "inkling2": "0.1.81",
+      "ling32": "0.1.81",
+      "q4_lite": "0.1.81"
+    },
+    "dsv41": "0.1.59"
+  },
+  "roles": {
+    "main": {
+      "control_dir": "Strata-0.1.82",
+      "control": "0.1.82",
+      "deepseek_supported": false
+    },
+    "q4s": {
+      "control_dir": "Strata-0.1.82",
+      "control": "0.1.82",
+      "deepseek_supported": false
+    },
+    "deepseek": {
+      "control_dir": "Strata",
+      "control": "0.2.9",
+      "deepseek_supported": true
+    }
+  },
+  "actions": [
+    "补丁 Strata: server.py 视觉上报: 已打过",
+    "补丁 Strata-0.1.82: server.py 视觉上报: 已打过"
+  ],
+  "controls": [
+    {
+      "dir": "Strata",
+      "version": "0.2.9",
+      "kind": "source",
+      "deepseek": true
+    },
+    {
+      "dir": "Strata-0.1.82",
+      "version": "0.1.82",
+      "kind": "bundle",
+      "deepseek": false
+    }
+  ]
+}

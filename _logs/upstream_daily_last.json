@@ -1,0 +1,117 @@
+{
+  "schema": 1,
+  "checked_at": "2026-12-16 14:19:01",
+  "feed": {
+    "app": "0.2.32",
+    "control": "0.1.82",
+    "engine": "0.1.81",
+    "shapes": {
+      "hy4": "0.1.81",
+      "inkling2": "0.1.81",
+      "ling32": "0.1.81",
+      "q4_lite": "0.1.81"
+    },
+    "dsv41": "0.1.59"
+  },
+  "roles": {
+    "main": {
+      "control_dir": "Strata-0.1.82",
+      "control": "0.1.82",
+      "deepseek_supported": false
+    },
+    "q4s": {
+      "control_dir": "Strata-0.1.82",
+      "control": "0.1.82",
+      "deepseek_supported": false
+    },
+    "deepseek": {
+      "control_dir": "Strata",
+      "control": "0.2.9",
+      "deepseek_supported": true
+    }
+  },
+  "actions": [
+    "补丁 Strata: server.py 视觉上报: 已打过",
+    "补丁 Strata-0.1.82: server.py 视觉上报: 已打过"
+  ],
+  "controls": [
+    {
+      "dir": "Strata",
+      "version": "0.2.9",
+      "kind": "source",
+      "deepseek": true
+    },
+    {
+      "dir": "Strata-0.1.82",
+      "version": "0.1.82",
+      "kind": "bundle",
+      "deepseek": false
+    }
+  ],
+  "verify": {
+    "at": "2026-12-16 14:19:03",
+    "ok": true,
+    "checks": [
+      {
+        "name": "Strata 工作台 app.js",
+        "ok": true,
+        "detail": "与 bsai-patches 一致"
+      },
+      {
+        "name": "Strata 视觉上报补丁",
+        "ok": true,
+        "detail": "已打"
+      },
+      {
+        "name": "Strata-0.1.82 工作台 app.js",
+        "ok": true,
+        "detail": "与 bsai-patches 一致"
+      },
+      {
+        "name": "Strata-0.1.82 视觉上报补丁",
+        "ok": true,
+        "detail": "已打"
+      },
+      {
+        "name": "角色 main 有可用 control",
+        "ok": true,
+        "detail": "Strata-0.1.82 (0.1.82)"
+      },
+      {
+        "name": "角色 q4s 有可用 control",
+        "ok": true,
+        "detail": "Strata-0.1.82 (0.1.82)"
+      },
+      {
+        "name": "角色 deepseek 有可用 control",
+        "ok": true,
+        "detail": "Strata (0.2.9)"
+      },
+      {
+        "name": "主引擎对齐 feed",
+        "ok": true,
+        "detail": "本地 0.1.81 / feed 0.1.81"
+      },
+      {
+        "name": "q4_lite 引擎对齐 feed",
+        "ok": true,
+        "detail": "本地 0.1.81 / feed 0.1.81"
+      },
+      {
+        "name": "主引擎文件存在",
+        "ok": true,
+        "detail": "engines/engine 下"
+      },
+      {
+        "name": "主档引擎 exe 可解析",
+        "ok": true,
+        "detail": "全部存在"
+      },
+      {
+        "name": "main/q4s 同一 control",
+        "ok": true,
+        "detail": "Strata-0.1.82 / Strata-0.1.82"
+      }
+    ]
+  }
+}

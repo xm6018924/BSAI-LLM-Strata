@@ -13,9 +13,11 @@ $map = @(
     @{ Patch = 'plugin-basalt_ui_proxy.py';    Live = 'basalt_ui_proxy.py' },
     @{ Patch = 'serve-bsai-model-manager.py';  Live = 'Strata\bsai_model_manager.py' },
     @{ Patch = 'serve-server.py';              Live = 'Strata\serve\server.py' },
-    @{ Patch = 'serve-server-0175.py';         Live = 'Strata-0.1.78\serve\server.py' },
-    @{ Patch = 'serve-webfiles.py';            Live = 'Strata-0.1.78\serve\webfiles.py' },
-    @{ Patch = 'tools-qwen4_tokenizer.py';    Live = 'Strata-0.1.78\tools\qwen4_tokenizer.py' },
+    # serve/server.py 不再整文件覆盖：tools\upstream_sync.py 用 marker 补丁（视觉上报）
+    # 直接打在现网上游文件上，整文件覆盖会把新版 control 冻结成旧代码。
+    # serve-server-0182.py 仅作 0.1.82 上游原始快照留存，不参与回写。
+    @{ Patch = 'serve-webfiles.py';            Live = 'Strata-0.1.82\serve\webfiles.py' },
+    @{ Patch = 'tools-qwen4_tokenizer.py';    Live = 'Strata-0.1.82\tools\qwen4_tokenizer.py' },
     @{ Patch = 'serve-web-app.js';             Live = 'Strata\serve\web\app.js' },
     @{ Patch = 'serve-web-index.html';         Live = 'Strata\serve\web\index.html' },
     @{ Patch = 'serve-web-bsai-logo.png';      Live = 'Strata\serve\web\bsai-logo.png' },

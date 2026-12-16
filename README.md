@@ -8,6 +8,18 @@
 
 ## Latest release / 最新版本
 
+### Strata 0.2.32 引擎升级（2026-12-16）/ control 0.1.82 + unified `strata` engine 0.1.81
+
+**中文**：上游 0.2.32 起，NVIDIA 上 Qwen4-35B-A3B **不再有 `strata-q4-lite.exe`**，所有档都并入统一的 `strata.exe`。本机已升级：control `0.1.78 → 0.1.82`（BSAI 皮肤补丁已移植到 `serve\server.py`、`serve\webfiles.py`，并修掉 `SHARED_WEB` 少一层的旧 bug），引擎 `0.1.77 → 主引擎 0.1.81 + q4_lite shape 0.1.81`。
+
+- **数据形态变了**：Qwen4 档不再用 `--model *.strata` 直读，而要 `--pack`。Compact 档已在本地做一次性转换，产物在 `models\LLM\Qwen4-35B-A3B-Strata\main\compact\`（`Compact.gguf` 3.4 GB + `pack\` 1.7 GB + `profile.bin` + `mtp\rt\` + `vision\mmproj-*.gguf`，合计 5.97 GB，不下载任何模型文件，`strata setup --move-to-main` 可从源头 `.strata` 重建）。
+- **8086 配置**：`strata-q4-run-8086.json` 已改为主引擎形态（`--pack/--native/--native-dense-gguf/--ple-gguf/--expert-profile/--ple-io direct/--expert-cache auto/--kv-grow/--prefill 4096/--kv int8/--vision/--spec 2/--max-context 32768`），`exe` 指向 q4_lite 0.1.81 的 `strata.exe`，`cwd`/`lib_dirs` 同目录；原 q4-lite `--model` 形态留在同名 `.bak`，回退直接对拷。
+- **插件侧**：`StrataQ4Manager._reuse_main_cfg()` 会在冷启动时优先沿用磁盘上的主引擎 config，否则 `build_config()` 会用旧的 `--model` 形态把它覆盖掉。
+- **提速来源**：同一张 24 GB 卡上 Compact 档预填 1526 → 6101 tok/s（≈4×），解码 103 → 208（≈2×），长上下文 110 → 253；上游实测写作 +19%~+33%。已知回退：整机内存下短回复解码 244 → 248 负向 1.6%，3–4 路长对话并发预填落后 2–8%。
+- **回退位**：`engines\control-backup-0.1.78`、`engines\shapes\q4_lite\engine\0.1.77-...`（唯一还带 `strata-q4-lite.exe` 的一份）、`engines\engine\0.1.75.1-...`。
+
+**English**: since upstream 0.2.32 there is no `strata-q4-lite.exe` on NVIDIA — every Qwen4 tier runs on the single `strata.exe`. This install is now on control `0.1.78 → 0.1.82` (BSAI skin patches ported, plus the old one-directory-too-shallow `SHARED_WEB` bug fixed) and engine `0.1.77 → main 0.1.81 + q4_lite shape 0.1.81`. Tiers no longer start with `--model *.strata` but with `--pack`; the Compact tier was converted locally into `models\LLM\Qwen4-35B-A3B-Strata\main\compact\` (5.97 GB, no model download). `strata-q4-run-8086.json` now carries the main-engine argument set, and `StrataQ4Manager._reuse_main_cfg()` keeps a cold start from overwriting it with the old `--model` form. Speed on a 24 GB card: prefill 1526 → 6101 tok/s, decode 103 → 208, long context 110 → 253; the old control/engine copies stay in `engines\` for rollback.
+
 ### Qwen4-35B-A3B `.strata` 视觉单槽（2026-12-08）/ q4s solo-slot vision
 
 **中文**：`.strata` 档（`qwen4s`，端口 `8086`，`strata-q4-lite` 0.1.75.1）跑 Qwen4-35B-A3B-Compact + PLE-Q8_0 + MTP，视觉用 `Qwen4-35B-A3B-Vision.strata`。
@@ -499,7 +511,7 @@ Console output looks like:
 
 - 运行时目录：先认 `BSAI-LLM-Strata\Strata\`，没有就按修改时间取最新的 `Strata-<ver>\`（该目录里得有 `bsai_model_manager.py`）。
 - Control 选择：`strata_manager.StrataQ4Manager.find_control()` 扫描所有带 `serve/server.py` 的目录，挑认得 q4s 的那些，再**按版本号取最高**（以前是 `sorted()` 字典序，`Strata` 会排在 `Strata-0.1.78` 前面而抢位）。
-- q4_lite 引擎：`find_engine()` 用 `os.walk` 找任意深度的 `strata-q4-lite.exe`，按同目录 `engine-component.json` 的版本号取最高。
+- q4_lite 引擎：`find_engine()` 用 `os.walk` 找任意深度的 `strata-q4-lite.exe`，按同目录 `engine-component.json` 的版本号取最高。**0.2.32 起这条路已经没人走了**：NVIDIA 包里的程序叫 `strata.exe`，Qwen4 走 `strata-q4-run-<port>.json` 里显式写的 exe（或 `component:` 引用），`_reuse_main_cfg()` 优先沿用，只有它返回 None 时才回到 `build_config()` + `find_engine()` 的老路。
 
 真正跟盘符绑定的只有模型层：`ComfyUI\models\*` 是 124 个指向 `G:\BSAI-ComfyUI-intel-XPU-GPU-NPU-aki\ComfyUI\models\...` 的 junction（绝对路径），`models\LLM` 也是 junction。**换盘或换库路径后必须重跑一次 `BSAI-models链接一键修复.bat`**，否则 ComfyUI 能起来但看不到模型。脚本解析顺序是 `BSAI_MODELS_LIB` → `BSAI-Models-LibRoot.txt` → 默认 `G:\…\models` → 全盘扫描；扫描会跳过包内自己的 `models`，避免把 junction 指向自身。`strata-q4-run-8086.json` 里的绝对路径每次切换都会重建，属于自愈项。
 
@@ -557,7 +569,7 @@ Audio ASR runs on CPU with FunASR `paraformer-zh` + `fsmn-vad` + `ct-punc` (`bsa
 
 **纯音乐不再白等 whisper**：VAD 一帧人声都框不到的音频（纯音乐、音效、伴奏）现在直接返回 `ok:true, text:""` + `note:"no speech detected"`，页面把它标成"纯音乐/音效，按波形分析"，不会再为一段 BGM 跑一次 40 s 的 whisper。
 
-**Qwen4 Strata 档（8086）的视觉上报**：q4_lite 引擎自己吃 `--vision Qwen4-35B-A3B-Vision.strata`（能识图），但 Strata 服务层的 `/health`、`/v1/models` 只按配置里的侧车编码器判断，于是长期报 `"images": false`，页面据此把图片和波形图拦在浏览器里。管理器启动时会给 `serve/server.py` 打一个幂等补丁（`svc.native_vision` 由 run config 的 `--vision` 参数置位，`has_vision()` / `input_modalities` / `/health` 都认它），升级覆盖后自动重打；补丁同时覆盖 `Strata-0.1.78` 这类版本目录，不只 `Strata/`。该档不支持 `video_url`（发过去会被静默丢弃，`prompt_tokens` 只剩几十），所以视频照旧走浏览器抽关键帧当图片，协议里也不会谎报 `video`。
+**Qwen4 Strata 档（8086）的视觉上报**：引擎自己吃图（0.2.32 前是 `--vision Qwen4-35B-A3B-Vision.strata`，主引擎形态是 `--vision` + `vision.exe` + `vision\mmproj-*.gguf`），但 Strata 服务层的 `/health`、`/v1/models` 只按配置里的侧车编码器判断，于是长期报 `"images": false`，页面据此把图片和波形图拦在浏览器里。管理器启动时会给 `serve/server.py` 打一个幂等补丁（`svc.native_vision` 由 run config 的 `--vision` 参数置位，`has_vision()` / `input_modalities` / `/health` 都认它），升级覆盖后自动重打；补丁同时覆盖 `Strata-0.1.82` 这类版本目录，不只 `Strata/`。该档不支持 `video_url`（发过去会被静默丢弃，`prompt_tokens` 只剩几十），所以视频照旧走浏览器抽关键帧当图片，协议里也不会谎报 `video`。
 
 ---
 
@@ -820,3 +832,36 @@ This plugin code is MIT. The bundled [Strata](https://github.com/Niko1221/Strata
 实测（RTX 5090 Laptop 24 GB / 128 GB RAM，2.00bpw）：
 单图首答 231 s、热态 73–175 s（"a red circle and a blue square"）；三帧红红绿 371 s（"solid red → solid green in the third"）；
 ASR 纯音乐 2.3 s 返回 `no speech detected`。
+
+## Upstream tracking and the 0.2.32 split-tier upgrade
+
+`tools/upstream_sync.py` follows the official Strata feed, downloads only what is
+needed, re-applies every BSAI patch, and then verifies that all workbenches stay
+consistent. Run it from the package launcher `BSAI_Strata上游自动同步.bat`
+(no argument = apply + verify, `check` = compare only, `verify` = consistency).
+
+Roles are resolved by capability, never by directory name:
+
+| role | meaning | current control |
+| --- | --- | --- |
+| `main` | newest control (8080) | `Strata-0.1.82` |
+| `q4s` | newest control that ships `serve/qwen4_kind.py` (8086) | `Strata-0.1.82` |
+| `deepseek` | newest control that still runs dsv41 (8083) | `Strata` (0.2.9) |
+
+Strata 0.2.13+ retired DeepSeek (`strata_control/retired.py`, exit code 2), so the
+8083 tier is pinned to the last control that still loads `strata-dsv41`. Upgrading
+that tier to 0.1.82 would simply refuse to start. Everything else moves to the
+newest control (0.1.82) plus the unified main engine (0.1.81); `q4_lite` shares
+the same 0.1.81 build.
+
+Automation: the Windows task `BSAI Strata Upstream Sync` calls the launcher every
+6 hours; the launcher itself skips unless the last successful run is older than
+20 hours, so a machine that is off at night simply syncs at the next opportunity.
+Reports land in `_logs/upstream_daily_last.json` and `_logs/upstream_daily.log`.
+
+Mirrors: `gh-proxy.com` works, `ghfast.top` returns 403 for the feed, direct
+`github.com` is unreachable here - the tool tries them in that order.
+
+`--dsv41` opts into moving the pinned DeepSeek engine from 0.1.56 to 0.1.59; it is
+off by default because that combination has not been smoke tested with the 1214
+model pack.

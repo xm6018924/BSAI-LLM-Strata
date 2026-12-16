@@ -39,3 +39,6 @@ Nemotron/
 # PyInstaller build output (never committed)
 build/
 dist/
+
+# upstream feed cache
+tools/.cache/
