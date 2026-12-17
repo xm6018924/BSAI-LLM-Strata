@@ -1651,7 +1651,7 @@ async function loadCurrentModel() {
     const j = await r.json();
     if (j.current) {
       highlightCurrentModel(j.current);
-      $("model-status").textContent = `Current model: ${j.current}`;
+      $("model-status").textContent = `Current model: ${labelOf(j.current)}`;
     }
   } catch (e) {
     $("model-status").textContent = "The model management service is not running; start it with the launch script.";
@@ -1659,8 +1659,9 @@ async function loadCurrentModel() {
 }
 
 function highlightCurrentModel(model) {
+  const dsCurrent = String(model || "").indexOf("deepseek") === 0;
   document.querySelectorAll(".model-item").forEach(el => {
-    if (el.dataset.model === model) {
+    if (el.dataset.model === model || (dsCurrent && el.dataset.model === "deepseek")) {
       el.style.background = "rgba(0,212,255,0.15)";
       el.style.border = "1px solid rgba(0,212,255,0.5)";
     } else {
@@ -1671,7 +1672,8 @@ function highlightCurrentModel(model) {
 }
 
 async function switchModel(model) {
-  if (!confirm(`Switch to the ${model} model?\nThe engine restarts and takes 1-2 minutes.`)) {
+  const shown = labelOf(model);
+  if (!confirm(`Switch to the ${shown} model?\nThe engine restarts and takes 1-2 minutes.`)) {
     return;
   }
   
@@ -1685,7 +1687,7 @@ async function switchModel(model) {
   `;
   overlay.innerHTML = `
     <div style="font-size: 48px;">🔄</div>
-    <div>Switching to the ${model} model...</div>
+    <div>Switching to the ${shown} model...</div>
     <div class="wait-text" style="font-size: 16px; color: #888;">The model is loading, please wait...</div>
   `;
   document.body.appendChild(overlay);
@@ -1733,6 +1735,62 @@ const BS_MODELS = {
   "basalt": "🪨 Basalt (.basalt)",
 };
 
+// 模型清单以 8081 的 /api/models 为准：多套 DeepSeek 构建（models/LLM/DeepSeek 下）
+// 各自是一档 deepseek:<label>，由管理器扫目录自动注册。取不到就退回上面的静态表。
+let LIVE_MODELS = null;
+
+async function fetchLiveModels(force) {
+  if (LIVE_MODELS && !force) return LIVE_MODELS;
+  try {
+    const r = await fetch(`${MANAGER_URL}/api/models`, {cache: "no-store"});
+    const j = await r.json();
+    LIVE_MODELS = (j && j.models) || null;
+  } catch (e) {
+    LIVE_MODELS = null;
+  }
+  return LIVE_MODELS;
+}
+
+function labelOf(key, models) {
+  const info = (models || LIVE_MODELS || {})[key] || {};
+  const tail = info.ready === false ? " · 未建包" : "";
+  if (String(key).indexOf("deepseek:") === 0) {
+    return `🧠 ${info.label || info.desc || String(key).slice(9)}${tail}`;
+  }
+  return (BS_MODELS[key] || info.label || info.desc || key) + tail;
+}
+
+// 侧栏快捷按钮里，DeepSeek 后面按变体数量插入同级按钮（只插一次）
+async function injectDeepseekQuickButtons() {
+  const anchor = document.querySelector('.bsai-quick-model[data-model="deepseek"]');
+  if (!anchor || anchor.dataset.variantsInjected) return;
+  anchor.dataset.variantsInjected = "1";
+  const models = await fetchLiveModels();
+  if (!models) return;
+  let prev = anchor;
+  Object.keys(models).forEach((key) => {
+    if (key.indexOf("deepseek:") !== 0) return;
+    const info = models[key] || {};
+    const btn = anchor.cloneNode(true);
+    btn.dataset.model = key;
+    delete btn.dataset.variantsInjected;
+    btn.textContent = labelOf(key, models);
+    btn.title = info.model_dir ? `模型目录: ${info.model_dir}` : key;
+    btn.style.marginTop = "6px";
+    if (info.ready === false) btn.style.opacity = "0.45";
+    btn.addEventListener("click", () => {
+      if (info.ready === false) {
+        alert(`${info.label || key} 还没有 pack，先在插件目录跑 setup.py 建包再切。`);
+        return;
+      }
+      switchModel(key);
+    });
+    prev.insertAdjacentElement("afterend", btn);
+    prev = btn;
+  });
+}
+
+
 // Global: load current running model from manager service
 async function loadCurrentModel() {
   for (let i = 0; i < 30; i++) {
@@ -1742,10 +1800,10 @@ async function loadCurrentModel() {
       if (j.current) {
         // Update bottom label
         const bottomLabel = document.getElementById("bsai-current-model");
-        if (bottomLabel) bottomLabel.textContent = BS_MODELS[j.current] || j.current;
+        if (bottomLabel) bottomLabel.textContent = labelOf(j.current);
         // Update sidebar label
         const sidebarLabel = document.getElementById("bsai-sidebar-model");
-        if (sidebarLabel) sidebarLabel.textContent = BS_MODELS[j.current] || j.current;
+        if (sidebarLabel) sidebarLabel.textContent = labelOf(j.current);
         // Highlight all quick buttons
         document.querySelectorAll(".bsai-quick-model").forEach(b => {
           if (b.dataset.model === j.current) {
@@ -1780,16 +1838,23 @@ async function initBottomModelSwitcher() {
   // Start loading current model
   loadCurrentModel();
   
-  // Populate model list
+  // Populate model list（以 /api/models 为准：DeepSeek 有几个变体就列几行）
+  const models = (await fetchLiveModels()) || BS_MODELS;
   list.innerHTML = "";
-  Object.entries(BS_MODELS).forEach(([key, name]) => {
+  Object.keys(models).forEach((key) => {
+    const info = models[key] || {};
     const item = document.createElement("div");
     item.style.cssText = "padding: 8px 12px; cursor: pointer; font-size: 13px; hover: background: rgba(0,212,255,0.1);";
-    item.textContent = name;
+    item.textContent = labelOf(key, models);
+    if (info.ready === false) item.style.opacity = "0.45";
     item.addEventListener("mouseenter", () => item.style.background = "rgba(0,212,255,0.1)");
     item.addEventListener("mouseleave", () => item.style.background = "transparent");
     item.addEventListener("click", () => {
       dropdown.style.display = "none";
+      if (info.ready === false) {
+        alert(`${info.label || key} 还没有 pack，先在插件目录跑 setup.py 建包再切。`);
+        return;
+      }
       switchModel(key);
     });
     list.appendChild(item);
@@ -1817,14 +1882,20 @@ async function initBottomModelSwitcher() {
   if (sidebarBtn && sidebarDropdown && sidebarList) {
     // Populate model list
     sidebarList.innerHTML = "";
-    Object.entries(BS_MODELS).forEach(([key, name]) => {
+    Object.keys(models).forEach((key) => {
+      const info = models[key] || {};
       const item = document.createElement("div");
       item.style.cssText = "padding: 8px 12px; cursor: pointer; font-size: 13px; color: #ccc;";
-      item.textContent = name;
+      item.textContent = labelOf(key, models);
+      if (info.ready === false) item.style.opacity = "0.45";
       item.addEventListener("mouseenter", () => item.style.background = "rgba(0,212,255,0.1)");
       item.addEventListener("mouseleave", () => item.style.background = "transparent");
       item.addEventListener("click", () => {
         sidebarDropdown.style.display = "none";
+        if (info.ready === false) {
+          alert(`${info.label || key} 还没有 pack，先在插件目录跑 setup.py 建包再切。`);
+          return;
+        }
         switchModel(key);
       });
       sidebarList.appendChild(item);
@@ -1863,6 +1934,9 @@ async function initBottomModelSwitcher() {
       switchModel(model);
     });
   });
+
+  // ===== DeepSeek 变体快捷按钮（每套构建一档）=====
+  injectDeepseekQuickButtons();
 
   // ===== Work page: Start button =====
   const workStartBtn = document.getElementById("work-start-btn");

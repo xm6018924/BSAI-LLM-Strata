@@ -7,9 +7,9 @@
 
 | 项目 | 本机 | 上游最新 | 备注 |
 |---|---|---|---|
-| 上游 tag | — | v0.2.32（2026-12-15） | App 版本号 |
-| control | 0.1.82 | 0.1.82 | 已对齐；旧 0.1.78 退役到 `engines\control-backup-0.1.78` |
-| 引擎（NVIDIA） | 主引擎 0.1.81（`fb649f5f43bb+cuda13.0`）/ q4_lite 0.1.81 | 0.1.81 | 已对齐；Qwen4 走统一 `strata.exe`，无 `strata-q4-lite.exe` |
+| 上游 tag | — | v0.2.33（2026-12-16） | App 版本号 |
+| control | 0.1.82 | 0.1.83 | 落后一个小版本；0.1.83 无 Qwen4 提速改动 |
+| 引擎（NVIDIA） | 主引擎 0.1.81（`fb649f5f43bb+cuda13.0`）/ q4_lite 0.1.81 | 0.1.83 | 落后；0.1.83 对 RTX 40/50 明确「no change」 |
 | Qwen4 数据形态 | `main\compact\`（dense GGUF + Q4S pack + profile + mtp/rt + vision mmproj） | — | 本地一次性转换，不再用 `--model *.strata` 直读 |
 | Basalt | 0.7.3 | — | 不属 Strata，不追踪 |
 
@@ -32,3 +32,4 @@
 | 2026-12-15 | v0.2.31 | 0.1.80 | 0.1.79 | 不提速 | 无 tok/s 提升；V3 需 v3 模型档；下载源/更新链对插件式集成无效 |
 | 2026-12-16 | v0.2.32 | 0.1.82 | 0.1.81 | **明显提速** | Qwen4 并入主 `strata` 引擎；Compact 档预填 1526→6101（24GB 卡）；实更实测写作 +19%~+33%；MTP 草稿层恢复。已通知待批 |
 | 2026-12-16 | v0.2.32 | 0.1.82 | 0.1.81 | 已执行升级 | control 0.1.78→0.1.82（BSAI 皮肤补丁已移植、webfiles 路径 bug 修正）；引擎 0.1.77→主 0.1.81 + q4_lite 0.1.81；Compact 转主引擎形态（`main\compact\` 5.97 GB，本地转换 6 分钟）；8086 配置改 `--pack/--native/--kv int8 --spec 2`。待用户试跑验收 |
+| 2026-12-17 | v0.2.33 | 0.1.83 | 0.1.83 | 不提速 | 主引擎迁移只写给 AMD（我们 0.2.32 已迁）；RTX 40/50 原文「no change」；RTX30 位精确内核只覆盖 3090/A5000/A6000；GGUF 校准专家序在 24 GB 卡「no steady writing gain」，且本机 `profile.bin` 本就已校准；DFlash2 只是修了 0.2.32 找错目录的 bug，速度与 MTP 相当（0.88–1.15×）；其余为 Windows 停止提示、qwen4_ple 误报等体验修复。不动引擎 |
