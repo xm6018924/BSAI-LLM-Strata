@@ -19,6 +19,38 @@ Strata 升级或重装会把现网文件覆盖回官方版，覆盖后跑一次 
 | `serve-web-bsai-logo.png` | `Strata\serve\web\bsai-logo.png` |
 | `Strata-setup.py` / `Strata-requirements.txt` / `Strata-tools-ddg_websearch_mcp.py` | `Strata\` 下同名文件 |
 
+## 2026-12-19 模型切换「看着切不过去」——前端对账 + 实时进度
+
+症状：点「DeepSeek V4.1 · 1214」后标题仍是「dspark 短输出加速」；两档同时像选中；等待页只写
+「首次启动需要 1-2 分钟」，从头到尾不提目标档名，用户以为切换没生效。
+
+三条根因叠在一起：
+
+1. `app.js` 的 `loadCurrentModel()` 只在打开页面时取一次 `/api/current`；而管理器要等引擎**完全就绪**
+   才把 `current` 改成新档（`bsai_model_manager.py` 的 `wait_for_engine()` 之后才赋值），`/wait` 页却是
+   靠 `/v1/models` 返回 200 就跳转。浏览器可能早 0–2 秒落到新端口，抓到的是上一档，而且之后再也不会刷新。
+2. `highlightCurrentModel()` 里 `dsCurrent && el.dataset.model === "deepseek"`：任何 deepseek 变体都会
+   同时点亮主档按钮 →「1214」和「1214·dspark」两行都像当前档。
+3. 点到正在用的那一档也会照常重启一遍（DeepSeek 整包 2-3 分钟），期间零进度提示。
+
+改法（**只改前端**，不用重启 8081 / 8083）：
+
+- `MODEL_STATE` + 3 秒轮询 `/api/current`（页面隐藏时跳过，`visibilitychange`/`focus` 立即刷新）。
+- 高亮统一走 `paintModelState()`，只认完全相等的档位；下拉项补 `.bsai-dd-item` class 与 `dataset.model`。
+- 快捷按钮不再「点一下就点亮」，confirm 被取消时还原真实高亮。
+- `switchModel()` 自绘进度：停旧引擎 → 装权重（DeepSeek 明确写「读约 25 GB 热点专家 1-2 分钟，整包 2-3 分钟」）
+  → 就绪跳转；15 分钟超时给出对应 `*.log` 路径；点当前档先提示「已在用，是否强制重启」。
+- 主档标签补 `· 长输出（无投机）` 后缀，和 `dspark 短输出加速` 明确分开。
+- `index.html` 的 `web/app.js?v=bsai` → `?v=bsai2`，破浏览器缓存。
+
+同步位：`Strata\serve\web\`（现网 8083）、`Strata-0.1.82\serve\web\`、本目录
+`serve-web-app.js` / `serve-web-index.html`。
+
+同机实测口径（2026-12-19 日志，RTX 5090 Laptop 24 GB）：普通 1214 档 `--dspark auto` 被引擎判成
+`DSpark not loaded: the routed experts (157 GB) are far more than the GPU holds`，实测生成 0.74–2.06 tok/s；
+dspark 档 `on` 强载草稿层，生成 0.88–1.27 tok/s（草稿接受率 80–100%），两档在这台机器上速度区间重叠，
+换档不会有「长输出更快」的体感——瓶颈是 1.4 万个专家只能在 CPU 上跑，不是档位。
+
 ## 2026-12-07 本轮改动（必读）
 
 ### 1. 8084 点模型「打不开」——`--no-webui` 换成 `--path`
@@ -217,3 +249,73 @@ icacls "<shared>\<文件>" /grant:r "BSAI\xm204:(F)"
 注意：管理员**提权**进程仍可删（有 `Administrators:(F)`），这是有意的——真正的删除动作应当显式提权才做得到。
 
 写完之后 8083 冷启动复验：`/health` 返回 `loaded:true`，对话正常，说明只读 ACL 不影响引擎 mmap 权重。
+
+## 2026-12-19 1214 长输出档「没写完」——前端把 max_tokens 硬砍到 640
+
+**症状**：8083 工作台选「DeepSeek V4.1 · 1214 · 2.00 bpw · 长输出（无投机）」，让它写一首完整的歌，输出在
+`640 tokens · 1.0 tok/s` 处停住，最后一个字是 `** 【`（下一段的开头），状态栏还显示「Thought for 411.0 s」。
+
+**根因**（不是模型罢工，也不是引擎截断）：
+`Strata\serve\web\app.js` 里给慢引擎留了一段保护代码——只要当前模型名匹配 `/deepseek/i`，就
+`body.max_tokens = Math.min(body.max_tokens, 640)`。而 control 的 `server.py` 明写「max_tokens counts the
+thinking too」（0.1.45 起），DeepSeek-V4.1 还有个 DS41 小额度规则：max_tokens ≤ 1024 时思考最多占一半。
+于是 640 的预算被切成「320 思考 + 303 正文 + 收尾」，正文写到 303 个 token 时额度见底——正好停在半句。
+引擎日志对得上：`prompt 155 → 320 generated`（思考段）、`prompt 492 → 303 generated`（正文段），合计 623。
+
+**改法**（只动前端，不需要重启 8081/8083，刷新页面即生效）：
+- 删掉 640 硬砍。未在设置里填 `Max output tokens` 时，DeepSeek 档默认给 **4096**（约 1 小时 @1 tok/s，思考也算在额度里）；
+  填了就以填的为准，再按上下文余量收紧（原有 `caps.ctx` 那条不变）。
+- 慢引擎不再静默降额度：额度 ≥ 1200 时弹一条信息 toast，说明「最多 N tokens、约 M 分钟、随时可停、已写的会保留」。
+- 额度真的用完时，消息尾部追加 `· hit the N-token limit (cut)` 并弹一次警告，提示去 Settings 调大、
+  或停掉后说一句「continue」接着写——以后不会再有「悄悄少半句」。
+- `index.html` 的 `web/app.js?v=bsai2` → `?v=bsai3`（破缓存）。
+
+**同步位**（三处同一份 `app.js` / `index.html`）：
+`Strata\serve\web\`、`Strata-0.1.82\serve\web\`、`bsai-patches\serve-web-app.js` + `serve-web-index.html`。
+
+**验证**：`node --check` 通过；8083 实际返回的 `index.html` 已是 `?v=bsai3`、`web/app.js` 已无
+`Math.min(body.max_tokens, 640)`、含 4096 默认与 cut 标记。写满一次的实跑由用户重问一次即可看到。
+
+### 追加（2026-12-19 19:25）切换遮罩的「管理器回报的仍是旧档」也是误会源
+
+用户从 1214 切到 1017，37 秒时遮罩写着「引擎端口已应答，但管理器回报的仍是『…1214…』」——
+实际上那是**上一档引擎还在收尾**（旧引擎约 19:18:2x 才被杀，新引擎 19:18:50 才启动），
+19:22:11 管理器就把 current 换成 `deepseek:ist-das-2.00bpw` 并 ready，整包耗时 3 分 20 秒，切换是成功的。
+现在遮罩按阶段说话：
+
+- 正常加载窗口内（DeepSeek 4 分钟 / 其它 2.5 分钟）不再比较 current，只说「上一档还在收尾」或
+  「正在加载，这期间 8083 打不开是正常的」；
+- 过了窗口才提示「引擎端口已在应答，但管理器登记的仍是 X」，并继续等；
+- 10 分钟仍没登记才停手并给出 `Strata\strata-deepseek-*.log` 路径（原来是 15 分钟、只给笼统话）；
+- 等待秒数改 `mm:ss`，确认框与提示统一写「整包 2–4 分钟（实测约 3 分 20 秒）」。
+- `index.html` 缓存串同时升到 `?v=bsai4`。
+
+## 2026-12-19 20:24 Basalt 报 "RAM critical ... request stopped" —— 并发切换留下的孤儿引擎
+
+**症状**：切到 Basalt（8087/8088）后提问，聊天区红字
+`RAM critical (242 MiB free < 1024 MiB hard floor); request stopped; other programs took 12262 MiB since the engine was ready`，
+过半小时再问一次变成 `551 MiB free ... 11953 MiB`。
+
+**真相**：Basalt 自身正常，是内存被别人吃了。取证时进程表里有
+`basalt.exe`（19:39:41 起，19.7 GB）+ `strata-dsv41.exe`（**20:14:07** 起，18.9 GB，控制进程 33540），
+且 `/api/current` 已是 `basalt`、8083 却仍 `ready:true` —— 也就是一个**谁都不认的 DeepSeek 引擎**在跑。
+
+**成因**：`/api/switch` 每次都无条件开一个新线程跑 `start_strata`。DeepSeek 的切换要 `wait_for_engine`
+三五分钟；这期间又点 Basalt，Basalt 分支先清理（那时 DeepSeek 的进程还没被 Popen 出来）、再启动；
+随后 DeepSeek 那条线程才把 `serve\server.py` + `strata-dsv41.exe` 拉起来 → 它既不是 current，也没人持有句柄，
+白占 19 GB。Basalt 一提问，空闲内存只剩二三百兆，直接撞引擎自带的 1 GB 硬地板。
+
+**当时的处置**：`taskkill /f /t /pid 33540` 清掉 33540 / 17576 / 19392，空闲内存 6.5 GB → 32.4 GB；
+直连 8088 `/v1/chat/completions` 实测 3.9 s 返回、decode 160 tok/s，不再报 RAM critical。
+
+**代码修复（`Strata\bsai_model_manager.py`，需管理器重启后生效）**：
+1. `_SWITCH_LOCK`：`/api/switch` 非阻塞抢锁，抢不到立刻回 409 `{busy:true, error:"另一次切换正在进行…"}`，
+   不再并发跑两个 `start_strata`。
+2. 五个档位分支全部改成 `if not wait_for_engine(...): raise` —— 引擎没真的应答就不再登记 current（原来无条件赋值）。
+3. 新增 `_finish_switch(model, port)`：登记 current + 在切换完成后再 `clear_orphan_engines` 补一刀
+   （排掉本档自家镜像名），专治「本档加载期间才冒出来的别家孤儿」。
+4. `/api/current` 额外返回 `switching` / `switch_error` / `switch_error_model`，遮罩据此在失败时立刻摊开原因，不再干等 10 分钟。
+5. 前端 `app.js` 同步：409 busy 给友好提示、`switch_error` 直达、缓存串升 `?v=bsai5`（三处副本）。
+
+**待办**：管理器进程（PID 27712，启动参数 `bsai_model_manager.py basalt`）仍是旧代码，重启后 1–4 才生效；
+重启只会重开 8081 等待页，已加载的引擎不受影响。

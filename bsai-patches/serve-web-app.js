@@ -948,19 +948,26 @@ async function send(autoText, searchDepth = 0) {
   body.max_tokens = +settings.max || 16384;  // Max output length for all models
   // 引擎从不截断：prompt + max_tokens 超过上下文就整单拒绝。这里先按上下文留足余量。
   if (caps.ctx) body.max_tokens = Math.max(256, Math.min(body.max_tokens, caps.ctx - Math.min(4096, Math.round(caps.ctx * 0.25))));
-  // 慢引擎（DeepSeek 2bpw：路由专家在内存里跑，一张图 1-3 分钟，三帧 5-10 分钟）。
-  // 回答压到 640 tokens（长回答纯属白等），多帧时先讲清要等多久，免得用户以为死机。
+  // 慢引擎（DeepSeek 2bpw：路由专家在内存里跑，实测 0.8–2 tok/s，一张图 1-3 分钟，三帧 5-10 分钟）。
+  // 以前这里把回答硬砍到 640 tokens，写歌/长文一律被截断；而且 server 侧 max_tokens 连 thinking 一起算，
+  // 640 里先花掉一半思考、剩下的写两句就停（19:16 那首《归期》停在「** 【」就是这个）。
+  // 现在只报时间预期，不再替用户砍答案：未显式设上限时给 4096，要更长改 Settings > Max output tokens。
   const slowEngine = /deepseek/i.test(String(caps.model || health.model || ""));
   if (slowEngine) {
-    body.max_tokens = Math.min(body.max_tokens, 640);
+    if (!settings.max && body.max_tokens > 4096) body.max_tokens = 4096;
     let pics = 0;
     for (let i = messages.length - 1; i >= 0; i--) {
       if (messages[i].role === "user") { pics = (messages[i].images || []).length; break; }
     }
+    const mins = Math.max(1, Math.round(body.max_tokens / 60));   // 按 1 tok/s 粗估，思考也算在额度里
     if (pics > 1) {
       toast("info", "Slow engine",
             `${pics} frames on this engine take roughly ${pics * 2}-${pics * 3} minutes (the experts run from RAM). `
-            + "Keep the page open: the server now waits up to 30 minutes before giving up.", 9000);
+            + `Answer budget ${fmt(body.max_tokens)} tokens (~${mins} min at 1 tok/s). Keep the page open.`, 9000);
+    } else if (body.max_tokens >= 1200) {
+      toast("info", "Long answer on a slow engine",
+            `Up to ${fmt(body.max_tokens)} tokens this turn (~${mins} min at ~1 tok/s, thinking counts too). `
+            + "Press Stop any time — what is already written stays.", 9000);
     }
   }
   if (projectionLoaded()) body.experimental_speed_projection = !!settings.esp;
@@ -1032,6 +1039,14 @@ async function send(autoText, searchDepth = 0) {
     const secs = (performance.now() - firstAt) / 1000;
     m.meta = `${fmt(n)} tokens${secs > 0.25 ? ` · ${fmt(n / secs, 1)} tok/s` : ""}${m.stopped ? " · stopped" : ""}` +
              (projectionLoaded() ? (settings.esp ? " · projection on" : " · projection off") : "");
+    // 撞到 max_tokens 就明说：server 侧这个额度连 thinking 一起算，不说清楚用户只会以为模型自己写不下去
+    if (!m.stopped && n >= body.max_tokens * 0.98) {
+      m.cut = true;
+      m.meta += ` · hit the ${fmt(body.max_tokens)}-token limit (cut)`;
+      toast("warn", "Answer cut at the token limit",
+            `This turn stopped at max_tokens = ${fmt(body.max_tokens)} (thinking counts toward it too). `
+            + "Raise Settings > Max output tokens for longer answers, or press Stop and say \"continue\".", 9000);
+    }
   } else if (m.stopped) {
     m.meta = "Stopped";
   }
@@ -1645,53 +1660,94 @@ $("img-form").onsubmit = async (ev) => {
 // ------------------------------------------------------------------ BSAI Model Switcher
 const MANAGER_URL = "http://127.0.0.1:8081";
 
-async function loadCurrentModel() {
-  try {
-    const r = await fetch(`${MANAGER_URL}/api/current`);
-    const j = await r.json();
-    if (j.current) {
-      highlightCurrentModel(j.current);
-      $("model-status").textContent = `Current model: ${labelOf(j.current)}`;
-    }
-  } catch (e) {
-    $("model-status").textContent = "The model management service is not running; start it with the launch script.";
-  }
+// 当前档状态：页面不再只在打开时取一次 /api/current。
+// 旧做法是「打开页面快照一次」，而管理器要等引擎真正就绪才把 current 改成新档，
+// 浏览器却可能先一步落到新端口 —— 于是界面一直显示上一档（例如明明已切到 1214 普通档，
+// 标题还写着 dspark），看着就像「切不过去」。现在改为轮询 + 严格按档位比对。
+const MODEL_STATE = {current: null, at: 0, busy: false};
+const MODEL_PORTS = {flint: 8082, deepseek: 8083, qwen4: 8084, qwen4s: 8086, basalt: 8088};
+const MODEL_LAND = {basalt: 8087};   // basalt 引擎在 8088，8087 是就绪后才挂上的代理页
+
+function modelPortOf(model) {
+  const key = String(model || "").split(":")[0];
+  return MODEL_PORTS[key] || 8080;
 }
 
-function highlightCurrentModel(model) {
-  const dsCurrent = String(model || "").indexOf("deepseek") === 0;
-  document.querySelectorAll(".model-item").forEach(el => {
-    if (el.dataset.model === model || (dsCurrent && el.dataset.model === "deepseek")) {
-      el.style.background = "rgba(0,212,255,0.15)";
-      el.style.border = "1px solid rgba(0,212,255,0.5)";
-    } else {
-      el.style.background = "rgba(255,255,255,0.05)";
-      el.style.border = "1px solid transparent";
-    }
+// 只点亮「和当前档完全相等」的那一行。早先为了兜底，任何 deepseek 变体都会
+// 顺手点亮主档「1214」按钮，结果两行同时像选中，更容易误会成切换没生效。
+function paintModelState(model, force) {
+  const m = model || null;
+  const text = m ? labelOf(m) : "管理服务未运行";
+  // 3 秒一次轮询，状态没变就别重写 DOM（否则会把下拉项上的 hover 高亮抹掉）
+  if (!force && m === MODEL_STATE.current && text === paintModelState._lastText) return;
+  paintModelState._lastText = text;
+  MODEL_STATE.current = m;
+  MODEL_STATE.at = Date.now();
+  const bottom = document.getElementById("bsai-current-model");
+  const side = document.getElementById("bsai-sidebar-model");
+  const status = document.getElementById("model-status");
+  const info = (LIVE_MODELS || {})[m] || {};
+  if (bottom) { bottom.textContent = text; if (info.hint) bottom.title = info.hint; }
+  if (side) { side.textContent = text; if (info.hint) side.title = info.hint; }
+  if (status) status.textContent = `Current model: ${text}`;
+  document.querySelectorAll(".bsai-quick-model").forEach(el => {
+    const on = !!model && el.dataset.model === model;
+    el.style.background = on ? "rgba(0,212,255,0.15)" : "rgba(255,255,255,0.06)";
+    el.style.borderColor = on ? "rgba(0,212,255,0.3)" : "rgba(255,255,255,0.1)";
+    el.style.color = on ? "#00d4ff" : "#ccc";
+  });
+  document.querySelectorAll(".bsai-dd-item").forEach(el => {
+    const on = !!model && el.dataset.model === model;
+    el.style.background = on ? "rgba(0,212,255,0.15)" : "transparent";
+    el.style.boxShadow = on ? "inset 3px 0 0 0 #00d4ff" : "none";
+    el.style.fontWeight = on ? "600" : "400";
   });
 }
 
+function highlightCurrentModel(model) { paintModelState(model); }
+
 async function switchModel(model) {
   const shown = labelOf(model);
-  if (!confirm(`Switch to the ${shown} model?\nThe engine restarts and takes 1-2 minutes.`)) {
+  const port = modelPortOf(model);
+  const land = MODEL_LAND[String(model).split(":")[0]] || 0;
+  const isDeepseek = String(model).indexOf("deepseek") === 0;
+  const eta = isDeepseek
+    ? "DeepSeek 整包重载约 2–4 分钟（实测约 3 分 20 秒）：要把十几 GB 热点专家重新读进内存，期间对话会中断"
+    : "引擎重启约 1-2 分钟，期间不能对话";
+
+  // 点到的就是正在用的这一档：先说清楚，再问要不要强制重启。
+  // 以前这里照样重启一次，用户看不到任何变化，只会觉得「怎么切都切不过去」。
+  if (model === MODEL_STATE.current && Date.now() - MODEL_STATE.at < 3600000) {
+    if (!confirm(`当前已经在用「${shown}」。\n要强制重启这一档的引擎吗？（一般只在卡住/显存没释放时才需要）`)) {
+      paintModelState(MODEL_STATE.current);
+      return;
+    }
+  } else if (!confirm(`切换到「${shown}」？\n${eta}。\n\n切换会显示实时进度，就绪后自动跳转。`)) {
+    paintModelState(MODEL_STATE.current);   // 取消后把高亮还原成真实当前档，别留下假选中
     return;
   }
-  
-  // Show fullscreen loading overlay
+
   const overlay = document.createElement('div');
   overlay.style.cssText = `
     position: fixed; top: 0; left: 0; width: 100%; height: 100%;
     background: rgba(0,0,0,0.95); z-index: 9999;
     display: flex; flex-direction: column; align-items: center; justify-content: center;
-    color: white; font-size: 24px; gap: 20px;
+    color: white; font-size: 20px; gap: 16px; padding: 24px; text-align: center;
   `;
   overlay.innerHTML = `
-    <div style="font-size: 48px;">🔄</div>
-    <div>Switching to the ${shown} model...</div>
-    <div class="wait-text" style="font-size: 16px; color: #888;">The model is loading, please wait...</div>
+    <div style="font-size: 44px;">🔄</div>
+    <div>正在切换到 ${shown}</div>
+    <div id="sw-phase" style="font-size: 15px; color: #9aa; max-width: 640px; line-height: 1.6;">正在停止旧引擎…</div>
+    <div id="sw-sec" style="font-size: 13px; color: #667;">已等待 0 分 00 秒</div>
+    <div id="sw-err" style="font-size: 14px; color: #ff6b6b; max-width: 640px; white-space: pre-wrap;"></div>
+    <a href="http://127.0.0.1:8081/workbench" style="color:#6ee7b7;font-size:13px;">← 不等了，回 BSAI 工作台</a>
   `;
   document.body.appendChild(overlay);
-  
+  const phaseEl = overlay.querySelector("#sw-phase");
+  const secEl = overlay.querySelector("#sw-sec");
+  const errEl = overlay.querySelector("#sw-err");
+  const t0 = Date.now();
+
   try {
     const r = await fetch(`${MANAGER_URL}/api/switch`, {
       method: "POST",
@@ -1700,20 +1756,71 @@ async function switchModel(model) {
     });
     const j = await r.json();
     if (j.error) throw new Error(j.error);
-    
-    // Immediately redirect to waiting page on 8081 (never goes down!)
-    // carry the target model: Flint polls 8082 on the waiting page and jumps there, without touching Strata on 8080
-    setTimeout(() => {
-      window.location.href = "http://127.0.0.1:8081/wait?model=" + encodeURIComponent(model);
-    }, 500);
-    
   } catch (e) {
-    overlay.innerHTML = `
-      <div style="font-size: 48px;">❌</div>
-      <div>Switch failed</div>
-      <div style="font-size: 16px; color: #888;">${e.message || e}</div>
-    `;
+    const msg = String(e.message || e);
+    errEl.textContent = /另一次切换/.test(msg)
+      ? msg + "\n（这次没有发起重复切换，等上一步走完再点一次即可）"
+      : "切换请求失败：" + msg + "\n（管理器 8081 是否还在？）";
+    phaseEl.textContent = "未开始切换，当前档没有变化。";
+    return;
   }
+
+  // 自己盯进度：/api/current 确认「哪一档接管了」，/api/ready 确认「引擎真的应答了」。
+  // 管理器只在引擎完全就绪后才把 current 改成新档，所以两个条件都满足才算切完。
+  // 阶段文案按实测写：DeepSeek 整包 2–4 分钟（1017 实测 3 分 20 秒），这段时间 8083 打不开是正常的；
+  // 开头几十秒里「端口还在应答」其实是上一档引擎在收尾，绝不能写成「管理器还是旧档」——那只会让人以为切不过去。
+  const mmss = (s) => `${Math.floor(s / 60)} 分 ${String(s % 60).padStart(2, "0")} 秒`;
+  const loadWindow = isDeepseek ? 240 : 150;          // 正常加载窗口，这段时间内不做「旧档未换」的判断
+  const tick = async () => {
+    const sec = Math.round((Date.now() - t0) / 1000);
+    secEl.textContent = `已等待 ${mmss(sec)}`;
+    let cur = null;
+    let ready = false;
+    let st = {};
+    try {
+      const rr = await fetch(`${MANAGER_URL}/api/current`, {cache: "no-store"});
+      st = await rr.json();
+      cur = st.current;
+    } catch (e) {}
+    try {
+      const rq = await fetch(`${MANAGER_URL}/api/ready?port=${port}&land=${land}`, {cache: "no-store"});
+      ready = !!(await rq.json()).ready;
+    } catch (e) {}
+
+    // 管理器那边切换已经失败（引擎没起来、显存/内存不够等）：直接把原因摊开，别让人等到 10 分钟
+    if (st && st.switch_error && st.switch_error_model === model && !st.switching) {
+      phaseEl.textContent = `切换「${shown}」失败，已中止（当前档仍是「${cur ? labelOf(cur) : "上一档"}」）。`;
+      errEl.textContent = st.switch_error;
+      return;
+    }
+
+    if (cur === model && ready) {
+      phaseEl.textContent = "已就绪，正在打开工作台…";
+      setTimeout(() => {
+        window.location.href = `http://127.0.0.1:${land || port}/?_=${Date.now()}`;
+      }, 300);
+      return;
+    }
+    if (cur === model) {
+      phaseEl.textContent = `「${shown}」已接管，正在等引擎 HTTP 就绪…（已 ${mmss(sec)}）`;
+    } else if (sec < loadWindow) {
+      phaseEl.textContent = ready
+        ? `上一档引擎还在收尾，新档马上接管（已 ${mmss(sec)}；整包实测约 3 分 20 秒）…`
+        : `正在加载「${shown}」：读权重、把热点专家装回内存（已 ${mmss(sec)}，通常 ${isDeepseek ? "2–4 分钟" : "1–2 分钟"}；\n这期间 ${port} 端口打不开是正常的，不影响后台）…`;
+    } else if (ready) {
+      phaseEl.textContent = `引擎端口已在应答，但管理器登记的当前档仍是「${cur ? labelOf(cur) : "上一档"}」，继续等它换成「${shown}」…（已 ${mmss(sec)}）`;
+    } else {
+      phaseEl.textContent = `仍在加载「${shown}」（已 ${mmss(sec)}）…`;
+    }
+    if (sec > 600) {
+      phaseEl.textContent = `超过 10 分钟仍未登记「${shown}」，不再自动等。`;
+      errEl.textContent = "可能引擎已在后台跑起来（点上面工作台直接看），也可能启动失败——"
+        + "查插件目录下 Strata\\strata-deepseek-*.log 最后几行。";
+      return;
+    }
+    setTimeout(tick, 2000);
+  };
+  tick();
 }
 
 // Init model switcher
@@ -1759,8 +1866,10 @@ function labelOf(key, models) {
   }
   // DeepSeek 主档一律用管理器给的实时档位名（含 1214 / 1017 版本号），
   // 静态表只在 /api/models 取不到时兜底，否则会把版本号吞掉、几档看起来一样。
+  // 再补一个「长输出」后缀：dspark 那档写着「短输出加速」，主档不写就会让人以为
+  // 两档是同一个东西，切过去「看不出变化」。
   if (key === "deepseek" && (info.label || info.desc)) {
-    return `🧠 ${info.label || info.desc}${tail}`;
+    return `🧠 ${info.label || info.desc} · 长输出（无投机）${tail}`;
   }
   return (BS_MODELS[key] || info.label || info.desc || key) + tail;
 }
@@ -1815,43 +1924,27 @@ async function injectDeepseekQuickButtons() {
 }
 
 
-// Global: load current running model from manager service
-async function loadCurrentModel() {
-  for (let i = 0; i < 30; i++) {
-    try {
-      const r = await fetch(`${MANAGER_URL}/api/current`);
-      const j = await r.json();
-      if (j.current) {
-        // Update bottom label
-        const bottomLabel = document.getElementById("bsai-current-model");
-        if (bottomLabel) bottomLabel.textContent = labelOf(j.current);
-        // Update sidebar label
-        const sidebarLabel = document.getElementById("bsai-sidebar-model");
-        if (sidebarLabel) sidebarLabel.textContent = labelOf(j.current);
-        // 当前档的用途提示：悬停 label 即读，不用记哪档配哪个场景
-        const curInfo = (LIVE_MODELS || {})[j.current] || {};
-        if (sidebarLabel && curInfo.hint) sidebarLabel.title = curInfo.hint;
-        if (bottomLabel && curInfo.hint) bottomLabel.title = curInfo.hint;
-        // Highlight all quick buttons
-        document.querySelectorAll(".bsai-quick-model").forEach(b => {
-          if (b.dataset.model === j.current) {
-            b.style.background = "rgba(0,212,255,0.15)";
-            b.style.borderColor = "rgba(0,212,255,0.3)";
-            b.style.color = "#00d4ff";
-          } else {
-            b.style.background = "rgba(255,255,255,0.06)";
-            b.style.borderColor = "rgba(255,255,255,0.1)";
-            b.style.color = "#ccc";
-          }
-        });
-        return j.current;
-      }
-    } catch (e) {}
-    await new Promise(resolve => setTimeout(resolve, 2000));
+// Global: 取一次当前档（供初始化与轮询复用），一律以 /api/current 为准
+async function loadCurrentModel(silent) {
+  if (MODEL_STATE.busy) return MODEL_STATE.current;
+  MODEL_STATE.busy = true;
+  try {
+    const r = await fetch(`${MANAGER_URL}/api/current`, {cache: "no-store"});
+    const j = await r.json();
+    if (j && j.current) {
+      paintModelState(j.current);
+      return j.current;
+    }
+  } catch (e) {
+    if (!silent) {
+      const sidebarLabel = document.getElementById("bsai-sidebar-model");
+      if (sidebarLabel) sidebarLabel.textContent = "管理服务未运行（8081）";
+      const status = document.getElementById("model-status");
+      if (status) status.textContent = "The model management service is not running; start it with the launch script.";
+    }
+  } finally {
+    MODEL_STATE.busy = false;
   }
-  // Failed after retries
-  const sidebarLabel = document.getElementById("bsai-sidebar-model");
-  if (sidebarLabel) sidebarLabel.textContent = "Management service not running";
   return null;
 }
 
@@ -1872,6 +1965,8 @@ async function initBottomModelSwitcher() {
   Object.keys(models).forEach((key) => {
     const info = models[key] || {};
     const item = document.createElement("div");
+    item.className = "bsai-dd-item";
+    item.dataset.model = key;
     item.style.cssText = "padding: 8px 12px; cursor: pointer; font-size: 13px; hover: background: rgba(0,212,255,0.1);";
     fillModelItem(item, key, models);
     if (info.ready === false) item.style.opacity = "0.45";
@@ -1913,6 +2008,8 @@ async function initBottomModelSwitcher() {
     Object.keys(models).forEach((key) => {
       const info = models[key] || {};
       const item = document.createElement("div");
+      item.className = "bsai-dd-item";
+      item.dataset.model = key;
       item.style.cssText = "padding: 8px 12px; cursor: pointer; font-size: 13px; color: #ccc;";
       fillModelItem(item, key, models);
       if (info.ready === false) item.style.opacity = "0.45";
@@ -1948,18 +2045,9 @@ async function initBottomModelSwitcher() {
   
   quickBtns.forEach(btn => {
     btn.addEventListener("click", () => {
-      const model = btn.dataset.model;
-      // Update active style
-      quickBtns.forEach(b => {
-        b.style.background = "rgba(255,255,255,0.06)";
-        b.style.borderColor = "rgba(255,255,255,0.1)";
-        b.style.color = "#ccc";
-      });
-      btn.style.background = "rgba(0,212,255,0.15)";
-      btn.style.borderColor = "rgba(0,212,255,0.3)";
-      btn.style.color = "#00d4ff";
-      // Switch model
-      switchModel(model);
+      // 不再「点一下就点亮」：以前即使 confirm 被取消，按钮也已经变成当前色，
+      // 界面上就出现两档同时像选中。高亮统一由 paintModelState 按 /api/current 刷。
+      switchModel(btn.dataset.model);
     });
   });
 
@@ -2182,15 +2270,28 @@ async function initBottomModelSwitcher() {
   }
 }
 
+// 当前档要持续对账：切换是异步的（管理器等引擎完全就绪才改 current），
+// 页面只在打开时取一次就会出现「机器已经切到 1214，标题还写着 dspark」。
+function startModelStatePolling() {
+  if (startModelStatePolling._started) return;
+  startModelStatePolling._started = true;
+  loadCurrentModel();
+  setInterval(() => { if (!document.hidden) loadCurrentModel(true); }, 3000);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) loadCurrentModel(true); });
+  window.addEventListener("focus", () => loadCurrentModel(true));
+}
+
 // Init when DOM ready
 if (document.readyState === "loading") {
   document.addEventListener("DOMContentLoaded", () => {
     initBottomModelSwitcher();
     initBsaiSidebar();
+    startModelStatePolling();
   });
 } else {
   initBottomModelSwitcher();
   initBsaiSidebar();
+  startModelStatePolling();
 }
 
 // ===== BSAI Sidebar Logic =====
