@@ -8,6 +8,29 @@
 
 ## Latest release / 最新版本
 
+### DeepSeek 看图/视频 NaN 根治（2026-12-20）/ the router-NaN on pictures and video, fixed
+
+**中文**：工作台在 `4 专家 + 流式` 档分析视频时红字 `the model's numbers went non-finite (NaN reached the router)`、对话被丢弃。三层原因叠在一起，全部已修。
+
+| 层 | 现象（实测复现） | 修法 |
+|---|---|---|
+| 显存余量不足 | `--reserve-mib 1536` 在 ComfyUI 常驻 2.3 GB 时只剩 **800 MiB** 空闲，**纯文本 624 token 和单图 529 token 都 100% NaN** | 五档 `--reserve-mib` 统一 **3072**（留 ~1.9 GB）；`apply_bsai_patches()` 会自动把低于 3072 的档位提到 3072，原件留 `.bak_reserve` |
+| 单请求多图 | 即使留够显存，**一次 ≥2 张图必 NaN**（3 图 1515 token，0 生成） | `serve/ds_pictures.py` 把一次请求的多张图**竖排合成一张网格图**，prompt 只留一个图片占位；`BSAI_DS_NO_MERGE=1` 可关掉做对照 |
+| 单图吃满 1024 image token | 合并后的竖长图撑满 1024 token（1027 token prompt）同样 NaN | 图片 token 上限从 pack 的 1024 压到 **512**；`BSAI_DS_MAX_IMAGE_TOKENS=<N>` 覆盖（0 = 用 pack 原值） |
+
+**修复后实测**（RTX 5090 Laptop 24 GB，ComfyUI 常驻 2.3 GB，`4 专家 + 流式` 档）：
+
+| 请求 | 修复前 | 修复后 |
+|---|---|---|
+| 纯文本 624 token | NaN，0 生成 | 200，prompt 120.9 s，16 tok |
+| 单图 529 token | NaN，0 生成 | 200，prompt 140.2 s，16 tok |
+| 3 张图（服务端合并） | NaN，1515 token，0 生成 | **200，1 picture，521 token，prompt 124.9 s，16 tok**，模型正确识别"三张竖排相同图" |
+| 3 帧网格图 1397 token（未压 token 上限） | — | 200，48 tok，1.0 tok/s |
+
+代价与收益：单图 token 预算减半（细节略降），但 **prefill 从 1515 token / 232 s 降到 521 token / 125 s**，且不再丢对话。视频分析现在是"3 帧 → 1 张竖排网格 → 1 picture"，内容全保留。
+
+**English**: three failures stacked. (1) `--reserve-mib 1536` left only ~800 MiB free with ComfyUI holding 2.3 GB, and *every* request — 624-token text, 529-token single picture — went NaN; all five builds now use **3072** (~1.9 GB free), and `apply_bsai_patches()` raises any lower value automatically (`.bak_reserve` keeps the original). (2) With room to spare, **two or more pictures in one request still went NaN**; `serve/ds_pictures.py` now stacks them into one contact sheet (`BSAI_DS_NO_MERGE=1` opts out). (3) A single picture filling the pack's 1024-token budget also went NaN; the cap is now **512** (`BSAI_DS_MAX_IMAGE_TOKENS`). Measured after the fix: text 624 tok → 200; one picture 529 tok → 200; three pictures → one 521-token picture → 200 in 124.9 s.
+
 > ⚠️ **Weights are not in Git / 权重不在 Git 里**：拉代码只得到插件、run json 模板与 UI 补丁。DeepSeek V4.1 五档还需要 3 个权重目录（506.6 GB）与 3 份 pack（28 MB）单独下载 → 见 [Model weights & packs — download separately](#model-weights--packs--download-separately--权重与-pack--必须单独下载)。
 
 ### DeepSeek V4.1 · 1214 四档：普通 / dspark / 4 专家 / 4 专家+流式（2026-12-19）/ 1214 four builds: plain + dspark + 4-experts + 4-experts&stream

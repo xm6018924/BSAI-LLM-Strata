@@ -14,7 +14,7 @@
     "--dspark-conf",
     "0.65",
     "--reserve-mib",
-    "1536"
+    "3072"
   ],
   "cwd": ".",
   "tokenizer": "..\\..\\..\\models\\LLM\\Qwen3.8-Flash-Next\\Strata-data\\packs\\deepseek-v4.1-flash-ist-das-2.00bpw\\tokenizer",
@@ -48,7 +48,7 @@
     "--dspark-conf",
     "0.65",
     "--reserve-mib",
-    "1536"
+    "3072"
   ],
   "engine_silence_s": 1800
 }

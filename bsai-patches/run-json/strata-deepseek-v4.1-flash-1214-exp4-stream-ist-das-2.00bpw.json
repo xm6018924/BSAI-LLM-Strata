@@ -16,7 +16,7 @@
     "--experts",
     "4",
     "--reserve-mib",
-    "1536"
+    "3072"
   ],
   "cwd": ".",
   "tokenizer": "..\\..\\..\\models\\LLM\\Qwen3.8-Flash-Next\\Strata-data\\packs\\deepseek-v4.1-flash-1214-ist-das-2.00bpw\\tokenizer",
@@ -53,7 +53,7 @@
     "--experts",
     "4",
     "--reserve-mib",
-    "1536"
+    "3072"
   ],
   "engine_silence_s": 1800
 }

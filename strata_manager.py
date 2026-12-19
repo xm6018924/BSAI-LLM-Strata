@@ -363,6 +363,7 @@ class StrataManager:
             ("serve-web-index.html", os.path.join("serve", "web", "index.html")),
             ("serve-web-bsai-logo.png", os.path.join("serve", "web", "bsai-logo.png")),
             ("serve-server.py", os.path.join("serve", "server.py")),
+            ("serve-ds-pictures.py", os.path.join("serve", "ds_pictures.py")),
             ("serve-bsai-model-manager.py", "bsai_model_manager.py"),
         ]
         applied = 0
@@ -399,6 +400,42 @@ class StrataManager:
                     print(f"[BSAI-LLM-Strata] run json 补回失败 {name}: {e}")
             if restored:
                 print(f"[BSAI-LLM-Strata] 已补回 {restored} 份 run json（缺失的档位配置）。")
+            # 已有的 run json 不覆盖，但 --reserve-mib 低于 3072 的必须提到 3072：
+            # 1536 在这台 24 GB 卡 + ComfyUI 常驻 2.3 GB 时只剩 ~800 MiB 空闲，
+            # prefill 的临时 buffer 分配失败会让 router 的 gate 输入变 NaN（"the model's
+            # numbers went non-finite"），单图/纯文本请求都会整单失败。3072 留 ~1.9 GB，
+            # 实测文本 624 token、单图 529 token、三帧拼图 1397 token 全部正常。
+            _raised = 0
+            for name in sorted(os.listdir(run_json_dir)):
+                if not name.lower().endswith(".json"):
+                    continue
+                dst = os.path.join(strata_dir, name)
+                if not os.path.isfile(dst):
+                    continue
+                try:
+                    with open(dst, "r", encoding="utf-8") as f:
+                        cfg = json.load(f)
+                    changed = False
+                    for key in ("args", "args_written"):
+                        a = cfg.get(key) or []
+                        if "--reserve-mib" in a:
+                            i = a.index("--reserve-mib")
+                            if i + 1 < len(a):
+                                try:
+                                    if int(a[i + 1]) < 3072:
+                                        a[i + 1] = "3072"
+                                        changed = True
+                                except (TypeError, ValueError):
+                                    pass
+                    if changed:
+                        shutil.copy2(dst, dst + ".bak_reserve")
+                        with open(dst, "w", encoding="utf-8") as f:
+                            json.dump(cfg, f, ensure_ascii=False, indent=2)
+                        _raised += 1
+                except Exception as e:
+                    print(f"[BSAI-LLM-Strata] run json reserve-mib 提升失败 {name}: {e}")
+            if _raised:
+                print(f"[BSAI-LLM-Strata] 已把 {_raised} 份 run json 的 --reserve-mib 提到 3072（防 router NaN）。")
 
     @staticmethod
     def _find_system_python():
