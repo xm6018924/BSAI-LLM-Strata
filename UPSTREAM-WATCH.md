@@ -3,13 +3,13 @@
 追踪对象：`Niko1221/Strata` Releases（App 打包，内含 control / 引擎两个组件版本）
 追踪方式：每日定时任务自动比对，无变化只记一行，出现明显提速才主动通知。
 
-## 基线快照（2026-12-16 升级后）
+## 基线快照（2026-12-19 升级后）
 
 | 项目 | 本机 | 上游最新 | 备注 |
 |---|---|---|---|
-| 上游 tag | — | v0.2.33（2026-12-16） | App 版本号 |
-| control | 0.1.82 | 0.1.83 | 落后一个小版本；0.1.83 无 Qwen4 提速改动 |
-| 引擎（NVIDIA） | 主引擎 0.1.81（`fb649f5f43bb+cuda13.0`）/ q4_lite 0.1.81 | 0.1.83 | 落后；0.1.83 对 RTX 40/50 明确「no change」 |
+| 上游 tag | — | v0.2.34（2026-12-18） | App 版本号 |
+| control | 0.1.84（main/q4s）、0.1.77 源码（deepseek，钉旧档） | 0.1.84 | 已对齐；0.1.84 仍退役 dsv41，8083 继续用 `Strata` 源码检出 |
+| 引擎（NVIDIA） | 主引擎 0.1.84 / q4_lite 0.1.84 | 0.1.84 | 已对齐；CUDA 侧与 0.2.33 逐位同 logits |
 | Qwen4 数据形态 | `main\compact\`（dense GGUF + Q4S pack + profile + mtp/rt + vision mmproj） | — | 本地一次性转换，不再用 `--model *.strata` 直读 |
 | Basalt | 0.7.3 | — | 不属 Strata，不追踪 |
 
@@ -33,3 +33,6 @@
 | 2026-12-16 | v0.2.32 | 0.1.82 | 0.1.81 | **明显提速** | Qwen4 并入主 `strata` 引擎；Compact 档预填 1526→6101（24GB 卡）；实更实测写作 +19%~+33%；MTP 草稿层恢复。已通知待批 |
 | 2026-12-16 | v0.2.32 | 0.1.82 | 0.1.81 | 已执行升级 | control 0.1.78→0.1.82（BSAI 皮肤补丁已移植、webfiles 路径 bug 修正）；引擎 0.1.77→主 0.1.81 + q4_lite 0.1.81；Compact 转主引擎形态（`main\compact\` 5.97 GB，本地转换 6 分钟）；8086 配置改 `--pack/--native/--kv int8 --spec 2`。待用户试跑验收 |
 | 2026-12-17 | v0.2.33 | 0.1.83 | 0.1.83 | 不提速 | 主引擎迁移只写给 AMD（我们 0.2.32 已迁）；RTX 40/50 原文「no change」；RTX30 位精确内核只覆盖 3090/A5000/A6000；GGUF 校准专家序在 24 GB 卡「no steady writing gain」，且本机 `profile.bin` 本就已校准；DFlash2 只是修了 0.2.32 找错目录的 bug，速度与 MTP 相当（0.88–1.15×）；其余为 Windows 停止提示、qwen4_ple 误报等体验修复。不动引擎 |
+| 2026-12-18 | v0.2.33 | 0.1.83 | 0.1.83 | 无新版本 | 上游最新仍是 v0.2.33（published 2026-12-16），无新发布；本机 control 0.1.82 / 引擎 0.1.81 维持不动 |
+| 2026-12-19 | v0.2.34 | 0.1.84 | 0.1.84 | 不提速 | 提速全在 AMD（R9700 预填 ×2.08–2.95、写作 +6%~+28%；7900 +17%~+29%；Strix Halo +2%~+13%）；NVIDIA 侧唯一提速开关 STRATA_SM120_PERF 明确只覆盖 RTX 5080/5090/**桌面版**与 PRO 6000，原文「laptops…unchanged」，且 RTX 5080 实测仅写作 +0.2%~+3.5%；CUDA Qwen4 引擎与 0.2.33 逐位同 logits（RTX 5070 Compact），无 kernel 变更；KQP 在 NVIDIA 默认关（待后续按卡给默认）；KQP_CUDA_FAST 只作用于 GGUF Q2_K/Q3_K 专家层，本机 Compact 是 q4s pack 不吃；其余为 NVIDIA 自 0.2.32 起的 `--vram-reserve`/parallel 配置迁移、学习型专家档案复用等 bug 修复。不动引擎 |
+| 2026-12-19 | v0.2.34 | 0.1.84 | 0.1.84 | 已执行升级（用户指令） | 新增 `Strata-0.1.84`（app.js/index.html/logo/webfiles 皮肤/视觉上报 3 处全打）；主引擎与 q4_lite 装 0.1.84-cuda13；主档 4 份 config 与 8086 `strata-q4-run-8086.json`（exe/cwd/lib_dirs/vision 全部）重绑 0.1.84；角色 main/q4s→`Strata-0.1.84`，deepseek 仍 `Strata`(0.2.9, control 0.1.77)；verify 16/16 ✅。按用户要求未启动任何服务 |
