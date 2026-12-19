@@ -8,38 +8,79 @@
 
 ## Latest release / 最新版本
 
-### DeepSeek V4.1 · 1214 双档：普通 / dspark 短输出加速（2026-12-19）/ 1214 dual builds: plain + dspark
+### DeepSeek V4.1 · 1214 四档：普通 / dspark / 4 专家 / 4 专家+流式（2026-12-19）/ 1214 four builds: plain + dspark + 4-experts + 4-experts&stream
 
-**中文**：1214 现在在 8081 工作台里是**两个并列档**，同一套权重、只差推理参数，点一下即可切换；下拉与侧栏按钮**悬停即出用途提示**（第二行小字也常显）。
+**中文**：1214 现在在 8081 工作台里是**四个并列档**，同一套权重、只差推理参数，点一下即可切换；下拉与侧栏按钮**悬停即出用途提示**（第二行小字也常显）。
 
-| 档位（面板显示） | 引擎参数 | 该用在哪 | 实测（同 prompt / temperature=0 / 96 tokens，24 GB 卡） |
+| 档位（面板显示） | 引擎参数 | 该用在哪 | 实测（同 prompt / temperature=0 / 24 GB 卡） |
 |---|---|---|---|
 | `DeepSeek V4.1 · 1214 · 2.00 bpw` | `--dspark auto`（=不加载） | **默认档**：长提示词、长文、多轮长上下文 | prefill 116.8 s（0.7 tok/s），生成 0.77→0.87 tok/s，端到端 **240.9 s** |
-| `DeepSeek V4.1 · 1214 · 2.00 bpw · dspark 短输出加速` | `--dspark on --dspark-conf 0.65` | 短提示 + 长结构化输出（JSON/清单/脚本），生成段吃满 | prefill 122.9 s（0.6 tok/s），生成 0.88 tok/s（**+7%**，单段最高 +14%），端到端 **277.4 s（+15%）** |
+| `DeepSeek V4.1 · 1214 · 2.00 bpw · 4 专家加速` | `--experts 4` | **短交互首选**：问答、改写、卡片字段抽取；质量略降，重要任务回默认 | **短题均 20.7 s / 1.52 tok/s（13/15 对）**，长文 192 tok **136.5 s = 1.41 tok/s**，全程 446.6 s |
+| `DeepSeek V4.1 · 1214 · 2.00 bpw · 4 专家 + 流式加速` | `--experts 4` + `DS4_STREAM=1` | 只作对照，不建议日常用 | 短题均 38.1 s / 0.83 tok/s（前 5 题 57–87 s 被 PCIe lane 标定拖住），长文 1.34 tok/s，全程 714.5 s |
+| `DeepSeek V4.1 · 1214 · 2.00 bpw · dspark 短输出加速` | `--dspark on --dspark-conf 0.65` | 短提示 + 长结构化输出（JSON/清单/脚本），生成段吃满 | prefill 122.9 s（0.6 tok/s），生成 0.88 tok/s（**+7%**），端到端 **277.4 s（+15%）**；本轮四档对照中第 5 题起引擎进程直接消失 |
 
 - **为什么不是全局默认**：投机解码只省生成。本机预填只有 0.6–0.7 tok/s，长提示词的 prefill 占绝对多数，白付的验证成本盖过收益，端到端反而慢 15%。
+- **4 专家档是本轮唯一正收益**：每 token 取 4 个专家（原生 6），读取量 2.451→1.634 GB（**-33%**），G 盘/内存往返少三分之一；短题 1.52 tok/s、长文 1.41 tok/s，都是默认档的**两倍**。
+- **`DS4_STREAM=1` 在这台 24 GB 卡上是负收益**：引擎自己按请求实测 `66.68 against 45.75 ms (+45.8%)`、`53.66 against 44.81 ms (+19.7%)` 后**主动停用流式**（`it no longer streams them`），只剩 PCIe lane 标定与 2485 个专家读入内存的启动开销。
+- **dspark 档在四档对照里跑不完**：`--dspark on` 让每 token 读 3.3 倍字节，第 5 题时 `strata-dsv41.exe` 进程消失、8083 掉线（stderr 无 Python 栈，属引擎侧直接退出）。短输出场景仍可用，但别拿它跑长任务。
+- **默认 6 专家档在这台 64 GB 机器上也跑不完连续请求**：两轮 16 请求测试分别止于第 8 题和第 3 题，中间出现过 1874 token 的失控生成（`1874 generated in 1492394 ms`）与 573 s/1722 s 的单题卡顿；单请求仍正常（prefill 116.8 s、端到端 240.9 s）。**内存是关键变量**：同时驻留 Qwen4/Basalt 时 RAM 只剩十几 GB，崩溃概率明显升高；跑 DeepSeek 前先让其他大模型档退出。
 - **接受率不是瓶颈**：实测 `drafts 15 of 16 kept`、位置 1–4 全中（100%），第二轮 24/24 全中，所以 `--dspark-conf` 保持 0.65 就够，不必上调。
 - **draft 头也没法再压小**：`dspark-…-Q8_0.gguf` 名字骗人，专家层本来就是 MXFP4（6.72 GB / 7.43 GB）；用 Q6_K 重量化反而涨到 10.88 GB，已否决。
-- **引擎当流式权重按需读**：两档 `CUDA0 weights 8.43 GB, experts 12.82 GB (896 of 15744)` 完全一致，dspark 那 7.43 GB 不常驻显存——这解释了收益只有个位数。
 - **llama.cpp 里永远加载不了 dspark**：该文件 GGUF arch 是 `dflash`，`llama_context` 要 `ctx_other`，Python 绑定没有这个入口，直载必报 `ValueError: Failed to create llama_context`。节点侧已做自动转接：`BSAI_QwenModelLoader` 里选到 DeepSeek 系 gguf（`deepseek41`/`dflash`/`engram`）会转 8083 推理。
-- **档位文件**（新增一个档 = 复制 pack 目录 + 改一份 run json，面板自动出现）：
+- **档位文件**（新增一个档 = 一份 run json；不想多占磁盘就复用同一个 pack 目录）：
   - pack：`models\LLM\Qwen3.8-Flash-Next\Strata-data\packs\deepseek-v4.1-flash-{slug}\`（`ds4.txt` + `tensors.txt` + `engram.bin` + `expert-profile.bin` + `tokenizer\`，约 9 MB；`tensors.txt` 用 `../engram`、`../dspark` 指回 `models\LLM\DeepSeek\dsv41-1214\`）
-  - run json：`Strata\strata-deepseek-v4.1-flash-{slug}.json`（`--pack`/`--max-context 32768`/`--vision off`/`--dspark on|auto`/`--dspark-conf`）
-  - 管理器常量与分支：`strata_manager.py` 的 `_DEEPSEEK_1214_LABEL/_PACK/_JSON`、`_DEEPSEEK_1214_DSPARK_*`、`_DEEPSEEK_PACK_NAMES`、`list_builds()`、`ensure_running()`、`_launch_via_json(..., label=)`
+  - run json：`Strata\strata-deepseek-v4.1-flash-{slug}.json`（`--pack`/`--max-context 32768`/`--vision off`/`--experts N`/`--dspark on|auto`）
+  - 管理器常量与分支：`strata_manager.py` 的 `_DEEPSEEK_1214_*`（含 `_EXP4_*`/`_EXP4_STREAM_*`）、`_DEEPSEEK_PACK_NAMES`、`list_builds()`、`ensure_running()`、`_launch_via_json(..., label=)`；`bsai_model_manager.py` 的 `_DEEPSEEK_ORDER`/`_deepseek_display`/`_deepseek_hint`/`deepseek_variants()`
+  - **同 pack 多档靠显式注入**：`deepseek_variants()` 按 pack 目录扫描，一个 pack 只能生成一个档；exp4 / exp4-stream 与默认 1214 共用同一个 pack，所以由代码显式 `setdefault` 注入两条，改 pack 目录不会再自动多出档位。
 
-**English**: 1214 now appears as **two side-by-side builds** in the 8081 workbench — same weights, only the inference flags differ, one click to switch. Every entry carries a hover tooltip (plus a permanent small second line) that says which one to pick.
+**English**: 1214 now appears as **four side-by-side builds** in the 8081 workbench — same weights, only the inference flags differ, one click to switch. Every entry carries a hover tooltip (plus a permanent small second line) that says which one to pick.
 
-| Build (shown in the panel) | Engine flags | Use it for | Measured (same prompt / temperature=0 / 96 tokens, 24 GB card) |
+| Build (shown in the panel) | Engine flags | Use it for | Measured (same prompt / temperature=0 / 24 GB card) |
 |---|---|---|---|
 | `DeepSeek V4.1 · 1214 · 2.00 bpw` | `--dspark auto` (= not loaded) | **Default**: long prompts, long documents, multi-turn long context | prefill 116.8 s (0.7 tok/s), generation 0.77→0.87 tok/s, end-to-end **240.9 s** |
-| `DeepSeek V4.1 · 1214 · 2.00 bpw · dspark short-output boost` | `--dspark on --dspark-conf 0.65` | Short prompt + long structured output (JSON, checklists, scripts) | prefill 122.9 s (0.6 tok/s), generation 0.88 tok/s (**+7%**, up to +14% per segment), end-to-end **277.4 s (+15%)** |
+| `… · 4 专家加速` (4 experts) | `--experts 4` | **Short interactions**: Q&A, rewriting, field extraction; quality drops slightly, fall back to default for serious work | **short questions 20.7 s avg / 1.52 tok/s (13/15 correct)**, long doc 192 tok in **136.5 s = 1.41 tok/s**, whole run 446.6 s |
+| `… · 4 专家 + 流式加速` (4 experts + stream) | `--experts 4` + `DS4_STREAM=1` | Reference only, not for daily use | short 38.1 s avg / 0.83 tok/s (first 5 questions 57–87 s while the PCIe lane calibrates), long doc 1.34 tok/s, whole run 714.5 s |
+| `… · dspark short-output boost` | `--dspark on --dspark-conf 0.65` | Short prompt + long structured output (JSON, checklists, scripts) | prefill 122.9 s (0.6 tok/s), generation 0.88 tok/s (**+7%**), end-to-end **277.4 s (+15%)**; in this head-to-head the engine process vanished from question 5 on |
 
 - **Why it is not the global default**: speculative decoding only shortens generation. Prefill here is 0.6–0.7 tok/s and dominates a long prompt, so the extra verification work costs more than it saves — end-to-end is 15% *slower*.
+- **The 4-expert build is the only net win in this round**: 4 of 6 experts per token cuts the bytes read per token from 2.451 to 1.634 GB (**-33%**), one third less G-drive/RAM traffic; 1.52 tok/s on short questions and 1.41 tok/s on the long document — roughly **2×** the default build.
+- **`DS4_STREAM=1` is a net loss on this 24 GB card**: the engine measures it per request (`66.68 against 45.75 ms (+45.8%)`, `53.66 against 44.81 ms (+19.7%)`) and **switches streaming off by itself** (`it no longer streams them`), leaving only the PCIe-lane calibration and the 2485-expert RAM warm-up as overhead.
+- **The dspark build could not finish the four-way run**: `--dspark on` triples the bytes read per token; at question 5 `strata-dsv41.exe` disappeared and 8083 dropped (no Python traceback — the engine exited on its own). Still fine for short outputs, but do not point it at long jobs.
+- **The default 6-expert build cannot finish a continuous run on this 64 GB box either**: two 16-request rounds stopped at question 8 and question 3, with one runaway generation (`1874 generated in 1492394 ms`) and 573 s / 1722 s single-question stalls; single requests are still fine (prefill 116.8 s, end-to-end 240.9 s). **RAM is the deciding variable**: with Qwen4/Basalt resident only ~10 GB is left and crashes get much more likely — stop the other big-model build before running DeepSeek.
 - **Acceptance is not the bottleneck**: `drafts 15 of 16 kept`, positions 1–4 accepted 100%, second round 24/24 — `--dspark-conf 0.65` is enough, no need to raise it.
 - **The draft head cannot get smaller**: despite the `Q8_0` filename the expert layers are already MXFP4 (6.72 GB of 7.43 GB); re-quantising to Q6_K grew it to 10.88 GB and was rejected.
-- **The engine streams the draft weights**: both builds report the same `CUDA0 weights 8.43 GB, experts 12.82 GB (896 of 15744)`, i.e. the 7.43 GB drafter is not resident — that is why the gain is single-digit.
 - **dspark can never load inside llama.cpp**: its GGUF arch is `dflash` and `llama_context` requires `ctx_other`, which the Python bindings do not expose; loading it directly always ends in `ValueError: Failed to create llama_context`. The node now auto-routes DeepSeek `.gguf` files (`deepseek41`/`dflash`/`engram`) to the 8083 engine.
-- **Adding another build** = copy a pack directory + add one run json; the panel lists it automatically (pack ≈ 9 MB; `tensors.txt` reaches `../engram` and `../dspark` under `models\LLM\DeepSeek\dsv41-1214\`). Manager constants and branches live in `strata_manager.py` (`_DEEPSEEK_*`, `list_builds()`, `ensure_running()`, `_launch_via_json(..., label=)`).
+- **Adding another build** = one more run json (reuse the same pack directory if you do not want a duplicate copy); the panel lists it automatically. Manager constants and branches live in `strata_manager.py` (`_DEEPSEEK_1214_*` incl. `_EXP4_*`/`_EXP4_STREAM_*`, `list_builds()`, `ensure_running()`, `_launch_via_json(..., label=)`) and `bsai_model_manager.py` (`_DEEPSEEK_ORDER`, `_deepseek_display`, `_deepseek_hint`, `deepseek_variants()`).
+- **Several builds on one pack need explicit injection**: `deepseek_variants()` walks the pack directory and yields one build per pack; exp4 / exp4-stream share the default 1214 pack, so two extra entries are injected with `setdefault` — adding a pack directory alone will not create them.
+
+### 切换硬规则 + 全档多模态（2026-12-19）/ switch-first rule + multimodal on every build
+
+**中文**
+
+**一、切换硬规则**：不管从哪一档切到哪一档（含同档重切、DeepSeek 变体互切），都必须先 kill 旧引擎与驻留，再起新档。`start_strata()` 一进来就调 `_unload_other_models(target)`，四步按序做，缺一不可：
+
+1. 有进程句柄的 `taskkill /f /t`（连带子进程）；
+2. 按 `_ENGINE_PORTS` 把 8080/8082/8083/8084/8086/8087/8088 逐个 `free_port`——**目标档自己的端口也清**（以前对同档直接 `continue`，现在统一清，避免新加分支漏清端口）；
+3. `clear_orphan_engines()` 按镜像名兜底，排除目标档自家镜像；
+4. 等显存回到 7000 MiB 以上（Basalt 等 RAM 6 GB 以上）再起新档。
+
+实测证据：exp4 → dspark 切换窗口内 `127.0.0.1:8083` 必定拒绝连接，dspark 起来后 `started … on port 8083` 无端口冲突。
+
+**二、全档多模态**：5 个 DeepSeek 档（1214 / 1214-dspark / 1214-exp4 / 1214-exp4-stream / 1017）的 run json 全部从 `--vision off` 改成 `--vision on --reserve-mib 1536`，实测 5 档都能 ready 且 `/v1/models` 报 `input_modalities: [text, image]`：
+
+| 模态 | 通路 | 实测/说明 |
+|---|---|---|
+| 图片 | 引擎自带 vision tower（DeepSeek 不需要单独 mmproj 进程） | `serve-web-bsai-logo.png` 226.6 s，正确描述"蓝粉渐变圆形图标 + 百影/AI/BassionAI" |
+| 视频 | 工作台检测到 `caps.video=false` 时改用浏览器 canvas 抽关键帧 → 作为多张图片发送 | 抽 3 帧起，帧数按上下文预算 `videoFrameBudget(ctx)` 限 |
+| 音频 | 一律走管理器 8081 `/api/transcribe`（FunASR paraformer-zh，CPU，RTF≈0.08，whisper 兜底） | 转成文字后再进模型，任何档都能用 |
+
+代价：`--reserve-mib 1536` 让引擎给视觉塔留 ~874 MiB，专家位从 1293 → 1202（13.62 → 12.64 GB），dspark 档 12.82 → 11.84 GB；启动时间基本不变（65–100 s）。
+
+**English**
+
+**1. Switch-first rule**: whichever build you switch to (including re-picking the same build or hopping between DeepSeek variants), the old engine and its residency must be killed first. `start_strata()` calls `_unload_other_models(target)` first and does four things in order: handle-level `taskkill /f /t`; `free_port` on every port in `_ENGINE_PORTS` (8080/8082/8083/8084/8086/8087/8088) — **including the target's own port**, no more `continue` for the same tier; `clear_orphan_engines()` by image name with the target excluded; wait for VRAM ≥ 7000 MiB (RAM ≥ 6 GB for Basalt) before starting the new one. Measured: during exp4 → dspark, `127.0.0.1:8083` refuses connections and the new engine binds the port without conflict.
+
+**2. Multimodal on every build**: all five DeepSeek run jsons moved from `--vision off` to `--vision on --reserve-mib 1536`; all five reach `ready` and advertise `input_modalities: [text, image]`. Images go through the engine's own vision tower (no separate mmproj process; logo test 226.6 s, correct description). Videos fall back to browser canvas keyframes when `caps.video=false`, sent as several images. Audio always goes through the manager's `/api/transcribe` (FunASR paraformer-zh on CPU, whisper fallback) and reaches the model as text. The `--reserve-mib 1536` leaves ~874 MiB for the vision tower, which costs ~100 expert slots (13.62 → 12.64 GB, dspark 12.82 → 11.84 GB) with no noticeable slowdown.
 
 ### Strata 0.2.32 引擎升级（2026-12-16）/ control 0.1.82 + unified `strata` engine 0.1.81
 

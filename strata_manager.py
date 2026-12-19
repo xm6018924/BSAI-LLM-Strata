@@ -3674,12 +3674,22 @@ _DEEPSEEK_1214_JSON = "strata-deepseek-v4.1-flash-1214-ist-das-2.00bpw.json"
 _DEEPSEEK_1214_DSPARK_LABEL = "1214-dspark-IST-DAS-2.00bpw"
 _DEEPSEEK_1214_DSPARK_PACK = "deepseek-v4.1-flash-1214-dspark-ist-das-2.00bpw"
 _DEEPSEEK_1214_DSPARK_JSON = "strata-deepseek-v4.1-flash-1214-dspark-ist-das-2.00bpw.json"
+# 2026-12-19: 专家档（T8 同思路的 A 档）。1214 原生 40 层 × 384 专家、每 token 取 6 个；
+# --pack-info 实测 6 专家 = 2.451 GB/token。24GB 卡只装得下 896~1293 个专家，其余全走
+# CPU lane/磁盘 → 降专家数几乎是线性提速。与 dspark 档不同，这两档与普通 1214 **共用
+# 同一个 pack 目录**，只差 run json 里的 --experts / DS4_STREAM，所以不需要复制 pack。
+_DEEPSEEK_1214_EXP4_LABEL = "1214-exp4-IST-DAS-2.00bpw"
+_DEEPSEEK_1214_EXP4_JSON = "strata-deepseek-v4.1-flash-1214-exp4-ist-das-2.00bpw.json"
+_DEEPSEEK_1214_EXP4_STREAM_LABEL = "1214-exp4-stream-IST-DAS-2.00bpw"
+_DEEPSEEK_1214_EXP4_STREAM_JSON = "strata-deepseek-v4.1-flash-1214-exp4-stream-ist-das-2.00bpw.json"
 DEEPSEEK_PACKS_DIR = os.path.join(folder_paths.models_dir, "LLM", "Qwen3.8-Flash-Next",
                                   "Strata-data", "packs")
 # label → pack 目录名（run json 的 --pack 也指向同一目录）
 _DEEPSEEK_PACK_NAMES = {
     _DEEPSEEK_1214_LABEL: _DEEPSEEK_1214_PACK,
     _DEEPSEEK_1214_DSPARK_LABEL: _DEEPSEEK_1214_DSPARK_PACK,
+    _DEEPSEEK_1214_EXP4_LABEL: _DEEPSEEK_1214_PACK,
+    _DEEPSEEK_1214_EXP4_STREAM_LABEL: _DEEPSEEK_1214_PACK,
     "IST-DAS-2.00bpw": "deepseek-v4.1-flash-ist-das-2.00bpw",
     "IST-DAS-2.25bpw": "deepseek-v4.1-flash-ist-das-2.25bpw",
     "IST-DAS-1.75bpw": "deepseek-v4.1-flash-ist-das-1.75bpw",
@@ -3739,8 +3749,14 @@ class DeepSeekManager:
         if (_DEEPSEEK_1214_LABEL in found
                 and cls.pack_ready(_DEEPSEEK_1214_DSPARK_LABEL)):
             found.add(_DEEPSEEK_1214_DSPARK_LABEL)
-        # 优先级: 1214 (最新) > 1214-dspark > 2.00bpw (官方推荐 12GB) > 2.25 > 1.75 > UD-Q8
+        # 专家档与 1214 共用同一个 pack 目录（run json 里多 --experts / DS4_STREAM），
+        # pack 就绪即出现，不需要额外复制权重目录。
+        if _DEEPSEEK_1214_LABEL in found:
+            found.add(_DEEPSEEK_1214_EXP4_LABEL)
+            found.add(_DEEPSEEK_1214_EXP4_STREAM_LABEL)
+        # 优先级: 1214 (最新) > 1214-dspark > 1214-exp4 > 1214-exp4-stream > 2.00bpw > 2.25 > 1.75 > UD-Q8
         order = {_DEEPSEEK_1214_LABEL: 0, _DEEPSEEK_1214_DSPARK_LABEL: 0.5,
+                 _DEEPSEEK_1214_EXP4_LABEL: 0.6, _DEEPSEEK_1214_EXP4_STREAM_LABEL: 0.7,
                  "IST-DAS-2.00bpw": 1,
                  "IST-DAS-2.25bpw": 2, "IST-DAS-1.75bpw": 3, "UD-Q8_K_XL": 4}
         return sorted(found, key=lambda x: order.get(x, 99))
@@ -3848,7 +3864,8 @@ class DeepSeekManager:
 
             # 1214 与 1214-dspark 没有官方 setup.py 通道：直接按各自的 run json 起引擎
             # （与 8081 管理器同一条路）；两者只差 --dspark 与 pack 目录名。
-            if target in (_DEEPSEEK_1214_LABEL, _DEEPSEEK_1214_DSPARK_LABEL):
+            if target in (_DEEPSEEK_1214_LABEL, _DEEPSEEK_1214_DSPARK_LABEL,
+                          _DEEPSEEK_1214_EXP4_LABEL, _DEEPSEEK_1214_EXP4_STREAM_LABEL):
                 return cls._launch_via_json(install, wait_timeout=wait_timeout,
                                             poll_interval=poll_interval, label=target)
 
@@ -3927,6 +3944,10 @@ class DeepSeekManager:
         label = label or _DEEPSEEK_1214_LABEL
         if label == _DEEPSEEK_1214_DSPARK_LABEL:
             cfg_name, pack_name = _DEEPSEEK_1214_DSPARK_JSON, _DEEPSEEK_1214_DSPARK_PACK
+        elif label == _DEEPSEEK_1214_EXP4_LABEL:
+            cfg_name, pack_name = _DEEPSEEK_1214_EXP4_JSON, _DEEPSEEK_1214_PACK
+        elif label == _DEEPSEEK_1214_EXP4_STREAM_LABEL:
+            cfg_name, pack_name = _DEEPSEEK_1214_EXP4_STREAM_JSON, _DEEPSEEK_1214_PACK
         else:
             cfg_name, pack_name = _DEEPSEEK_1214_JSON, _DEEPSEEK_1214_PACK
         cfg = os.path.join(install, cfg_name)
@@ -3944,7 +3965,7 @@ class DeepSeekManager:
             pass
         log_path = os.path.join(_PLUGIN_DIR, "deepseek-1214-engine.log")
         creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-        print(f"[BSAI-LLM-Strata] 启动 DeepSeek-V4.1-Flash {_DEEPSEEK_1214_LABEL} (run json) ...")
+        print(f"[BSAI-LLM-Strata] 启动 DeepSeek-V4.1-Flash {label} (run json) ...")
         try:
             with open(log_path, "a", encoding="utf-8", errors="replace") as lf:
                 lf.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} launch 1214 ---\n")
@@ -3962,8 +3983,8 @@ class DeepSeekManager:
             time.sleep(poll_interval)
             h = cls.health(timeout=2.0)
             if h.get("ok") and h.get("models"):
-                cls._active_build = _DEEPSEEK_1214_LABEL
-                print(f"[BSAI-LLM-Strata] DeepSeek 1214 就绪 @{DEEPSEEK_PORT}: {h.get('models')}")
+                cls._active_build = label
+                print(f"[BSAI-LLM-Strata] DeepSeek {label} 就绪 @{DEEPSEEK_PORT}: {h.get('models')}")
                 return True, f"started_and_ready @{DEEPSEEK_PORT}"
             if cls._proc is not None and cls._proc.poll() is not None:
                 try:

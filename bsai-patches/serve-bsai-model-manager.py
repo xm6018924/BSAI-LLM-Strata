@@ -363,6 +363,7 @@ _DEEPSEEK_PACK_FILES = ("ds4.txt", "tensors.txt", "expert-profile.bin")
 # 越靠前越优先；第一个 ready 的档自动成为 "deepseek" 默认档
 _DEEPSEEK_ORDER = {
     "1214-ist-das-2.00bpw": 0, "1214-dspark-ist-das-2.00bpw": 0.5,
+    "1214-exp4-ist-das-2.00bpw": 0.6, "1214-exp4-stream-ist-das-2.00bpw": 0.7,
     "ist-das-2.00bpw": 1, "ist-das-2.25bpw": 2,
     "ist-das-1.75bpw": 3, "ud-iq1_s": 4, "ud-iq1_m": 5, "ud-q8_k_xl": 9,
 }
@@ -438,9 +439,16 @@ def _deepseek_display(label):
         quant = "Q8 8bit"
     else:
         quant = label.split("-")[-1].replace("bpw", " bpw")
-    # dspark 档与同代普通档共用权重，只有推理参数不同：显示上必须能一眼分开，
-    # 否则「1234 同名两档」正是之前版本号混淆的老问题。
-    tail = " · dspark 短输出加速" if "dspark" in low else ""
+    # dspark / 专家档与同代普通档共用权重，只有推理参数不同：显示上必须能一眼分开，
+    # 否则「同名两档」正是之前版本号混淆的老问题。
+    if "dspark" in low:
+        tail = " · dspark 短输出加速"
+    elif "exp4-stream" in low:
+        tail = " · 4 专家 + 流式加速"
+    elif "exp4" in low:
+        tail = " · 4 专家加速"
+    else:
+        tail = ""
     return f"DeepSeek V4.1 · {rel} · {quant}{tail}"
 
 
@@ -451,11 +459,22 @@ def _deepseek_hint(label):
       1214          prefill 116.8s (0.7 tok/s)，生成 0.77~0.87 tok/s
       1214-dspark   prefill 122.9s (0.6 tok/s)，生成 0.88 tok/s（+7%），
                     接受率 94~100%，但端到端 +15%（prefill 不受益）
+      1214-exp4     prefill 大幅提速、生成 1.5 tok/s（15 题短题 13/15 对，
+                    短题均 20.7s、长文 192 tok = 1.41 tok/s）
+      1214-exp4-stream  PCIe lane 在这台 24GB 卡上是负收益：引擎自己实测
+                    66.7 vs 45.8 ms（+45.8%）后主动停用流式，前 5 题被标定拖到 60~87s
+      1214-dspark（本轮三档对照）第 5 题起引擎进程直接消失、8083 掉线，未跑完
     """
     low = label.lower()
+    if "exp4-stream" in low:
+        return ("实验档：4 专家 + DS4_STREAM 单卡流式 decode。本机实测负收益"
+                "（引擎自判比纯 CPU lane 慢 20~46% 后自动停用流式），仅作对照保留")
+    if "exp4" in low:
+        return ("短交互首选：每 token 取 4 个专家（原生 6），读取量 2.451→1.634 GB（-33%）；"
+                "实测短题 1.5 tok/s、长文 1.41 tok/s（默认 1214 约 0.7）；质量可能略降，重要任务用默认 1214")
     if "dspark" in low:
-        return ("短提示 + 长结构化输出专用：生成快约 7%（0.77→0.88 tok/s），"
-                "投机接受率 94~100%；长提示词端到端反而慢 15%，长文/长上下文请用普通 1214")
+        return ("短提示 + 长结构化输出：生成 +7%（0.77→0.88 tok/s）、接受率 94~100%；"
+                "但 prefill 不受益（端到端 +15%），且本机 24GB 卡实测易崩，长文请用普通 1214")
     if low.startswith("1214-"):
         return "默认档：长提示词、长文、多轮长上下文都走这档，预填最快（116.8s / 0.7 tok/s）"
     if low.startswith("ist-das"):
@@ -490,6 +509,15 @@ def deepseek_variants(force=False):
                   "shards": b["total"] or None, "have": len(b["have"]), "complete": complete})
         if not e["ready"]:
             e["ready"] = _pack_ready(e["pack"])
+
+    # 专家档（exp4 / exp4-stream）与普通 1214 共用同一个 pack 目录：按目录扫描只能
+    # 产出一个 label，所以这两档按「同 pack、不同 run json」显式注入，面板里才能分开选。
+    _base_pack = packs / (DEEPSEEK_PACK_PREFIX + "1214-ist-das-2.00bpw")
+    if "1214-ist-das-2.00bpw" in items and _pack_ready(_base_pack):
+        for _extra in ("1214-exp4-IST-DAS-2.00bpw", "1214-exp4-stream-IST-DAS-2.00bpw"):
+            items.setdefault(_extra.lower(), {"label": _extra, "pack": _base_pack, "ready": True,
+                                              "dir": None, "gb": None, "shards": None,
+                                              "complete": None})
 
     ordered = sorted(items.values(), key=lambda v: _DEEPSEEK_ORDER.get(v["label"].lower(), 50))
     default_key = next((v["label"].lower() for v in ordered if v["ready"]), None)
@@ -730,6 +758,37 @@ deepseek_process = None  # 跑在 8083 的 DeepSeek strata-dsv41 引擎（独立
 current_model = None
 lock = threading.Lock()
 
+# 一次只允许一个切换在跑。2026-12-19 20:14 的孤儿引擎就是这么来的：DeepSeek 的切换还在
+# wait_for_engine 那三五分钟里，Basalt 的切换已经先清理、再启动；DeepSeek 随后才把
+# serve\server.py + strata-dsv41.exe 起出来，此时没人认它，白占 19 GB 内存，
+# Basalt 一提问就撞 "RAM critical (242 MiB free < 1024 MiB hard floor); request stopped"。
+# 锁是非阻塞的：第二次切换立刻回 busy，前端提示「另一次切换正在进行」，不再打架。
+_SWITCH_LOCK = threading.Lock()
+_SWITCH_TARGET = {"model": None}
+_SWITCH_ERROR = {"model": None, "msg": None}   # 最近一次切换的失败原因（前端据此停止傻等）
+
+
+def _finish_switch(model_name, port):
+    """引擎已就绪：登记当前档，再把别家残骸扫一遍。
+
+    并发/管理器重启留下的孤儿往往是在「本档 wait_for_engine 期间」才冒出来的，
+    切换开始时那次清理扫不到它，所以完成时还要补一刀。
+    """
+    global current_model
+    keep = {
+        "basalt": ("basalt.exe", "basalt-vision.exe"),
+        "deepseek": ("strata-dsv41.exe",),
+        "flint": ("llama-server.exe",),
+        "qwen4": ("strata.exe", "strata-q4-lite.exe", "llama-server.exe"),
+        "qwen4s": ("strata.exe", "strata-q4-lite.exe"),
+    }.get(str(model_name).split(":")[0], ())
+    current_model = model_name
+    try:
+        _import_strata_manager().clear_orphan_engines(wait=False, exclude_names=keep)
+    except Exception as e:
+        print(f"[BSAI Manager] post-switch reap skipped: {e}")
+    print(f"[BSAI Manager] Model {model_name} is now active on port {port}!")
+
 
 def _pids_listening_on(port):
     """返回正在 LISTEN 指定 TCP 端口的 PID 集合。"""
@@ -889,11 +948,12 @@ def _unload_other_models(target):
             pass
         globals()[attr] = None
 
+    # 硬规则：不管切到哪一档，都要先把旧引擎从它自己的端口上摘下来再起新的。
+    # 以前这里对「同档重切」直接 continue，靠各分支自己 free_port；现在统一在这里做，
+    # 免得新加分支忘了清端口、旧实例还攥着显存/内存。
     for tier, ports in _ENGINE_PORTS.items():
-        if tier == tier_target:
-            continue
         for port in ports:
-            if _pids_listening_on(port):
+            if tier != tier_target and _pids_listening_on(port):
                 print(f"[BSAI Manager] 切换前释放 {tier} @{port}")
             free_port(port, timeout=12)
 
@@ -1070,9 +1130,9 @@ def start_strata(model_name):
                 creationflags=subprocess.CREATE_NEW_CONSOLE
             )
             print(f"[BSAI Manager] Started Flint 40B (llama.cpp) on port {FLINT_PORT}: {model}")
-        wait_for_engine(FLINT_PORT)
-        current_model = model_name
-        print(f"[BSAI Manager] Model flint is now active on port {FLINT_PORT}!")
+        if not wait_for_engine(FLINT_PORT):
+            raise RuntimeError(f"flint 引擎在 {FLINT_PORT} 上 10 分钟没应答，切换中止")
+        _finish_switch(model_name, FLINT_PORT)
         return
 
     # --- DeepSeek V4.1：独立 strata-dsv41 引擎，端口 8083，停掉 8080 的 Strata 以释放显存 ---
@@ -1130,9 +1190,9 @@ def start_strata(model_name):
             )
             print(f"[BSAI Manager] Started DeepSeek V4.1 on port {DEEPSEEK_PORT}")
 
-        wait_for_engine(DEEPSEEK_PORT)
-        current_model = model_name
-        print(f"[BSAI Manager] Model {model_name} is now active on port {DEEPSEEK_PORT}!")
+        if not wait_for_engine(DEEPSEEK_PORT):
+            raise RuntimeError(f"DeepSeek 引擎在 {DEEPSEEK_PORT} 上 10 分钟没应答，切换中止（查 strata-deepseek-*.log）")
+        _finish_switch(model_name, DEEPSEEK_PORT)
         return
 
     # --- Qwen4-35B-A3B：8084 GGUF（llama.cpp）或 8086 .strata（strata-q4-lite） ---
@@ -1183,9 +1243,9 @@ def start_strata(model_name):
         print(f"[BSAI Manager] {model_name} -> {ok} / {msg}")
         if not ok:
             raise RuntimeError(f"{model_name} 启动失败: {msg}")
-        wait_for_engine(port, timeout=1800)
-        current_model = model_name
-        print(f"[BSAI Manager] Model {model_name} is now active on port {port}!")
+        if not wait_for_engine(port, timeout=1800):
+            raise RuntimeError(f"{model_name} 引擎在 {port} 上 30 分钟没应答，切换中止")
+        _finish_switch(model_name, port)
         return
 
     # --- Basalt（Blackwell 专属，8087）：独立引擎，自己一套 .basalt 包 ---
@@ -1254,9 +1314,9 @@ def start_strata(model_name):
         print(f"[BSAI Manager] basalt -> {ok} / {msg}")
         if not ok:
             raise RuntimeError(f"basalt 启动失败: {msg}")
-        wait_for_engine(BASALT_PORT + 1, timeout=1800)
-        current_model = model_name
-        print(f"[BSAI Manager] Model basalt is now active on port {BASALT_PORT}!")
+        if not wait_for_engine(BASALT_PORT + 1, timeout=1800):
+            raise RuntimeError(f"basalt 引擎在 {BASALT_PORT + 1} 上 30 分钟没应答，切换中止")
+        _finish_switch(model_name, BASALT_PORT)
         return
 
     # --- Strata 模型：原地重启 8080 上的 Strata 引擎；停掉 DeepSeek(8083) 释放显存；Flint(8082) 不受影响 ---
@@ -1378,11 +1438,11 @@ def start_strata(model_name):
         )
         print(f"[BSAI Manager] Started Strata with model: {model_name}")
 
-    wait_for_engine(STRATA_PORT)
+    if not wait_for_engine(STRATA_PORT):
+        raise RuntimeError(f"Strata 引擎在 {STRATA_PORT} 上 10 分钟没应答，切换中止")
 
     # Only set current_model after engine is fully ready
-    current_model = model_name
-    print(f"[BSAI Manager] Model {model_name} is now active!")
+    _finish_switch(model_name, STRATA_PORT)
 
 
 def port_listening(port, timeout=0.8):
@@ -1641,7 +1701,10 @@ class ManagerHandler(http.server.BaseHTTPRequestHandler):
                 "deepseek_variants": deepseek_variants(),
             })
         elif self.path == "/api/current":
-            self.send_json({"current": current_model})
+            self.send_json({"current": current_model,
+                            "switching": _SWITCH_TARGET["model"],
+                            "switch_error": _SWITCH_ERROR.get("msg"),
+                            "switch_error_model": _SWITCH_ERROR.get("model")})
         elif parsed.path == "/health":
             # 停留在 8081 工作台的页面也要拿到当前引擎的视觉能力，避免 /health 404
             # 回退成 images:false 而被误判为纯文本模型。
@@ -1723,11 +1786,30 @@ class ManagerHandler(http.server.BaseHTTPRequestHandler):
             model = data.get("model")
             # 前端/脚本常把 Q2_0 写成 q2_0；DeepSeek 变体也按大小写/空格归一化
             model = _resolve_model_name(model)
+            # 同一时刻只放一个切换进 start_strata：否则后一次的清理发生在前一次引擎还没起来之前，
+            # 前一次随后把引擎起出来就成了孤儿（占满内存，当前档一问就 RAM critical）。
+            if not _SWITCH_LOCK.acquire(blocking=False):
+                self.send_json({"error": "另一次切换正在进行（引擎正在启动或停止），等它完成后重试。",
+                                "busy": True, "current": current_model}, 409)
+                return
+            _SWITCH_TARGET["model"] = model
+            _SWITCH_ERROR.update({"model": None, "msg": None})
             try:
+                def _run():
+                    try:
+                        start_strata(model)
+                    except Exception as e:
+                        _SWITCH_ERROR.update({"model": model, "msg": str(e)})
+                        print(f"[BSAI Manager] switch -> {model} failed: {e}")
+                    finally:
+                        _SWITCH_TARGET["model"] = None
+                        _SWITCH_LOCK.release()
                 # Start in background thread
-                threading.Thread(target=start_strata, args=(model,), daemon=True).start()
+                threading.Thread(target=_run, daemon=True).start()
                 self.send_json({"status": "switching", "model": model})
             except Exception as e:
+                _SWITCH_TARGET["model"] = None
+                _SWITCH_LOCK.release()
                 self.send_json({"error": str(e)}, 500)
         else:
             self.send_json({"error": "Not found"}, 404)
