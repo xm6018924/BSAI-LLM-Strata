@@ -253,6 +253,64 @@ def _resolve_engine_exe(cfg):
     return True
 
 
+def _ensure_pack_model_dir(pack_dir):
+    """pack 的 ds4.txt 里 `model_dir` 是绝对路径（本机是 G:\\…\\DeepSeek\\dsv41-1214\\UD-IQ2_XXS）。
+
+    换一台机器、或者权重换了盘符，这个目录就不存在，引擎会把整包读空／直接报错。
+    这里按 tensors.txt 的 `file 0` 文件名，在本机 models\\LLM\\DeepSeek 下递归找出真实
+    目录，改写 model_dir 这一行（原 ds4.txt 留 .bak_modeldir 备份，只做一次）。
+    """
+    ds4 = Path(pack_dir) / "ds4.txt"
+    tensors = Path(pack_dir) / "tensors.txt"
+    if not ds4.is_file() or not tensors.is_file():
+        return False
+    try:
+        lines = ds4.read_text(encoding="utf-8", errors="surrogateescape").splitlines()
+    except OSError:
+        return False
+    cur, idx = None, None
+    for i, ln in enumerate(lines):
+        if ln.startswith("model_dir "):
+            cur, idx = ln[len("model_dir "):].strip(), i
+            break
+    if idx is None:
+        return False
+    if cur and Path(cur).is_dir():
+        return False
+    first = None
+    try:
+        for ln in tensors.read_text(encoding="utf-8", errors="replace").splitlines()[:80]:
+            if ln.startswith("file 0 "):
+                first = ln.split(None, 2)[2].strip()
+                break
+    except OSError:
+        return False
+    if not first:
+        return False
+    root = _find_models_base() / "LLM" / "DeepSeek"
+    if not root.is_dir():
+        return False
+    hit = None
+    for cand in root.rglob(Path(first).name):
+        if cand.is_file():
+            hit = cand.parent
+            break
+    if hit is None:
+        print(f"[BSAI Manager] pack model_dir 找不到权重: {Path(pack_dir).name} (file 0={Path(first).name})")
+        return False
+    lines[idx] = "model_dir " + str(hit)
+    try:
+        bak = ds4.with_name("ds4.txt.bak_modeldir")
+        if not bak.exists():
+            shutil.copy2(ds4, bak)
+        ds4.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    except OSError as e:
+        print(f"[BSAI Manager] pack model_dir 纠正失败: {e}")
+        return False
+    print(f"[BSAI Manager] pack model_dir 已纠正: {Path(pack_dir).name} -> {hit}")
+    return True
+
+
 def _ensure_slow_engine_timeouts(json_file):
     """DeepSeek 2bpw 的专家跑在 RAM 里：一张图 1-3 分钟，三帧视频 5 分钟起步。
 
@@ -1219,6 +1277,8 @@ def start_strata(model_name):
                     f"setup.py 建包，再回来切这一档。")
             _ensure_setup_json(model_name, json_file)
             _ensure_slow_engine_timeouts(json_file)
+            if _pack and Path(_pack).is_dir():
+                _ensure_pack_model_dir(_pack)
 
             # 启动前先释放端口: 杀掉上一实例/孤儿进程(可能不是本管理器启动的), 否则 server.py 报 port already in use
             free_port(DEEPSEEK_PORT)

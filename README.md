@@ -8,6 +8,8 @@
 
 ## Latest release / 最新版本
 
+> ⚠️ **Weights are not in Git / 权重不在 Git 里**：拉代码只得到插件、run json 模板与 UI 补丁。DeepSeek V4.1 五档还需要 3 个权重目录（506.6 GB）与 3 份 pack（28 MB）单独下载 → 见 [Model weights & packs — download separately](#model-weights--packs--download-separately--权重与-pack--必须单独下载)。
+
 ### DeepSeek V4.1 · 1214 四档：普通 / dspark / 4 专家 / 4 专家+流式（2026-12-19）/ 1214 four builds: plain + dspark + 4-experts + 4-experts&stream
 
 **中文**：1214 现在在 8081 工作台里是**四个并列档**，同一套权重、只差推理参数，点一下即可切换；下拉与侧栏按钮**悬停即出用途提示**（第二行小字也常显）。
@@ -349,6 +351,83 @@ Qwen-only users are unaffected: the DeepSeek files are optional, and port 8080 /
 
 `engine/` is git-ignored, so the binary never ships in git — the ready-made package comes from the release above.
 `engine/` 在 .gitignore 内，二进制不进 git，预编译包通过上面的 Release 分发。
+
+---
+
+## Model weights & packs — download separately / 权重与 pack —— 必须单独下载
+
+**English**: Git carries the plugin code, the run-json templates and the UI patches, but **never the weights**. A fresh clone on another PC gets identical behaviour only after you drop these files in place. Three weight directories (**506.6 GB** total) plus three pack directories (**28 MB** total) are required by the DeepSeek V4.1 builds (1214 ×4 builds + 1017). Nothing here is optional except the two items marked *(optional)*.
+
+**中文**：Git 只带插件代码、run json 模板和 UI 补丁，**永远不带权重**。别的电脑 `git clone` 之后，必须把下面这些文件放到位，行为才和本机完全一致。DeepSeek V4.1 各档（1214 四档 + 1017）共需要 **3 个权重目录（合计 506.6 GB）** 与 **3 个 pack 目录（合计 28 MB）**；除标注 *(可选)* 的两项外都不可缺。
+
+### A. Weights → `ComfyUI/models/LLM/DeepSeek/` / 权重目录
+
+**A-1. `dsv41-1214/` — 265.3 GB, 11 files — used by all four 1214 builds / 1214 四档共用**
+
+| 相对路径 | 大小 | 必需 |
+|---|---|---|
+| `UD-IQ2_XXS\DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf` | 0.01 GB | 是 |
+| `UD-IQ2_XXS\…-00002-of-00006.gguf` | 46.53 GB | 是 |
+| `UD-IQ2_XXS\…-00003-of-00006.gguf` | 46.52 GB | 是 |
+| `UD-IQ2_XXS\…-00004-of-00006.gguf` | 45.61 GB | 是 |
+| `UD-IQ2_XXS\…-00005-of-00006.gguf` | 15.29 GB | 是（`tensors.txt` 的 file 0–4，**目录层级不能变**） |
+| `engram\DeepSeek-V4.1-Flash-1214-engram-IQ4_NL.gguf_file` | 103.00 GB | 是（file 5） |
+| `dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf` | 7.43 GB | 是（file 6；`--dspark` 档要它） |
+| `mmproj-BF16.gguf` | 0.91 GB | 是（file 7，视觉塔） |
+| `chat_template-1214.jinja` / `config-1214.json` / `manifest.json` | < 1 MB | 是 |
+
+**A-2. `deepseek-v4.1-flash-IST-DAS-2.00bpw/` — 130.0 GB, 14 files — used by the 1017 build / 1017 档主权重**
+
+| 相对路径 | 大小 | 必需 |
+|---|---|---|
+| `DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf` | 0.01 GB | 是（file 0） |
+| `…-00002-of-00006.gguf` | 36.94 GB | 是 |
+| `…-00003-of-00006.gguf` | 37.11 GB | 是 |
+| `…-00004-of-00006.gguf` | 36.43 GB | 是 |
+| `…-00005-of-00006.gguf` | 18.58 GB | 是（本档只用 5 片，`00006` 不存在） |
+| `mmproj-BF16.gguf` | 0.91 GB | 是（file 7） |
+| `chat_template.jinja` / `config*.json` / `engram-sha256.txt` / `exp_probs_b_vl.f32` / `.rco-allocation.txt` | < 1 MB | 是 |
+| `*.done`、`convert_ds41_upstream.py`、`README.md` | — | 否（下载/转换标记，可删） |
+
+**A-3. `deepseek-v4.1-flash-shared/` — 110.4 GB, 4 files — 1017 档的 engram + dspark（与 1214 不共用）**
+
+| 相对路径 | 大小 | 必需 |
+|---|---|---|
+| `DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf` | 103.00 GB | 是（1017 pack 的 file 5） |
+| `dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf` | 7.43 GB | 是（file 6） |
+| `*.done` | — | 否 |
+
+**A-4. `DeepSeek/mmproj-BF16.gguf`（0.91 GB）** — *(optional)* 早期版本留在根目录的散副本，现网五份 run json 都通过 pack 内的 `../mmproj-BF16.gguf` 指向各自目录，不再引用它。
+
+### B. Packs → `ComfyUI/models/LLM/Qwen3.8-Flash-Next/Strata-data/packs/` / 运行时 pack
+
+| pack 目录 | 大小 | 服务的档 |
+|---|---|---|
+| `deepseek-v4.1-flash-1214-ist-das-2.00bpw/` | 9.3 MB（5 文件 + `tokenizer/` 5 文件） | 1214 普通、4 专家、4 专家+流式（三档共用这一份） |
+| `deepseek-v4.1-flash-1214-dspark-ist-das-2.00bpw/` | 9.3 MB | 1214 dspark（`expert-profile.bin` 为 dspark 专用 66,048 B） |
+| `deepseek-v4.1-flash-ist-das-2.00bpw/` | 9.3 MB | 1017 |
+
+每个 pack 都必须带 `ds4.txt`、`tensors.txt`、`engram.bin`、`expert-profile.bin` 与 `tokenizer/`（`tokenizer.json`、`vocab.json`、`merges.txt`、`token_type.json`、`chat_template.jinja`）；`lane-times.txt` 只有 1214 那份有。缺 `tokenizer/` 引擎起不来（run json 的 `tokenizer` 字段直接指到这里）。
+
+### C. The one absolute path inside a pack / pack 里唯一的绝对路径
+
+**English**: `ds4.txt` ends with `model_dir <absolute path>` pointing at the weight folder of that build (1214 packs → `…\DeepSeek\dsv41-1214\UD-IQ2_XXS`, 1017 pack → `…\DeepSeek\deepseek-v4.1-flash-IST-DAS-2.00bpw`). Everything in `tensors.txt` is relative to it, so a different drive letter breaks the whole pack. **The manager self-heals this**: before starting a DeepSeek build it checks that `model_dir` exists, and if not it locates the real folder by the `file 0` filename under `models/LLM/DeepSeek/`, rewrites that one line and saves the original as `ds4.txt.bak_modeldir`. No manual editing needed after extraction.
+
+**中文**：`ds4.txt` 最后一行是 `model_dir <绝对路径>`，指向该档的权重目录（两份 1214 pack → `…\DeepSeek\dsv41-1214\UD-IQ2_XXS`，1017 pack → `…\DeepSeek\deepseek-v4.1-flash-IST-DAS-2.00bpw`）。`tensors.txt` 里所有路径都相对它解析，所以盘符不同整包就废。**插件已自愈**：启动 DeepSeek 档前先检查 `model_dir` 是否存在，不存在就按 `tensors.txt` 的 `file 0` 文件名在 `models/LLM/DeepSeek/` 下递归找出真实目录，只改这一行，原件留 `ds4.txt.bak_modeldir`。解压后无需手改。
+
+### D. Disk budget / 体积预算
+
+| 项 | 大小 |
+|---|---|
+| 1214 权重（`dsv41-1214`） | 265.3 GB |
+| 1017 权重（`IST-DAS` + `shared`） | 240.4 GB |
+| 3 份 pack | 28 MB |
+| **合计（五档全开）** | **约 506.6 GB** |
+
+只跑 1214 四档：265.3 GB + 2 份 pack（18.6 MB）。只跑 1017：240.4 GB + 1 份 pack。权重**不要放 C 盘**。
+
+**Download / 下载**：权重与 pack 打包上传中，链接发布后补在此处。
+`Weights & packs archive — link to be added once uploaded.`
 
 ---
 
