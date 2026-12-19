@@ -225,6 +225,34 @@ def transcribe_audio(path):
     return out
 
 
+def _resolve_engine_exe(cfg):
+    """engine-dsv41 的版本目录名因机器而异（0.1.55 / 0.1.56 / 0.1.59…）。
+
+    run json 里的 exe 写的是某台机器上的具体版本目录，换台机器从 GitHub 拉下来就指空。
+    这里在 exe 文件不存在时，到 Strata\\engine-dsv41\\ 下找实际存在的 strata-dsv41.exe
+    （目录名倒序=新版本优先），把 exe 与 lib_dirs 一起改过去。
+    """
+    exe = cfg.get("exe")
+    if isinstance(exe, str) and exe.strip():
+        p = Path(exe)
+        if not p.is_absolute():
+            p = INSTALL_DIR / p
+        if p.is_file():
+            return False
+    base = INSTALL_DIR / "engine-dsv41"
+    if not base.is_dir():
+        return False
+    cands = sorted((q for q in base.glob("*/strata-dsv41.exe") if q.is_file()),
+                   key=lambda q: q.parent.name, reverse=True)
+    if not cands:
+        return False
+    best = cands[0]
+    cfg["exe"] = ".\\engine-dsv41\\" + best.parent.name + "\\strata-dsv41.exe"
+    cfg["lib_dirs"] = ["engine-dsv41\\" + best.parent.name]
+    print(f"[BSAI Manager] engine exe 指向缺失，已改用 {best.parent.name}")
+    return True
+
+
 def _ensure_slow_engine_timeouts(json_file):
     """DeepSeek 2bpw 的专家跑在 RAM 里：一张图 1-3 分钟，三帧视频 5 分钟起步。
 
@@ -238,6 +266,8 @@ def _ensure_slow_engine_timeouts(json_file):
         print(f"[BSAI Manager] 慢引擎超时配置跳过: {e}")
         return
     changed = False
+    if _resolve_engine_exe(cfg):
+        changed = True
     for key, floor in (("engine_silence_s", 1800), ("engine_ready_s", 3600)):
         cur = cfg.get(key)
         if not isinstance(cur, (int, float)) or cur < floor:
@@ -997,6 +1027,19 @@ def restore_ui_patches():
                 shutil.copy2(src, dst)
                 print(f"[BSAI Manager] UI 补丁已恢复: {name} -> {base.name}")
     _patch_serve_server_modal()
+    # run json 模板（vision/experts/超时这些参数都在里面）：只补缺失的，
+    # 不覆盖用户已经在用的 json —— 否则面板里 exp4 档点一下就会退成 6 专家 + text-only。
+    run_json_dir = patches_dir / "run-json"
+    if run_json_dir.is_dir():
+        for src in sorted(run_json_dir.glob("*.json")):
+            dst_json = INSTALL_DIR / src.name
+            if dst_json.exists():
+                continue
+            try:
+                shutil.copy2(src, dst_json)
+                print(f"[BSAI Manager] run json 补回: {src.name}")
+            except Exception as e:
+                print(f"[BSAI Manager] run json 补回失败 {src.name}: {e}")
 
 
 # serve/server.py 的能力上报只认 cfg["vision"]（侧车编码器）。q4_lite 是引擎自己吃

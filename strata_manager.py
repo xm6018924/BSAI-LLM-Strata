@@ -379,6 +379,26 @@ class StrataManager:
                 print(f"[BSAI-LLM-Strata] 应用补丁 {patch_name} 失败: {e}")
         if applied > 0:
             print(f"[BSAI-LLM-Strata] 已应用 {applied} 个 BSAI 自定义补丁。")
+        # run json（DeepSeek 各档的 run config）：同样只补缺失。这些 json 里带着
+        # --vision on / --experts 4 / --reserve-mib 这类档位语义，缺了面板档位就退化成
+        # setup.py 的官方默认参数。用户改过的现有 json 一律不动。
+        run_json_dir = os.path.join(patches_dir, "run-json")
+        if os.path.isdir(run_json_dir):
+            restored = 0
+            for name in sorted(os.listdir(run_json_dir)):
+                if not name.lower().endswith(".json"):
+                    continue
+                src = os.path.join(run_json_dir, name)
+                dst = os.path.join(strata_dir, name)
+                if os.path.exists(dst) or not os.path.isfile(src):
+                    continue
+                try:
+                    shutil.copy2(src, dst)
+                    restored += 1
+                except Exception as e:
+                    print(f"[BSAI-LLM-Strata] run json 补回失败 {name}: {e}")
+            if restored:
+                print(f"[BSAI-LLM-Strata] 已补回 {restored} 份 run json（缺失的档位配置）。")
 
     @staticmethod
     def _find_system_python():
