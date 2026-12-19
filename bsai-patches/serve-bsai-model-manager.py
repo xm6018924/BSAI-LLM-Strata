@@ -1385,6 +1385,29 @@ def start_strata(model_name):
     print(f"[BSAI Manager] Model {model_name} is now active!")
 
 
+def port_listening(port, timeout=0.8):
+    """TCP 层面探测某端口是否真的在 listen。
+
+    为什么要单独有这一层：等待页最终要跳到「落地端口」（basalt 是 8087 上的
+    BSAI 工作台代理）。那个代理是在引擎就绪之后才挂上去的，如果只看引擎
+    8088 就跳转，浏览器会正好撞进代理还没 listen 的几秒空窗，看到
+    ERR_CONNECTION_REFUSED，用户以为启动失败顺手关掉。TCP connect 成功
+    才算「跳过去一定能打开页面」。
+    """
+    import socket
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        return s.connect_ex(("127.0.0.1", int(port))) == 0
+    except Exception:
+        return False
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+
+
 def engine_ready(port, timeout=2.5):
     """服务端探测引擎是否真的就绪（/v1/models 返回 200）。
 
@@ -1514,6 +1537,12 @@ class ManagerHandler(http.server.BaseHTTPRequestHandler):
             # 8087 是 basalt 的代理页，引擎没起来它也回 200，
             # 所以探测要打真正的引擎端口（BASALT_ENGINE_PORT，默认 8088）
             probe_port = (BASALT_PORT + 1) if _tier == "basalt" else wait_port
+            # 落地端口 = 浏览器要被送去的那一端。basalt 的 8087 代理是
+            # 「引擎就绪之后」才由 strata_manager 挂上去的，只盯 8088 会抢在
+            # 代理 listen 之前跳转，浏览器直接吃 ERR_CONNECTION_REFUSED，
+            # 用户以为启动失败就把窗口关了。所以要求「引擎 HTTP 就绪 + 落地端口
+            # TCP 能连上」两个条件都满足才跳。
+            land_port = BASALT_PORT if _tier == "basalt" else 0
             check_url = f"http://127.0.0.1:{probe_port}/v1/models"
             # 破缓存：每次跳转带时间戳，确保浏览器拿到最新的 BSAI 工作台页面
             redirect_url = f"http://127.0.0.1:{wait_port}/?_={int(time.time() * 1000)}"
@@ -1536,6 +1565,7 @@ class ManagerHandler(http.server.BaseHTTPRequestHandler):
   <div class="sub" id="sub">首次启动需要 1-2 分钟，请耐心等待，页面会自动跳转</div>
   <script>
     let n = 0;
+    const t0 = Date.now();
     async function checkReady() {
       n++;
       // 300 次 × 2 秒 ≈ 10 分钟还没起来：多半是模型包缺失/引擎报错，给条回工作台的路，别让人干等
@@ -1546,21 +1576,27 @@ class ManagerHandler(http.server.BaseHTTPRequestHandler):
         return;
       }
       try {
-        // 由 8081 同源转发探测，避免浏览器 no-cors 把 503 当成“已就绪”提前跳转
-        const r = await fetch('/api/ready?port=__PORT__', {cache: 'no-store'});
+        // 由 8081 同源转发探测，避免浏览器 no-cors 把 503 当成“已就绪”提前跳转；
+        // land 非 0 时服务端会再确认落地端口真的能连上，避免跳到还没起来的端口上。
+        const r = await fetch('/api/ready?port=__PORT__&land=__LAND__', {cache: 'no-store'});
         const j = await r.json();
         if (j && j.ready) {
           window.location.href = "__REDIRECT_URL__";
           return;
         }
       } catch (e) {}
+      const sec = Math.round((Date.now() - t0) / 1000);
+      const s = document.getElementById("sub");
+      if (s) { s.textContent = '首次启动需要 1-2 分钟，请耐心等待，页面会自动跳转（已等待 ' + sec + ' 秒）'; }
       setTimeout(checkReady, 2000);
     }
     checkReady();
   </script>
 </body>
 </html>'''
-            html = html.replace("__PORT__", str(probe_port)).replace("__REDIRECT_URL__", redirect_url)
+            html = (html.replace("__PORT__", str(probe_port))
+                        .replace("__LAND__", str(land_port))
+                        .replace("__REDIRECT_URL__", redirect_url))
             self.send_html(html)
         elif self.path == "/logo.png":
             # Serve BSAI logo
@@ -1581,10 +1617,21 @@ class ManagerHandler(http.server.BaseHTTPRequestHandler):
                 port = int(qs.get("port", ["0"])[0])
             except ValueError:
                 port = 0
+            try:
+                land = int(qs.get("land", ["0"])[0])
+            except ValueError:
+                land = 0
             if port <= 0:
                 self.send_json({"ready": False, "error": "bad port"}, 400)
                 return
-            self.send_json({"port": port, "ready": engine_ready(port)})
+            ready = engine_ready(port)
+            # land>0：还要确认浏览器即将跳过去的那个端口真的在 listen，
+            # 否则等待页会在 basalt 的 8087 代理还没挂上时提前跳转 → 浏览器报
+            # ERR_CONNECTION_REFUSED。
+            land_ok = port_listening(land) if (ready and land > 0) else None
+            if land_ok is not None:
+                ready = bool(ready and land_ok)
+            self.send_json({"port": port, "land": land, "land_ok": land_ok, "ready": ready})
         elif self.path == "/api/models":
             # 前端靠这里的 models + 每个档的 label/ready 渲染下拉；
             # deepseek_variants 单独给一份，方便排查 pack 是否建好。
