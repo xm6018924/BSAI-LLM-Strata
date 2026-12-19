@@ -353,6 +353,198 @@ def _detect_deepseek_target():
     return sorted(found, key=lambda x: order.get(x, 99))[0]
 
 
+# --------- DeepSeek 多变体：models/LLM/DeepSeek 下有多少构建，工作台就能选多少个 ---------
+# 引擎 strata-dsv41 吃的是 pack（ds4.txt + tensors.txt + expert-profile.bin + tokenizer/），
+# pack 由 setup.py 从 GGUF 分片 + engram + dspark 生成，默认落在
+# models/LLM/Qwen3.8-Flash-Next/Strata-data/packs/。所以「能不能切」看 pack 是否完整，
+# 模型目录只用来给名称、体积和来源路径（下载了新档、pack 还没建时也能显示出来）。
+DEEPSEEK_PACK_PREFIX = "deepseek-v4.1-flash-"
+_DEEPSEEK_PACK_FILES = ("ds4.txt", "tensors.txt", "expert-profile.bin")
+# 越靠前越优先；第一个 ready 的档自动成为 "deepseek" 默认档
+_DEEPSEEK_ORDER = {
+    "1214-ist-das-2.00bpw": 0, "1214-dspark-ist-das-2.00bpw": 0.5,
+    "ist-das-2.00bpw": 1, "ist-das-2.25bpw": 2,
+    "ist-das-1.75bpw": 3, "ud-iq1_s": 4, "ud-iq1_m": 5, "ud-q8_k_xl": 9,
+}
+_DEEPSEEK_VARIANT_CACHE = {"at": 0.0, "items": []}
+_DEEPSEEK_VARIANT_TTL = 30.0
+
+
+def _packs_dir():
+    return _find_models_base() / "LLM" / "Qwen3.8-Flash-Next" / "Strata-data" / "packs"
+
+
+def _pack_ready(pack):
+    try:
+        p = Path(pack)
+        return p.is_dir() and all((p / f).is_file() for f in _DEEPSEEK_PACK_FILES)
+    except Exception:
+        return False
+
+
+def _scan_deepseek_builds():
+    """扫 models/LLM/DeepSeek，按分片文件名认出每一套构建：{label_lower: {...}}。
+
+    分片命名 ...-0000N-of-0000M.gguf；一套构建的分片可能分散在几个子目录
+    （dsv41-1214 的 UD-IQ2_XXS/ 与 engram/），所以按 label 跨目录并集统计。
+    """
+    import re
+    base = _find_models_base() / "LLM" / "DeepSeek"
+    agg = {}
+    if not base.is_dir():
+        return agg
+    shard_re = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.I)
+    for root, dirs, files in os.walk(str(base)):
+        dirs[:] = [d for d in dirs if d != ".cache"]
+        label = None
+        for f in files:
+            low = f.lower()
+            if not low.endswith(".gguf") or "engram" in low or "mmproj" in low or "dspark" in low:
+                continue
+            for pat, pat_label in _DEEPSEEK_BUILD_PATTERNS:
+                if pat.lower() in low:
+                    label = pat_label
+                    break
+            if label:
+                break
+        if not label:
+            continue
+        key = label.lower()
+        e = agg.setdefault(key, {"label": label, "dir": root, "bytes": 0,
+                                 "have": set(), "total": 0})
+        dir_bytes = 0
+        for f in files:
+            m = shard_re.search(f)
+            if not m:
+                continue
+            e["have"].add(int(m.group(1)))
+            e["total"] = max(e["total"], int(m.group(2)))
+            try:
+                dir_bytes += (Path(root) / f).stat().st_size
+            except OSError:
+                pass
+        e["bytes"] = max(e.get("bytes", 0), dir_bytes)   # 多目录可能各有一份同分片，取最大不累加
+        # 展示目录取分片最多的那个（engram 目录只有一个 file，不当主体）
+        if dir_bytes > e.get("_best", 0):
+            e["best"] = root
+            e["_best"] = dir_bytes
+    return agg
+
+
+def _deepseek_display(label):
+    low = label.lower()
+    rel = "1214" if low.startswith("1214-") else "1017"
+    if "q8" in low:
+        quant = "Q8 8bit"
+    else:
+        quant = label.split("-")[-1].replace("bpw", " bpw")
+    # dspark 档与同代普通档共用权重，只有推理参数不同：显示上必须能一眼分开，
+    # 否则「1234 同名两档」正是之前版本号混淆的老问题。
+    tail = " · dspark 短输出加速" if "dspark" in low else ""
+    return f"DeepSeek V4.1 · {rel} · {quant}{tail}"
+
+
+def _deepseek_hint(label):
+    """档位用途提示：鼠标悬停/下拉副标题用，一档一句，说清「什么场景该选它」。
+
+    实测口径（同 prompt / temperature=0 / 96 tokens，172.19 机器）：
+      1214          prefill 116.8s (0.7 tok/s)，生成 0.77~0.87 tok/s
+      1214-dspark   prefill 122.9s (0.6 tok/s)，生成 0.88 tok/s（+7%），
+                    接受率 94~100%，但端到端 +15%（prefill 不受益）
+    """
+    low = label.lower()
+    if "dspark" in low:
+        return ("短提示 + 长结构化输出专用：生成快约 7%（0.77→0.88 tok/s），"
+                "投机接受率 94~100%；长提示词端到端反而慢 15%，长文/长上下文请用普通 1214")
+    if low.startswith("1214-"):
+        return "默认档：长提示词、长文、多轮长上下文都走这档，预填最快（116.8s / 0.7 tok/s）"
+    if low.startswith("ist-das"):
+        return "1017 代权重：老工作流复现历史效果时用，新任务优先 1214"
+    return "DeepSeek V4.1 Flash 其他量化档"
+
+
+def deepseek_variants(force=False):
+    """DeepSeek 可选项清单：pack 齐=可直接切，只有 GGUF=显示但需先建包。"""
+    now = time.time()
+    if not force and now - _DEEPSEEK_VARIANT_CACHE["at"] < _DEEPSEEK_VARIANT_TTL:
+        return _DEEPSEEK_VARIANT_CACHE["items"]
+
+    packs = _packs_dir()
+    items = {}
+    if packs.is_dir():
+        for d in packs.iterdir():
+            if not d.is_dir() or not d.name.lower().startswith(DEEPSEEK_PACK_PREFIX):
+                continue
+            label = d.name[len(DEEPSEEK_PACK_PREFIX):]
+            if label.startswith("_"):
+                continue
+            items[label.lower()] = {"label": label, "pack": d, "ready": _pack_ready(d),
+                                    "dir": None, "gb": None, "shards": None, "complete": None}
+    for key, b in _scan_deepseek_builds().items():
+        e = items.setdefault(key, {"label": b["label"],
+                                   "pack": packs / (DEEPSEEK_PACK_PREFIX + key),
+                                   "ready": False, "dir": None, "gb": None,
+                                   "shards": None, "complete": None})
+        complete = bool(b["total"]) and b["have"] >= set(range(1, b["total"] + 1))
+        e.update({"dir": b.get("best") or b["dir"], "gb": round(b["bytes"] / (1024 ** 3), 1),
+                  "shards": b["total"] or None, "have": len(b["have"]), "complete": complete})
+        if not e["ready"]:
+            e["ready"] = _pack_ready(e["pack"])
+
+    ordered = sorted(items.values(), key=lambda v: _DEEPSEEK_ORDER.get(v["label"].lower(), 50))
+    default_key = next((v["label"].lower() for v in ordered if v["ready"]), None)
+    out = []
+    for v in ordered:
+        slug = v["label"].lower()
+        out.append({
+            "label": v["label"],
+            "key": "deepseek" if slug == default_key else "deepseek:" + slug,
+            "display": _deepseek_display(v["label"]),
+            "hint": _deepseek_hint(v["label"]),
+            "json": f"strata-deepseek-v4.1-flash-{slug}.json",
+            "ready": bool(v["ready"]),
+            "shards": v.get("shards"),
+            "shards_present": v.get("have"),
+            "dir": v["dir"],
+            "size_gb": v["gb"],
+            "pack": str(v["pack"]),
+        })
+    _DEEPSEEK_VARIANT_CACHE.update({"at": now, "items": out})
+    return out
+
+
+def all_models():
+    """MODELS + 动态发现的 DeepSeek 变体，结构保持一致，前端直接渲染。"""
+    models = {k: dict(v) for k, v in MODELS.items()}
+    try:
+        variants = deepseek_variants()
+    except Exception as e:
+        print(f"[BSAI Manager] DeepSeek 变体扫描失败, 退回固定档: {e}")
+        variants = []
+    for v in variants:
+        entry = {"json": v["json"], "desc": v["display"], "label": v["display"],
+                 "hint": v.get("hint"), "ready": v["ready"], "deepseek_label": v["label"],
+                 "model_dir": v["dir"], "size_gb": v["size_gb"], "pack": v["pack"]}
+        if v["key"] == "deepseek":
+            base = models.get("deepseek") or {"json": v["json"], "desc": v["display"]}
+            base.update(entry)
+            models["deepseek"] = base
+        else:
+            models[v["key"]] = entry
+    return models
+
+
+def _resolve_model_name(model):
+    """前端可能传 deepseek:1214-IST-DAS-2.00bpw / 大小写变体，统一归一化到注册键。"""
+    if not isinstance(model, str) or not model:
+        return model
+    live = all_models()
+    if model in live:
+        return model
+    norm = {k.replace(" ", "").lower(): k for k in live}
+    return norm.get(model.replace(" ", "").lower(), model)
+
+
 def _find_venv_python():
     """找到 Strata 自带 venv 的 python.exe (venv 里已预装 numpy/pyyaml 等 setup.py 依赖)。"""
     venv_py = INSTALL_DIR / ".venv" / "Scripts" / "python.exe"
@@ -376,8 +568,10 @@ def _ensure_setup_json(model_name, json_file):
     models_base = _find_models_base()
     log_path = INSTALL_DIR / f"setup-autogen-{model_name}.log"
 
-    if model_name == "deepseek":
-        target = _detect_deepseek_target()
+    if model_name.startswith("deepseek"):
+        # 多变体：优先用注册表里这个变体自己的目标 label，再退回自动探测
+        entry = all_models().get(model_name) or {}
+        target = entry.get("deepseek_label") or _detect_deepseek_target()
         if not target:
             raise FileNotFoundError(
                 f"Config file not found: {json_file}\n"
@@ -677,11 +871,12 @@ def _unload_other_models(target):
     3. 镜像级兜底 clear_orphan_engines（排除目标档自家镜像），再等显存回到可用水位。
     Basalt 的 19.7 GB 权重还要靠 RAM，所以切 Basalt 时额外等可用内存。
     """
-    if target not in MODELS:
+    tier_target = str(target or "").split(":")[0]   # deepseek:<variant> 与 deepseek 同属一档
+    if target not in all_models():
         return
     for attr, tier in (("strata_process", "strata"), ("flint_process", "flint"),
                        ("deepseek_process", "deepseek")):
-        if tier == target:
+        if tier == tier_target:
             continue
         proc = globals().get(attr)
         if not proc:
@@ -695,7 +890,7 @@ def _unload_other_models(target):
         globals()[attr] = None
 
     for tier, ports in _ENGINE_PORTS.items():
-        if tier == target:
+        if tier == tier_target:
             continue
         for port in ports:
             if _pids_listening_on(port):
@@ -705,12 +900,12 @@ def _unload_other_models(target):
     try:
         sm = _import_strata_manager()
         sm.clear_orphan_engines(wait=False,
-                                exclude_names=_TARGET_ENGINE_EXES.get(target, ()))
+                                exclude_names=_TARGET_ENGINE_EXES.get(tier_target, ()))
     except Exception as e:
         print(f"[BSAI Manager] 切换前引擎兜底清理跳过: {e}")
 
     # 引擎进程退出后显存由 WDDM 异步回收；不等它，新引擎会把 KV/专家缓存算成 0
-    if target == "basalt":
+    if tier_target == "basalt":
         _wait_free_ram(6144, timeout=60)
     else:
         _wait_free_vram(7000, timeout=90)
@@ -832,7 +1027,9 @@ def start_strata(model_name):
     """Start engine. Strata 固定占用 8080；Flint 独立占用 8082；DeepSeek 独立占用 8083。"""
     global strata_process, flint_process, deepseek_process, current_model
 
-    if model_name not in MODELS:
+    model_name = _resolve_model_name(model_name)
+    live_models = all_models()
+    if model_name not in live_models:
         raise ValueError(f"Unknown model: {model_name}")
 
     # 切换前先卸载旧模型驻留（句柄杀 -> 端口清 -> 镜像兜底 -> 等显存/内存回收），
@@ -879,7 +1076,8 @@ def start_strata(model_name):
         return
 
     # --- DeepSeek V4.1：独立 strata-dsv41 引擎，端口 8083，停掉 8080 的 Strata 以释放显存 ---
-    if model_name == "deepseek":
+    # model_name 可能是 deepseek / deepseek:<variant>，变体共用同一引擎与端口，只换 run config。
+    if model_name == "deepseek" or model_name.startswith("deepseek:"):
         with lock:
             # 停掉 8080 上的 Strata（DeepSeek 与 Qwen 同占大显存，不并行）
             if strata_process:
@@ -910,7 +1108,12 @@ def start_strata(model_name):
                         pass
             time.sleep(3)
 
-            json_file = INSTALL_DIR / MODELS[model_name]["json"]
+            json_file = INSTALL_DIR / live_models[model_name]["json"]
+            _pack = live_models[model_name].get("pack")
+            if _pack and not _pack_ready(_pack):
+                raise RuntimeError(
+                    f"DeepSeek 变体 {model_name} 还没建 pack（{_pack}），先在插件目录跑 "
+                    f"setup.py 建包，再回来切这一档。")
             _ensure_setup_json(model_name, json_file)
             _ensure_slow_engine_timeouts(json_file)
 
@@ -1292,16 +1495,17 @@ class ManagerHandler(http.server.BaseHTTPRequestHandler):
         if parsed.path.startswith("/web/"):
             self._serve_web_file(parsed.path[len("/web/"):])
             return
-        # Flint -> 等 8082；DeepSeek -> 等 8083；其余（Strata）-> 等 8080
-        if target_model == "flint":
+        # Flint -> 等 8082；DeepSeek（含 deepseek:<variant>）-> 等 8083；其余（Strata）-> 等 8080
+        _tier = str(target_model or "").split(":")[0]
+        if _tier == "flint":
             wait_port = FLINT_PORT
-        elif target_model == "deepseek":
+        elif _tier == "deepseek":
             wait_port = DEEPSEEK_PORT
-        elif target_model == "qwen4":
+        elif _tier == "qwen4":
             wait_port = QWEN4_PORT
-        elif target_model == "qwen4s":
+        elif _tier == "qwen4s":
             wait_port = QWEN4S_PORT
-        elif target_model == "basalt":
+        elif _tier == "basalt":
             wait_port = BASALT_PORT
         else:
             wait_port = STRATA_PORT
@@ -1309,7 +1513,7 @@ class ManagerHandler(http.server.BaseHTTPRequestHandler):
             # Waiting page: auto-redirect when target engine is ready
             # 8087 是 basalt 的代理页，引擎没起来它也回 200，
             # 所以探测要打真正的引擎端口（BASALT_ENGINE_PORT，默认 8088）
-            probe_port = (BASALT_PORT + 1) if target_model == "basalt" else wait_port
+            probe_port = (BASALT_PORT + 1) if _tier == "basalt" else wait_port
             check_url = f"http://127.0.0.1:{probe_port}/v1/models"
             # 破缓存：每次跳转带时间戳，确保浏览器拿到最新的 BSAI 工作台页面
             redirect_url = f"http://127.0.0.1:{wait_port}/?_={int(time.time() * 1000)}"
@@ -1382,9 +1586,12 @@ class ManagerHandler(http.server.BaseHTTPRequestHandler):
                 return
             self.send_json({"port": port, "ready": engine_ready(port)})
         elif self.path == "/api/models":
+            # 前端靠这里的 models + 每个档的 label/ready 渲染下拉；
+            # deepseek_variants 单独给一份，方便排查 pack 是否建好。
             self.send_json({
                 "current": current_model,
-                "models": MODELS
+                "models": all_models(),
+                "deepseek_variants": deepseek_variants(),
             })
         elif self.path == "/api/current":
             self.send_json({"current": current_model})
@@ -1392,7 +1599,8 @@ class ManagerHandler(http.server.BaseHTTPRequestHandler):
             # 停留在 8081 工作台的页面也要拿到当前引擎的视觉能力，避免 /health 404
             # 回退成 images:false 而被误判为纯文本模型。
             _port = {"flint": FLINT_PORT, "deepseek": DEEPSEEK_PORT, "qwen4": QWEN4_PORT,
-                     "qwen4s": QWEN4S_PORT, "basalt": BASALT_PORT}.get(current_model, STRATA_PORT)
+                     "qwen4s": QWEN4S_PORT,
+                     "basalt": BASALT_PORT}.get(str(current_model or "").split(":")[0], STRATA_PORT)
             self._proxy_engine_get(_port, "/health")
         elif parsed.path == "/api/websearch":
             q = (qs.get("q", [""])[0] or "").strip()
@@ -1466,10 +1674,8 @@ class ManagerHandler(http.server.BaseHTTPRequestHandler):
             body = self.rfile.read(content_length)
             data = json.loads(body)
             model = data.get("model")
-            # 前端/脚本常把 Q2_0 写成 q2_0，MODELS 的键是大小写混合的，这里统一归一化
-            if isinstance(model, str) and model not in MODELS:
-                _low = {k.lower(): k for k in MODELS}
-                model = _low.get(model.lower(), model)
+            # 前端/脚本常把 Q2_0 写成 q2_0；DeepSeek 变体也按大小写/空格归一化
+            model = _resolve_model_name(model)
             try:
                 # Start in background thread
                 threading.Thread(target=start_strata, args=(model,), daemon=True).start()

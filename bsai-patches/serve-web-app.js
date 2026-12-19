@@ -1729,7 +1729,7 @@ const BS_MODELS = {
   "IQ3_XXS": "🎯 IQ3_XXS better",
   "IQ3_S": "💎 IQ3_S best",
   "flint": "🔧 Flint 40B coding",
-  "deepseek": "🧠 DeepSeek V4.1 reasoning",
+  "deepseek": "🧠 DeepSeek V4.1 · 1214 · 2.00 bpw",
   "qwen4": "🧠 Qwen4-35B-A3B GGUF",
   "qwen4s": "⚡ Qwen4-35B-A3B Strata",
   "basalt": "🪨 Basalt (.basalt)",
@@ -1757,7 +1757,30 @@ function labelOf(key, models) {
   if (String(key).indexOf("deepseek:") === 0) {
     return `🧠 ${info.label || info.desc || String(key).slice(9)}${tail}`;
   }
+  // DeepSeek 主档一律用管理器给的实时档位名（含 1214 / 1017 版本号），
+  // 静态表只在 /api/models 取不到时兜底，否则会把版本号吞掉、几档看起来一样。
+  if (key === "deepseek" && (info.label || info.desc)) {
+    return `🧠 ${info.label || info.desc}${tail}`;
+  }
   return (BS_MODELS[key] || info.label || info.desc || key) + tail;
+}
+
+// 档位用途提示（后端 /api/models 的 hint）：下拉里做成第二行小字 + 悬停 title，
+// 让「1214」和「1214 · dspark」这种只差推理参数的两档一眼能分清该用哪个。
+function fillModelItem(item, key, models) {
+  const info = (models || LIVE_MODELS || {})[key] || {};
+  const name = document.createElement("div");
+  name.textContent = labelOf(key, models);
+  item.appendChild(name);
+  if (info.hint) {
+    const sub = document.createElement("div");
+    sub.textContent = info.hint;
+    sub.style.cssText = "font-size:11px;color:#8b9aa3;margin-top:3px;line-height:1.4;max-width:420px;white-space:normal;";
+    item.appendChild(sub);
+  }
+  const tip = [info.hint, info.model_dir ? `模型目录: ${info.model_dir}` : ""].filter(Boolean).join("\n");
+  if (tip) item.title = tip;
+  return item;
 }
 
 // 侧栏快捷按钮里，DeepSeek 后面按变体数量插入同级按钮（只插一次）
@@ -1775,7 +1798,8 @@ async function injectDeepseekQuickButtons() {
     btn.dataset.model = key;
     delete btn.dataset.variantsInjected;
     btn.textContent = labelOf(key, models);
-    btn.title = info.model_dir ? `模型目录: ${info.model_dir}` : key;
+    btn.title = [info.hint, info.model_dir ? `模型目录: ${info.model_dir}` : ""]
+      .filter(Boolean).join("\n") || key;
     btn.style.marginTop = "6px";
     if (info.ready === false) btn.style.opacity = "0.45";
     btn.addEventListener("click", () => {
@@ -1804,6 +1828,10 @@ async function loadCurrentModel() {
         // Update sidebar label
         const sidebarLabel = document.getElementById("bsai-sidebar-model");
         if (sidebarLabel) sidebarLabel.textContent = labelOf(j.current);
+        // 当前档的用途提示：悬停 label 即读，不用记哪档配哪个场景
+        const curInfo = (LIVE_MODELS || {})[j.current] || {};
+        if (sidebarLabel && curInfo.hint) sidebarLabel.title = curInfo.hint;
+        if (bottomLabel && curInfo.hint) bottomLabel.title = curInfo.hint;
         // Highlight all quick buttons
         document.querySelectorAll(".bsai-quick-model").forEach(b => {
           if (b.dataset.model === j.current) {
@@ -1845,7 +1873,7 @@ async function initBottomModelSwitcher() {
     const info = models[key] || {};
     const item = document.createElement("div");
     item.style.cssText = "padding: 8px 12px; cursor: pointer; font-size: 13px; hover: background: rgba(0,212,255,0.1);";
-    item.textContent = labelOf(key, models);
+    fillModelItem(item, key, models);
     if (info.ready === false) item.style.opacity = "0.45";
     item.addEventListener("mouseenter", () => item.style.background = "rgba(0,212,255,0.1)");
     item.addEventListener("mouseleave", () => item.style.background = "transparent");
@@ -1886,7 +1914,7 @@ async function initBottomModelSwitcher() {
       const info = models[key] || {};
       const item = document.createElement("div");
       item.style.cssText = "padding: 8px 12px; cursor: pointer; font-size: 13px; color: #ccc;";
-      item.textContent = labelOf(key, models);
+      fillModelItem(item, key, models);
       if (info.ready === false) item.style.opacity = "0.45";
       item.addEventListener("mouseenter", () => item.style.background = "rgba(0,212,255,0.1)");
       item.addEventListener("mouseleave", () => item.style.background = "transparent");

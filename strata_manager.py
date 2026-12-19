@@ -3666,11 +3666,20 @@ DEEPSEEK_DEFAULT_ALIAS = "deepseek-v4.1-flash"
 _DEEPSEEK_1214_LABEL = "1214-IST-DAS-2.00bpw"
 _DEEPSEEK_1214_PACK = "deepseek-v4.1-flash-1214-ist-das-2.00bpw"
 _DEEPSEEK_1214_JSON = "strata-deepseek-v4.1-flash-1214-ist-das-2.00bpw.json"
+# 2026-12-19: 1214 的 dspark 变体档。同一套权重，另复制一份 pack 目录 + 一份
+# --dspark on 的 run json，工作台里与 1214 并列，切换即换推理参数。
+# 实测（同 prompt / temperature=0 / 96 tokens）：生成段 0.81 → 0.87 tok/s（+7%，
+# 最好一段 +14%），prefill 不受益（本机 1.1 tok/s 的预填它帮不上），端到端在长
+# 提示词场景反而慢 15%。所以定位是「短提示 + 长结构化输出」专用档，默认档仍是 1214。
+_DEEPSEEK_1214_DSPARK_LABEL = "1214-dspark-IST-DAS-2.00bpw"
+_DEEPSEEK_1214_DSPARK_PACK = "deepseek-v4.1-flash-1214-dspark-ist-das-2.00bpw"
+_DEEPSEEK_1214_DSPARK_JSON = "strata-deepseek-v4.1-flash-1214-dspark-ist-das-2.00bpw.json"
 DEEPSEEK_PACKS_DIR = os.path.join(folder_paths.models_dir, "LLM", "Qwen3.8-Flash-Next",
                                   "Strata-data", "packs")
 # label → pack 目录名（run json 的 --pack 也指向同一目录）
 _DEEPSEEK_PACK_NAMES = {
     _DEEPSEEK_1214_LABEL: _DEEPSEEK_1214_PACK,
+    _DEEPSEEK_1214_DSPARK_LABEL: _DEEPSEEK_1214_DSPARK_PACK,
     "IST-DAS-2.00bpw": "deepseek-v4.1-flash-ist-das-2.00bpw",
     "IST-DAS-2.25bpw": "deepseek-v4.1-flash-ist-das-2.25bpw",
     "IST-DAS-1.75bpw": "deepseek-v4.1-flash-ist-das-1.75bpw",
@@ -3726,8 +3735,13 @@ class DeepSeekManager:
         # 1214 只有在自建 pack 就绪后才进入候选（否则会抢走默认档却没得跑）
         if _DEEPSEEK_1214_LABEL in found and not cls.pack_ready(_DEEPSEEK_1214_LABEL):
             found.discard(_DEEPSEEK_1214_LABEL)
-        # 优先级: 1214 (最新) > 2.00bpw (官方推荐 12GB) > 2.25 > 1.75 > UD-Q8
-        order = {_DEEPSEEK_1214_LABEL: 0, "IST-DAS-2.00bpw": 1,
+        # dspark 变体与 1214 共用权重，只有推理参数不同；它自己的 pack 目录就绪才出现
+        if (_DEEPSEEK_1214_LABEL in found
+                and cls.pack_ready(_DEEPSEEK_1214_DSPARK_LABEL)):
+            found.add(_DEEPSEEK_1214_DSPARK_LABEL)
+        # 优先级: 1214 (最新) > 1214-dspark > 2.00bpw (官方推荐 12GB) > 2.25 > 1.75 > UD-Q8
+        order = {_DEEPSEEK_1214_LABEL: 0, _DEEPSEEK_1214_DSPARK_LABEL: 0.5,
+                 "IST-DAS-2.00bpw": 1,
                  "IST-DAS-2.25bpw": 2, "IST-DAS-1.75bpw": 3, "UD-Q8_K_XL": 4}
         return sorted(found, key=lambda x: order.get(x, 99))
 
@@ -3832,10 +3846,11 @@ class DeepSeekManager:
                 cls._stop()
                 time.sleep(2)
 
-            # 1214 没有官方 setup.py 通道：直接按 run json 起引擎（与 8081 管理器同一条路）
-            if target == _DEEPSEEK_1214_LABEL:
+            # 1214 与 1214-dspark 没有官方 setup.py 通道：直接按各自的 run json 起引擎
+            # （与 8081 管理器同一条路）；两者只差 --dspark 与 pack 目录名。
+            if target in (_DEEPSEEK_1214_LABEL, _DEEPSEEK_1214_DSPARK_LABEL):
                 return cls._launch_via_json(install, wait_timeout=wait_timeout,
-                                            poll_interval=poll_interval)
+                                            poll_interval=poll_interval, label=target)
 
             log_path = os.path.join(_PLUGIN_DIR, "deepseek-setup.log")
             args = [
@@ -3904,12 +3919,19 @@ class DeepSeekManager:
             return False, f"timed out waiting for DeepSeek to start ({wait_timeout:.0f}s). See deepseek-setup.log."
 
     @classmethod
-    def _launch_via_json(cls, install, wait_timeout=1800.0, poll_interval=3.0):
-        """起 1214 档：Strata 自带 serve/server.py + run json（exe/args/port/env 都在 json 里）。
-        setup.py 只认 1017 的固定文件名与 sha256，1214 的权重名完全不同，所以绕开它。"""
-        cfg = os.path.join(install, _DEEPSEEK_1214_JSON)
+    def _launch_via_json(cls, install, wait_timeout=1800.0, poll_interval=3.0,
+                         label=None):
+        """起 1214 系档：Strata 自带 serve/server.py + run json（exe/args/port/env 都在 json 里）。
+        setup.py 只认 1017 的固定文件名与 sha256，1214 的权重名完全不同，所以绕开它。
+        label 缺省=普通 1214；传 dspark 标签则用 --dspark on 的那份 json/pack。"""
+        label = label or _DEEPSEEK_1214_LABEL
+        if label == _DEEPSEEK_1214_DSPARK_LABEL:
+            cfg_name, pack_name = _DEEPSEEK_1214_DSPARK_JSON, _DEEPSEEK_1214_DSPARK_PACK
+        else:
+            cfg_name, pack_name = _DEEPSEEK_1214_JSON, _DEEPSEEK_1214_PACK
+        cfg = os.path.join(install, cfg_name)
         server_py = os.path.join(install, "serve", "server.py")
-        pack = os.path.join(DEEPSEEK_PACKS_DIR, _DEEPSEEK_1214_PACK)
+        pack = os.path.join(DEEPSEEK_PACKS_DIR, pack_name)
         if not os.path.isfile(os.path.join(pack, "tensors.txt")):
             return False, f"1214 pack 未就绪: {pack}"
         if not (os.path.isfile(cfg) and os.path.isfile(server_py)):

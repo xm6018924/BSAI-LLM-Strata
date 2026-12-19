@@ -8,6 +8,39 @@
 
 ## Latest release / 最新版本
 
+### DeepSeek V4.1 · 1214 双档：普通 / dspark 短输出加速（2026-12-19）/ 1214 dual builds: plain + dspark
+
+**中文**：1214 现在在 8081 工作台里是**两个并列档**，同一套权重、只差推理参数，点一下即可切换；下拉与侧栏按钮**悬停即出用途提示**（第二行小字也常显）。
+
+| 档位（面板显示） | 引擎参数 | 该用在哪 | 实测（同 prompt / temperature=0 / 96 tokens，24 GB 卡） |
+|---|---|---|---|
+| `DeepSeek V4.1 · 1214 · 2.00 bpw` | `--dspark auto`（=不加载） | **默认档**：长提示词、长文、多轮长上下文 | prefill 116.8 s（0.7 tok/s），生成 0.77→0.87 tok/s，端到端 **240.9 s** |
+| `DeepSeek V4.1 · 1214 · 2.00 bpw · dspark 短输出加速` | `--dspark on --dspark-conf 0.65` | 短提示 + 长结构化输出（JSON/清单/脚本），生成段吃满 | prefill 122.9 s（0.6 tok/s），生成 0.88 tok/s（**+7%**，单段最高 +14%），端到端 **277.4 s（+15%）** |
+
+- **为什么不是全局默认**：投机解码只省生成。本机预填只有 0.6–0.7 tok/s，长提示词的 prefill 占绝对多数，白付的验证成本盖过收益，端到端反而慢 15%。
+- **接受率不是瓶颈**：实测 `drafts 15 of 16 kept`、位置 1–4 全中（100%），第二轮 24/24 全中，所以 `--dspark-conf` 保持 0.65 就够，不必上调。
+- **draft 头也没法再压小**：`dspark-…-Q8_0.gguf` 名字骗人，专家层本来就是 MXFP4（6.72 GB / 7.43 GB）；用 Q6_K 重量化反而涨到 10.88 GB，已否决。
+- **引擎当流式权重按需读**：两档 `CUDA0 weights 8.43 GB, experts 12.82 GB (896 of 15744)` 完全一致，dspark 那 7.43 GB 不常驻显存——这解释了收益只有个位数。
+- **llama.cpp 里永远加载不了 dspark**：该文件 GGUF arch 是 `dflash`，`llama_context` 要 `ctx_other`，Python 绑定没有这个入口，直载必报 `ValueError: Failed to create llama_context`。节点侧已做自动转接：`BSAI_QwenModelLoader` 里选到 DeepSeek 系 gguf（`deepseek41`/`dflash`/`engram`）会转 8083 推理。
+- **档位文件**（新增一个档 = 复制 pack 目录 + 改一份 run json，面板自动出现）：
+  - pack：`models\LLM\Qwen3.8-Flash-Next\Strata-data\packs\deepseek-v4.1-flash-{slug}\`（`ds4.txt` + `tensors.txt` + `engram.bin` + `expert-profile.bin` + `tokenizer\`，约 9 MB；`tensors.txt` 用 `../engram`、`../dspark` 指回 `models\LLM\DeepSeek\dsv41-1214\`）
+  - run json：`Strata\strata-deepseek-v4.1-flash-{slug}.json`（`--pack`/`--max-context 32768`/`--vision off`/`--dspark on|auto`/`--dspark-conf`）
+  - 管理器常量与分支：`strata_manager.py` 的 `_DEEPSEEK_1214_LABEL/_PACK/_JSON`、`_DEEPSEEK_1214_DSPARK_*`、`_DEEPSEEK_PACK_NAMES`、`list_builds()`、`ensure_running()`、`_launch_via_json(..., label=)`
+
+**English**: 1214 now appears as **two side-by-side builds** in the 8081 workbench — same weights, only the inference flags differ, one click to switch. Every entry carries a hover tooltip (plus a permanent small second line) that says which one to pick.
+
+| Build (shown in the panel) | Engine flags | Use it for | Measured (same prompt / temperature=0 / 96 tokens, 24 GB card) |
+|---|---|---|---|
+| `DeepSeek V4.1 · 1214 · 2.00 bpw` | `--dspark auto` (= not loaded) | **Default**: long prompts, long documents, multi-turn long context | prefill 116.8 s (0.7 tok/s), generation 0.77→0.87 tok/s, end-to-end **240.9 s** |
+| `DeepSeek V4.1 · 1214 · 2.00 bpw · dspark short-output boost` | `--dspark on --dspark-conf 0.65` | Short prompt + long structured output (JSON, checklists, scripts) | prefill 122.9 s (0.6 tok/s), generation 0.88 tok/s (**+7%**, up to +14% per segment), end-to-end **277.4 s (+15%)** |
+
+- **Why it is not the global default**: speculative decoding only shortens generation. Prefill here is 0.6–0.7 tok/s and dominates a long prompt, so the extra verification work costs more than it saves — end-to-end is 15% *slower*.
+- **Acceptance is not the bottleneck**: `drafts 15 of 16 kept`, positions 1–4 accepted 100%, second round 24/24 — `--dspark-conf 0.65` is enough, no need to raise it.
+- **The draft head cannot get smaller**: despite the `Q8_0` filename the expert layers are already MXFP4 (6.72 GB of 7.43 GB); re-quantising to Q6_K grew it to 10.88 GB and was rejected.
+- **The engine streams the draft weights**: both builds report the same `CUDA0 weights 8.43 GB, experts 12.82 GB (896 of 15744)`, i.e. the 7.43 GB drafter is not resident — that is why the gain is single-digit.
+- **dspark can never load inside llama.cpp**: its GGUF arch is `dflash` and `llama_context` requires `ctx_other`, which the Python bindings do not expose; loading it directly always ends in `ValueError: Failed to create llama_context`. The node now auto-routes DeepSeek `.gguf` files (`deepseek41`/`dflash`/`engram`) to the 8083 engine.
+- **Adding another build** = copy a pack directory + add one run json; the panel lists it automatically (pack ≈ 9 MB; `tensors.txt` reaches `../engram` and `../dspark` under `models\LLM\DeepSeek\dsv41-1214\`). Manager constants and branches live in `strata_manager.py` (`_DEEPSEEK_*`, `list_builds()`, `ensure_running()`, `_launch_via_json(..., label=)`).
+
 ### Strata 0.2.32 引擎升级（2026-12-16）/ control 0.1.82 + unified `strata` engine 0.1.81
 
 **中文**：上游 0.2.32 起，NVIDIA 上 Qwen4-35B-A3B **不再有 `strata-q4-lite.exe`**，所有档都并入统一的 `strata.exe`。本机已升级：control `0.1.78 → 0.1.82`（BSAI 皮肤补丁已移植到 `serve\server.py`、`serve\webfiles.py`，并修掉 `SHARED_WEB` 少一层的旧 bug），引擎 `0.1.77 → 主引擎 0.1.81 + q4_lite shape 0.1.81`。
