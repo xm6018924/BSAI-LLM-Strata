@@ -3,12 +3,12 @@
 追踪对象：`Niko1221/Strata` Releases（App 打包，内含 control / 引擎两个组件版本）
 追踪方式：每日定时任务自动比对，无变化只记一行，出现明显提速才主动通知。
 
-## 基线快照（2026-12-19 升级后）
+## 基线快照（2026-12-20 升级后）
 
 | 项目 | 本机 | 上游最新 | 备注 |
 |---|---|---|---|
-| 上游 tag | — | v0.2.34（2026-12-18） | App 版本号 |
-| control | 0.1.84（main/q4s）、0.1.77 源码（deepseek，钉旧档） | 0.1.84 | 已对齐；0.1.84 仍退役 dsv41，8083 继续用 `Strata` 源码检出 |
+| 上游 tag | — | v0.2.35（2026-12-19） | App 版本号 |
+| control | 0.1.85（main/q4s）、0.1.77 源码（deepseek，钉旧档） | 0.1.85 | 已对齐；0.1.85 仍退役 dsv41，8083 继续用 `Strata` 源码检出 |
 | 引擎（NVIDIA） | 主引擎 0.1.84 / q4_lite 0.1.84 | 0.1.84 | 已对齐；CUDA 侧与 0.2.33 逐位同 logits |
 | Qwen4 数据形态 | `main\compact\`（dense GGUF + Q4S pack + profile + mtp/rt + vision mmproj） | — | 本地一次性转换，不再用 `--model *.strata` 直读 |
 | Basalt | 0.7.3 | — | 不属 Strata，不追踪 |
@@ -36,3 +36,4 @@
 | 2026-12-18 | v0.2.33 | 0.1.83 | 0.1.83 | 无新版本 | 上游最新仍是 v0.2.33（published 2026-12-16），无新发布；本机 control 0.1.82 / 引擎 0.1.81 维持不动 |
 | 2026-12-19 | v0.2.34 | 0.1.84 | 0.1.84 | 不提速 | 提速全在 AMD（R9700 预填 ×2.08–2.95、写作 +6%~+28%；7900 +17%~+29%；Strix Halo +2%~+13%）；NVIDIA 侧唯一提速开关 STRATA_SM120_PERF 明确只覆盖 RTX 5080/5090/**桌面版**与 PRO 6000，原文「laptops…unchanged」，且 RTX 5080 实测仅写作 +0.2%~+3.5%；CUDA Qwen4 引擎与 0.2.33 逐位同 logits（RTX 5070 Compact），无 kernel 变更；KQP 在 NVIDIA 默认关（待后续按卡给默认）；KQP_CUDA_FAST 只作用于 GGUF Q2_K/Q3_K 专家层，本机 Compact 是 q4s pack 不吃；其余为 NVIDIA 自 0.2.32 起的 `--vram-reserve`/parallel 配置迁移、学习型专家档案复用等 bug 修复。不动引擎 |
 | 2026-12-19 | v0.2.34 | 0.1.84 | 0.1.84 | 已执行升级（用户指令） | 新增 `Strata-0.1.84`（app.js/index.html/logo/webfiles 皮肤/视觉上报 3 处全打）；主引擎与 q4_lite 装 0.1.84-cuda13；主档 4 份 config 与 8086 `strata-q4-run-8086.json`（exe/cwd/lib_dirs/vision 全部）重绑 0.1.84；角色 main/q4s→`Strata-0.1.84`，deepseek 仍 `Strata`(0.2.9, control 0.1.77)；verify 16/16 ✅。按用户要求未启动任何服务 |
+| 2026-12-20 | v0.2.35 | 0.1.85 | 0.1.84 | 已执行升级（用户指令） | 仅 control 升 0.1.85（引擎/q4_lite feed 仍 0.1.84）：新增 `Strata-0.1.85`，四个补丁全打；web 目录与 0.1.84 完全同构（无增删文件），server.py 差异集中在 NemoChonk 方言、结构化输出、低显存告警（引用了隐藏参数 `--vram-reserve-mib`，我们本就在用）；语法 py_compile/node --check 通过，verify 18/18 ✅。角色 main/q4s→`Strata-0.1.85`，deepseek 不变；未启动服务 |
