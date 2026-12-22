@@ -3560,12 +3560,93 @@ class StrataQ4Manager:
                         changed.append(f"{tier}/compat-bf16.json source → 文件名")
                     except OSError as e:
                         print(f"[BSAI-LLM-Strata] compat-bf16.json 写盘失败: {e}")
-            # ③ pack 的 q4s 修好标记：缺了说明下载漏文件（提示，不改）
+            # ③ GGUF 元数据 qwen4exp.strata_experts：绝对路径 -> 相对 GGUF 目录（原地等长改写）
+            try:
+                ggs = [n for n in os.listdir(mp) if n.lower().endswith(".gguf")]
+            except OSError:
+                ggs = []
+            for g in ggs:
+                msg = cls._heal_gguf_experts_path(os.path.join(mp, g))
+                if msg:
+                    changed.append(f"{tier}/{msg}")
+            # ④ pack 的 q4s 修好标记：缺了说明下载漏文件（提示，不改）
             if not os.path.isfile(os.path.join(mp, "pack", ".strata-q4s-pack-fixed")):
                 changed.append(f"{tier}/pack 缺 .strata-q4s-pack-fixed（可能下载不完整）")
         if changed:
             print("[BSAI-LLM-Strata] main 包元数据自愈: " + "；".join(changed[:5]))
         return changed
+
+    @classmethod
+    def _heal_gguf_experts_path(cls, gguf):
+        r"""把 GGUF 里 `qwen4exp.strata_experts` 的绝对路径改写成相对 GGUF 目录的等长值。
+
+        引擎按 `--native` 所在目录拼接这个值（2026-12-22 实测），所以相对值能跨机生效。
+        GGUF 的字符串是长度前缀：改长度会挪动后面所有张量偏移，所以用 `.\` 冗余段把相对值
+        补齐到与原值等长，原地覆盖（原字节备份进 _logs/gguf_kv_backup.bin）。
+        返回提示串；None 表示不用改 / 改不了。
+        """
+        import struct
+        key = b"qwen4exp.strata_experts"
+        try:
+            with open(gguf, "rb") as fh:
+                head = fh.read(192 << 20)
+        except OSError:
+            return None
+        at = head.find(key)
+        if at < 0:
+            return None
+        p = at + len(key)
+        try:
+            vtype = struct.unpack_from("<I", head, p)[0]
+            n = struct.unpack_from("<Q", head, p + 4)[0]
+        except Exception:
+            return None
+        if vtype != 8 or not 0 < n < 8192:
+            return None
+        off = p + 12
+        cur = head[off:off + n].decode("utf-8", "replace")
+        name = os.path.basename(cur.replace("/", "\\"))
+        gguf_dir = os.path.dirname(gguf)
+        target = None
+        for cand in (os.path.normpath(os.path.join(gguf_dir, "..", "..", name)),
+                     os.path.normpath(os.path.join(gguf_dir, "..", name))):
+            if os.path.isfile(cand):
+                target = cand
+                break
+        if not target:
+            return None                          # 源 .strata 不在这台机器上：留原值，交给启动报错说明
+        # 已经是「指向同一个文件」的写法（相对或补齐过的相对）就不用再改，保证幂等
+        try:
+            if os.path.normcase(os.path.normpath(os.path.join(gguf_dir, cur.replace("/", "\\")))) \
+                    == os.path.normcase(os.path.normpath(target)):
+                return None
+        except (OSError, ValueError):
+            pass
+        rel = os.path.relpath(target, gguf_dir).replace("/", "\\")
+        if cur.replace("/", "\\") == rel:
+            return None                          # 已经是相对值
+        if len(rel) > n:
+            return f"strata_experts 相对值比原值长 {len(rel) - n} 字节，改不了（{os.path.basename(gguf)}）"
+        if len(rel) < n:                         # 用 .\ 冗余段补齐，余 1 字节就把第一个 \ 写成 \\
+            head_part, _, tail = rel.rpartition("\\")
+            k, r = divmod(n - len(rel), 2)
+            rel = (head_part + "\\" if head_part else "") + (".\\" * k) + tail
+            if r:
+                rel = rel.replace("\\", "\\\\", 1)
+        data = rel.encode("utf-8")
+        if len(data) != n:
+            return f"strata_experts 补齐后长度不符（{len(data)}!={n}）"
+        try:
+            os.makedirs(os.path.join(_PLUGIN_DIR, "_logs"), exist_ok=True)
+            with open(os.path.join(_PLUGIN_DIR, "_logs", "gguf_kv_backup.bin"), "ab") as b:
+                b.write(gguf.encode("utf-8") + b"\x00" + struct.pack("<QQ", off, n)
+                        + cur.encode("utf-8"))
+            with open(gguf, "r+b") as fh:
+                fh.seek(off)
+                fh.write(data)
+        except OSError as e:
+            return f"strata_experts 写盘失败: {e}"
+        return f"{os.path.basename(gguf)} strata_experts → 相对"
 
     @classmethod
     def _free_vram_mib(cls):
