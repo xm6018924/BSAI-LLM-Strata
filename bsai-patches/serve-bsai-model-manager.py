@@ -62,6 +62,71 @@ MODELS = {
     "basalt": {"json": None, "desc": "Basalt（.basalt 包 · Blackwell 8087）"},
 }
 
+# 这一份管理器该有的能力（旧版只有四个 Strata 量化档）。补丁没回写、上游重装退回旧文件时，
+# 靠这个清单在启动横幅和 Unknown model 报错里直接说出来，而不是留一句看不懂的异常。
+MANAGER_CAPABILITIES = ("basalt", "qwen4s", "qwen4", "deepseek", "switch-lock", "orphan-reap")
+
+
+def _manager_fingerprint() -> str:
+    """正在跑的是哪一份管理器：路径 / 大小 / sha256 头 / 改动时间。
+
+    换电脑、上游重装、补丁没回写时，现场只会看到一句 `Unknown model: basalt`；
+    把指纹打出来就能立刻认出「跑的是 8 KB 的旧版」还是「新版没被回写」。
+    """
+    import hashlib
+    p = Path(__file__).resolve()
+    try:
+        data = p.read_bytes()
+        stat = p.stat()
+    except OSError as e:                      # noqa: BLE001
+        return f"{p}（读不到：{e}）"
+    return ("{}（{} B · sha256 {} · 改动于 {}）"
+            .format(p, len(data), hashlib.sha256(data).hexdigest()[:12],
+                    time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stat.st_mtime))))
+
+
+def _missing_capabilities() -> list:
+    """旧版管理器缺哪些能力：basalt 档在不在、切换锁在不在。"""
+    p = Path(__file__).resolve()
+    try:
+        text = p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return list(MANAGER_CAPABILITIES)
+    missing = []
+    if "basalt" not in text:
+        missing.append("basalt")
+    if "_SWITCH_LOCK" not in text:
+        missing.append("switch-lock")
+    if "_finish_switch" not in text:
+        missing.append("orphan-reap")
+    if "qwen4s" not in text:
+        missing.append("qwen4s")
+    if "dspark" not in text:
+        missing.append("deepseek")
+    return missing
+
+
+def _unknown_model_message(model_name, live_models) -> str:
+    """未知档位不该只丢一句 ValueError —— 把「跑的是哪份文件、有哪些档、怎么补」一次说清。"""
+    have = ", ".join(sorted(live_models)[:40]) or "（空）"
+    lines = [
+        f"Unknown model: {model_name}",
+        f"  正在运行的管理器: {_manager_fingerprint()}",
+        f"  这份管理器认识的档位: {have}",
+    ]
+    missing = _missing_capabilities()
+    if missing:
+        lines.append(f"  缺少能力: {', '.join(missing)} —— 这是旧版管理器（补丁没回写）")
+        lines.append("  修法（任选一条，都在插件根下执行）:")
+        lines.append("    pwsh -File bsai-patches\\apply-patches.ps1          # 只回写 BSAI 补丁")
+        lines.append("    python tools\\upstream_sync.py apply                 # 升级 + 回写补丁（会查网）")
+        lines.append("  回写后必须重启管理器进程（关卡口重开 bat），引擎不受影响。")
+    else:
+        lines.append("  补丁看起来是新的；请确认 bat / 命令行传的模型名拼写，"
+                     "或该档是否还没安装（缺引擎 / 缺 .basalt 包）。")
+    return "\n".join(lines)
+
+
 # Flint 40B: 独立 llama.cpp 引擎（非 Strata），固定端口 FLINT_PORT=8082，不占用 8080
 FLINT_MODEL_CANDIDATES = ("flint-UD-Q3_K_XL.gguf", "flint-UD-Q4_K_XL.gguf")
 FLINT_ALIAS = "Flint-40B"
@@ -1191,7 +1256,7 @@ def start_strata(model_name):
     model_name = _resolve_model_name(model_name)
     live_models = all_models()
     if model_name not in live_models:
-        raise ValueError(f"Unknown model: {model_name}")
+        raise ValueError(_unknown_model_message(model_name, live_models))
 
     # 切换前先卸载旧模型驻留（句柄杀 -> 端口清 -> 镜像兜底 -> 等显存/内存回收），
     # 只留下目标档；否则旧引擎攥着 16~24 GB 显存，新档要么起不来要么被算成 0 专家缓存。
@@ -1938,6 +2003,13 @@ def main():
     restore_ui_patches()
 
     print(f"[BSAI Manager] Starting with model: {initial_model}")
+    print(f"[BSAI Manager] 管理器文件: {_manager_fingerprint()}")
+    _missing = _missing_capabilities()
+    print(f"[BSAI Manager] 能力自检: "
+          + (f"缺 {', '.join(_missing)} —— 旧版管理器，先跑 bsai-patches\\apply-patches.ps1"
+             if _missing else "basalt/qwen4s/deepseek/switch-lock/orphan-reap 全在"))
+    print(f"[BSAI Manager] 认识档位: {', '.join(sorted(all_models()))}")
+    print(f"[BSAI Manager] 整合包根: {_integration_root()}")
     print(f"[BSAI Manager] Waiting page: http://127.0.0.1:{MANAGER_PORT}/")
     print(f"[BSAI Manager] Web UI will open automatically when ready")
     

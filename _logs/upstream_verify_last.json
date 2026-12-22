@@ -1,28 +1,28 @@
 {
   "schema": 1,
-  "checked_at": "2026-12-21 11:58:53",
+  "checked_at": "2026-12-22 11:35:28",
   "feed": {
-    "app": "0.2.36",
-    "control": "0.1.87",
+    "app": "0.2.37",
+    "control": "0.1.89",
     "engine": "0.1.84",
     "shapes": {
       "hy4": "0.1.83",
       "inkling2": "0.1.83",
       "ling32": "0.1.83",
       "nemochonk": "0.1.88",
-      "q4_lite": "0.1.84"
+      "q4_lite": "0.1.89"
     },
     "dsv41": "0.1.59"
   },
   "roles": {
     "main": {
-      "control_dir": "Strata-0.1.87",
-      "control": "0.1.87",
+      "control_dir": "Strata-0.1.89",
+      "control": "0.1.89",
       "deepseek_supported": false
     },
     "q4s": {
-      "control_dir": "Strata-0.1.87",
-      "control": "0.1.87",
+      "control_dir": "Strata-0.1.89",
+      "control": "0.1.89",
       "deepseek_supported": false
     },
     "deepseek": {
@@ -32,16 +32,17 @@
     }
   },
   "actions": [
-    "control 0.1.87 → Strata-0.1.87",
     "主档引擎绑定: strata-iq2_xs.json → ..\\engines\\engine\\0.1.84-windows-x86_64-cuda-cuda13\\strata.exe",
     "主档引擎绑定: strata-iq3_s.json → ..\\engines\\engine\\0.1.84-windows-x86_64-cuda-cuda13\\strata.exe",
     "主档引擎绑定: strata-iq3_xxs.json → ..\\engines\\engine\\0.1.84-windows-x86_64-cuda-cuda13\\strata.exe",
+    "dsv41 0.1.59 → Strata\\engine-dsv41\\0.1.59-windows-x86_64-cuda-cuda13",
     "补丁 Strata: server.py 视觉上报: 已打过",
     "补丁 Strata-0.1.82: server.py 视觉上报: 已打过",
     "补丁 Strata-0.1.83: server.py 视觉上报: 已打过",
     "补丁 Strata-0.1.84: server.py 视觉上报: 已打过",
     "补丁 Strata-0.1.85: server.py 视觉上报: 已打过",
-    "补丁 Strata-0.1.87: serve-web-app.js→serve\\web\\app.js，serve-web-index.html→serve\\web\\index.html，serve-web-bsai-logo.png→serve\\web\\bsai-logo.png，webfiles.py（共享皮肤），server.py 视觉上报: 已打 3 处"
+    "补丁 Strata-0.1.87: server.py 视觉上报: 已打过",
+    "补丁 Strata-0.1.89: server.py 视觉上报: 已打过"
   ],
   "controls": [
     {
@@ -79,10 +80,16 @@
       "version": "0.1.87",
       "kind": "bundle",
       "deepseek": false
+    },
+    {
+      "dir": "Strata-0.1.89",
+      "version": "0.1.89",
+      "kind": "bundle",
+      "deepseek": false
     }
   ],
   "verify": {
-    "at": "2026-12-21 11:58:57",
+    "at": "2026-12-22 12:10:09",
     "ok": true,
     "checks": [
       {
@@ -146,14 +153,24 @@
         "detail": "已打"
       },
       {
+        "name": "Strata-0.1.89 工作台 app.js",
+        "ok": true,
+        "detail": "与 bsai-patches 一致"
+      },
+      {
+        "name": "Strata-0.1.89 视觉上报补丁",
+        "ok": true,
+        "detail": "已打"
+      },
+      {
         "name": "角色 main 有可用 control",
         "ok": true,
-        "detail": "Strata-0.1.87 (0.1.87)"
+        "detail": "Strata-0.1.89 (0.1.89)"
       },
       {
         "name": "角色 q4s 有可用 control",
         "ok": true,
-        "detail": "Strata-0.1.87 (0.1.87)"
+        "detail": "Strata-0.1.89 (0.1.89)"
       },
       {
         "name": "角色 deepseek 有可用 control",
@@ -168,7 +185,27 @@
       {
         "name": "q4_lite 引擎对齐 feed",
         "ok": true,
-        "detail": "本地 0.1.84 / feed 0.1.84"
+        "detail": "本地 0.1.89 / feed 0.1.89"
+      },
+      {
+        "name": "主引擎 架构覆盖",
+        "ok": true,
+        "detail": "本机 sm_120 ⊂ [75, 86, 89, 120]"
+      },
+      {
+        "name": "主引擎 驱动版本",
+        "ok": true,
+        "detail": "本机 621.24 ≥ 580.65"
+      },
+      {
+        "name": "q4_lite 引擎 架构覆盖",
+        "ok": true,
+        "detail": "本机 sm_120 ⊂ [75, 86, 89, 120]"
+      },
+      {
+        "name": "q4_lite 引擎 驱动版本",
+        "ok": true,
+        "detail": "本机 621.24 ≥ 580.65"
       },
       {
         "name": "主引擎文件存在",
@@ -183,7 +220,22 @@
       {
         "name": "main/q4s 同一 control",
         "ok": true,
-        "detail": "Strata-0.1.87 / Strata-0.1.87"
+        "detail": "Strata-0.1.89 / Strata-0.1.89"
+      },
+      {
+        "name": "Strata/bsai_model_manager.py 与补丁一致",
+        "ok": true,
+        "detail": "与补丁一致"
+      },
+      {
+        "name": "strata_manager.py 与补丁一致",
+        "ok": true,
+        "detail": "与补丁一致"
+      },
+      {
+        "name": "basalt_ui_proxy.py 与补丁一致",
+        "ok": true,
+        "detail": "与补丁一致"
       }
     ]
   }

@@ -319,3 +319,121 @@ thinking too」（0.1.45 起），DeepSeek-V4.1 还有个 DS41 小额度规则�
 
 **待办**：管理器进程（PID 27712，启动参数 `bsai_model_manager.py basalt`）仍是旧代码，重启后 1–4 才生效；
 重启只会重开 8081 等待页，已加载的引擎不受影响。
+
+## 2026-12-22 上游 v0.2.37 全量升级（control / q4_lite / dsv41 → 0.1.89 / 0.1.89 / 0.1.59）
+
+**为什么升**：v0.2.37 是第一个点名 Qwen4-35B-A3B 的提速版（RTX 5090 解码 900.6→1,210.2 tok/s，32K 预填
+18,132→24,575；机制含 DFlash 2 默认 BF16 selector、`CpuMoeMissPool`、8-Way LRU PLE 缓存、40/40 融合预填层）。
+
+**怎么升（一条命令，别手工解包）**：
+`python tools/upstream_sync.py apply --dsv41` —— 下载 control/q4_lite/dsv41 三包、解包、把所有 control
+重打 BSAI 皮肤与视觉上报补丁、重算 main/q4s/deepseek 角色映射并写 `tools/upstream_state.json`。
+
+**这台机器上真正动了的文件**：
+1. 新增 `Strata-0.1.89\`（control）：`serve\web` 56 文件齐全，`app.js` / `index.html` / `bsai-logo.png` /
+   `webfiles.py` 已被 `bsai-patches` 覆盖，`serve\server.py` 视觉上报补丁 3 处全打。
+2. 新增 `engines\shapes\q4_lite\engine\0.1.89-windows-x86_64-cuda-cuda13\`
+   （BUILD：version 0.1.89 / commit `eeafb7efee3c` / cuda 13.0 / archs 75,86,89,120 / vision gpu-cuda13）。
+3. 新增 `Strata\engine-dsv41\0.1.59-windows-x86_64-cuda-cuda13\`：**只落盘不绑定**，DeepSeek run json 仍指
+   0.1.56；`bsai_model_manager._resolve_engine_exe()` 只在「配置里的 exe 不存在」时才去扫最大版本号，所以
+   8083 不会自己跳到 0.1.59。要用得手工改 run json 的 `exe` / `lib_dirs`。
+4. `strata-q4-run-8086.json`：`exe` / `cwd` / `lib_dirs` / vision `exe` 四处 0.1.84 → 0.1.89
+   （备份 `strata-q4-run-8086.json.bak_before_0189`）。
+
+**踩到的坑：`native_patch` 的 has_vision 锚点 0.1.89 变了**。0.1.88 及以前是
+`if self.vision is not None:` 紧跟 `return True`；0.1.89 把这个分支扩成了「有 reader 但引擎 spawn 参数里没有
+`--vision` 就返回 False」，`return True` 被挪到后面。原锚点只命中 2/3，工具按设计不写盘、verify 报 ❌。
+已在 `tools/upstream_sync.py` 的 `native_patch()` 里加第二套候选锚点（`if self.vision is not None:\n
+# A Strata engine started without --vision`），命中后插成
+`if self.vision is not None or getattr(self, "native_vision", False):`，语义与旧版一致（native vision 的档
+照样报 images）。锚点全不命中时函数仍返回失败、不写半套补丁；**以后上游再改这段，先跑 `verify` 看 ❌ 再动手**。
+
+**验证结果**：`upstream_sync.py verify` 全绿（exit 0）——8 个 control 的 app.js 与 bsai-patches 一致、视觉补丁
+全部「已打」、main/q4s 同指 `Strata-0.1.89`、主引擎 0.1.84 对齐 feed、q4_lite 0.1.89 对齐 feed;
+`py_compile` 过；`strata.exe --version` 回 `strata 0.1.89`。
+
+**没做 / 注意**：
+- 主引擎 feed 仍是 0.1.84（v0.2.37 的主引擎资产指回 v0.2.34），所以没动。
+- 模型一档没动：`Qwen4-35B-A3B-Strata` 下仍全是 v2（`*.strata`），没有 v3。headline 的 +34%/+88% 有相当
+  一部分来自 `Compact-v3` 与 `GSQ-RCO-Q4_K_S` 档；只换引擎拿到的是机制性收益（BF16 selector ≈+7%、PLE 缓存、
+  融合预填层），要拿满速必须再拉 v3 档（体积未公布，按同档位估 10~26 GB/档，只能放 G 盘）。
+- 未重启任何服务、未切档；8086 首次实跑（0.1.89 q4_lite + `main\compact`）仍待验。
+
+## 2026-12-22 补丁回写链路修复 + 跨机跨卡可移植性（「跑在旧版管理器上」这类坑一次修死）
+
+**报告的链路**：`BSAI_Basalt服务.bat` 第 36 行 `python bsai_model_manager.py basalt` → 执行的
+`Strata\bsai_model_manager.py` 是**旧版 4 档量化版**（MODELS 只有 Q2_0/IQ2_XS/IQ3_XXS/IQ3_S）→
+`start_strata()` 校验抛 `ValueError: Unknown model: basalt` → 引擎线程退出，8081 页面还在但 8087/8088 没起。
+
+**现场核查结论（2026-12-22 实测，别照抄报告里的字节数）**：
+- 现网 `Strata\bsai_model_manager.py` 是 **93,962 B / sha256 `e8f097357e88…`**，MODELS 里 basalt / qwen4s /
+  qwen4 / flint / deepseek 全在；G 盘三份副本（`BSAI-Workspace\BSAI-LLM-Strata`、
+  `BSAI-Workspace\Comfyui_BSAI`、`BSAI-ComfyUI-intel-XPU-…`）同哈希。只有 `_bak_sync_20261207` 里那份
+  26 KB 是旧的（备份目录，不参与运行）。所以「8,505 B 旧版」不是当前 live 状态。
+- Basalt 其实是装好的：`engines\basalt-0.7.3\bin\basalt.exe`（8088 正在跑，PID 23904）+ 两个 32 GB
+  `.basalt` 包（`models\LLM\Qwen4-35B-A3B-Basalt\`），8087 代理在听。不存在「缺引擎 / 缺包」。
+- 但**成因是真的**：`Strata\*` 不被 Git 跟踪、补丁靠手动 Copy-Item，上游重装 / 换机拉取就会退回旧文件，
+  然后一句 `Unknown model` 让人查半天。这次把它做成三重防呆。
+
+**一、`apply-patches.ps1` 重写**
+- 去掉 `Strata\serve\server.py` 的整文件回写（那是上游代码，只认 marker 补丁），改为在末尾验 marker；
+  原来它每跑一次必报「不一致」，属于假漂移。
+- `-Check` 现在有退出码（1 = 有漂移），可直接进 CI / 定时任务；末尾增加**管理器能力自检**
+  （`"basalt"` / `"qwen4s"` / `_SWITCH_LOCK` / `_finish_switch` 四标记），旧版会直接点名。
+- 新增 `-Update`：只把「现网先改」的 `strata_manager.py` 存回补丁本，防止下次 `-Check` 因为
+  「现网比补丁新」而误判、也防误覆盖。**方向约定写进文件头：默认 补丁 → 现网。**
+
+**二、`tools/upstream_sync.py`：apply 自动修回根目录文件，verify 硬校验**
+- 新增 `ROOT_PATCHED` 与 `restore_root_patches()`：`apply` 最后自动处理
+  `Strata\bsai_model_manager.py`、`strata_manager.py`、`basalt_ui_proxy.py`。
+  判定规则：现网缺能力标记（`"basalt"`/`_SWITCH_LOCK`）或补丁更大 → 换回正本；
+  现网比补丁更大 → 只告警不覆盖（绝不冲掉本机新改的代码）。换机、上游重装后一条 `apply` 就自愈。
+- `verify` 新增 3 条：上述三份文件与补丁一致。
+- `verify` 另加**换卡硬检查**：读引擎 `engine-component.json` 的 `archs` / `min_driver`，和本机
+  `nvidia-smi` 的 `compute_cap` / `driver_version` 比。本机实测
+  `sm_120 ⊂ [75,86,89,120]`、驱动 `621.24 ≥ 580.65`；不覆盖会直接提示换 cuda12 变体。
+
+**三、`Strata\bsai_model_manager.py`：旧版自己会说话**
+- 启动横幅打 `_manager_fingerprint()`（绝对路径 + 字节数 + sha256 头 + 改动时间）+ 能力自检 + 档位清单
+  + 整合包根，日志第一屏就能看出跑的是哪份文件。
+- `Unknown model` 从一句异常升级成自诊断：正在跑的文件指纹、认识的档位、缺哪些能力、两条修法
+  （`apply-patches.ps1` / `upstream_sync.py apply`）、以及「回写后要重启管理器」。
+
+**四、`strata_manager.py`：q4 主引擎 run config 跨机自愈（这次发现的真跨机 bug）**
+- `strata-q4-run-8086.json` 里 exe / cwd / lib_dirs / `--pack` / `--native` / `--ple-gguf` /
+  `--expert-profile` / tokenizer / mtp / log / vision 全是 `C:\BSAI\…` 绝对路径。
+- 换盘符或换电脑后 exe 不存在 → `_reuse_main_cfg()` 判定「不是主引擎形态」→ 退回 q4-lite 形态 →
+  而 0.1.81+ 根本没有 `strata-q4-lite.exe` → 8086 直接起不来。
+- 新增 `_heal_main_route_cfg()` / `_remap_to_models()` / `_heal_log_path()` /
+  `_newest_q4_engine()`：按「插件内最新 q4_lite 引擎 + 本机 `folder_paths.models_dir`」就地重接，
+  vision 塔强制跟主 exe 同版本目录，写回前留 `.bak_before_heal`。
+- 实测：把整份 json 的 `C:\BSAI` 改成 `E:\OtherPC\BSAI`（不存在的盘），一次
+  `_reuse_main_cfg()` 全部接回，`exe/vision/pack/native/tokenizer` 全部 `exists=True`，
+  与 0.1.84 老备份的差异只剩 `exe/cwd/lib_dirs/vision` 的版本目录。
+
+**五、异机异卡模拟（在 `%TEMP%` 另建 `<root>\ComfyUI\custom_nodes\BSAI-LLM-Strata`，路径/盘符/深度都不同）**
+| 场景 | 结果 |
+|---|---|
+| 塞一份 4,834 B 旧版管理器再跑 `restore_root_patches()` | 判「缺 "basalt"、_SWITCH_LOCK」→ 换回 93,962 B 正本 |
+| `apply-patches.ps1 -Check` | 全绿、exit 0；故意改坏 app.js → 报 1 项待回写、exit 1；去掉 -Check 后回写成功 |
+| 空装机（无 control/无引擎）跑 `upstream_sync.py check` | 不崩，正常列出 control/主引擎/q4_lite/dsv41 四项待办 |
+| 异路径 `import bsai_model_manager` | `_integration_root()` 正确回到模拟根；`start_strata('basalt-typo')` 输出完整自诊断 |
+| 无引擎/无包时 `BasaltManager` | `engine_exe()=None`、`build_config(None,…)` 返回 ".basalt package does not exist" 而不是 traceback |
+| `BSAI_STRATA_VARIANT=cuda12`（老驱动/非 Blackwell） | 解析到 0.1.89 q4_lite cuda12（896 MB）与主引擎 cuda12（797 MB） |
+| 乱填变体 `rocm-test` | `pick_package()` 返回 None，不崩 |
+
+**六、换一台电脑/换一张卡的落地清单**
+1. `pwsh -File bsai-patches\apply-patches.ps1 -Check` → 有 ❌ 就去掉 `-Check` 回写。
+2. `python tools\upstream_sync.py check` → 看「待办」；`apply` 装齐 control + q4_lite（+`--dsv41`）。
+3. `python tools\upstream_sync.py verify` → 必须全绿（含架构/驱动两条）。非 Ampere/Ada/Blackwell
+   （sm_75/86/89/120 之外，如 V100 sm_70、A100 sm_80、H100 sm_90）先设
+   `BSAI_STRATA_VARIANT=cuda12` 再 apply；M 系列 Mac 用 `platform=macos-arm64` 的 metal 包。
+4. 模型目录只要落在 ComfyUI `models\LLM\` 下（含 `extra_model_paths.yaml` 指向的盘），run config 里的
+   老绝对路径会被自愈接管，不需要手工改 json。
+5. Basalt 只在 Blackwell 上有原生引擎；其它卡 `BasaltManager` 会明确回「缺引擎/缺包」，不会假装成功。
+
+**七、本机现状（2026-12-22 12:0x）**
+- 8081 管理器 PID 30512（11:05:23 启动，**早于本次改动**）：跑的是带 basalt 的版本，但启动横幅/自诊断
+  要重启才生效；8087/8088 Basalt 正在跑，8080/8083/8086 未起。
+- 未做：没有为了验证去重启管理器、没有切档、没有动 Basalt 会话。若要让本次代码生效，关掉 8081 那个
+  控制台、重开对应 bat 即可（引擎不受影响）。

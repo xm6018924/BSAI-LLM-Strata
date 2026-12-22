@@ -3439,6 +3439,125 @@ class StrataQ4Manager:
                     dirs.append(p)
         return dirs
 
+    # ---------- 主引擎路线 run config 的跨机自愈 ----------
+    @classmethod
+    def _newest_q4_engine(cls):
+        """插件里最新一版 q4_lite 引擎的 strata.exe（0.1.81+ 已经没有 strata-q4-lite.exe）。"""
+        root = os.path.join(_PLUGIN_DIR, "engines", "shapes", "q4_lite", "engine")
+        try:
+            names = os.listdir(root)
+        except OSError:
+            return None
+
+        def _vk(n):
+            m = re.search(r"(\d+(?:\.\d+)+)", n)
+            return tuple(int(x) for x in m.group(1).split(".")) if m else (0,)
+
+        for n in sorted(names, key=_vk, reverse=True):
+            exe = os.path.join(root, n, "strata.exe")
+            if os.path.isfile(exe):
+                return exe
+        return None
+
+    @classmethod
+    def _remap_to_models(cls, path):
+        """把别的机器上的绝对路径按本机重接：先按 models_dir 的 LLM\\ 段，再按插件内的 engines\\ 段。"""
+        if not path or not isinstance(path, str):
+            return path
+        if os.path.isfile(path) or os.path.isdir(path):
+            return path
+        norm = path.replace("/", "\\")
+        for anchor in ("\\models\\LLM\\", "\\LLM\\"):
+            i = norm.find(anchor)
+            if i >= 0:
+                cand = os.path.join(folder_paths.models_dir, "LLM", norm[i + len(anchor):])
+                if os.path.exists(cand):
+                    return cand
+        i = norm.find("\\engines\\")
+        if i >= 0:                            # 引擎/视觉塔等插件内文件：换盘符后按本插件重接
+            cand = os.path.join(_PLUGIN_DIR, norm[i + 1:])
+            if os.path.exists(cand):
+                return cand
+        return path
+
+    @classmethod
+    def _heal_log_path(cls, log):
+        """日志路径写死别的盘（E:/…）时改回本插件目录，否则引擎启动就写不了日志。"""
+        if not log or not isinstance(log, str):
+            return log
+        d = os.path.dirname(log.replace("/", "\\"))
+        if os.path.isdir(d):
+            return log
+        return os.path.join(_PLUGIN_DIR, "strata-q4-engine.log").replace("\\", "/")
+
+    @classmethod
+    def _heal_main_route_cfg(cls, cfg, cfg_path=None):
+        """run config 里写死的是某台机器的绝对路径（本机是 C:\\BSAI\\…）：
+
+        换盘符 / 换目录 / 换电脑后 exe 与 --pack 全指空 → _reuse_main_cfg 判定「不是主引擎形态」
+        → 退回 q4-lite 形态，而 0.1.81+ 根本没有 strata-q4-lite.exe，q4s 档直接起不来。
+        这里按「插件内最新 q4_lite 引擎 + 本机 models_dir」就地修好并写回盘（留 .bak_before_heal）。
+        """
+        changed = []
+        exe = str(cfg.get("exe") or "")
+        if exe and not exe.startswith("component:") and not os.path.isfile(exe):
+            new = cls._newest_q4_engine()
+            if new:
+                cfg["exe"] = new
+                cfg["cwd"] = os.path.dirname(new)
+                dirs = [os.path.dirname(new)]
+                for rel in ("cuda/bin", "cuda/x64", "lib", "runtime"):
+                    p = os.path.join(os.path.dirname(new), rel)
+                    if os.path.isdir(p):
+                        dirs.append(p)
+                cfg["lib_dirs"] = dirs
+                changed.append(f"exe → {os.path.basename(os.path.dirname(new))}\\strata.exe")
+        for key in ("tokenizer", "qwen4_mtp", "log"):
+            v = cfg.get(key)
+            nv = cls._heal_log_path(v) if key == "log" else cls._remap_to_models(v)
+            if nv != v:
+                cfg[key] = nv
+                changed.append(f"{key} 重接")
+        args = [str(a) for a in (cfg.get("args") or [])]
+        path_flags = ("--pack", "--native", "--native-dense-gguf", "--ple-gguf",
+                      "--expert-profile", "--model", "--ple")
+        for i, a in enumerate(args):
+            if i and args[i - 1] in path_flags:
+                nv = cls._remap_to_models(a)
+                if nv != a:
+                    args[i] = nv
+                    changed.append(f"{os.path.basename(a)} 重接")
+        if changed:
+            cfg["args"] = args
+        vis = cfg.get("vision")
+        if isinstance(vis, dict):
+            for k in ("exe", "mmproj", "model"):
+                v = vis.get(k)
+                nv = cls._remap_to_models(v)
+                if nv != v:
+                    vis[k] = nv
+                    changed.append(f"vision.{k} 重接")
+            # 视觉塔必须跟主 exe 同一版本目录，否则 0.1.84 的 vision 配 0.1.89 的引擎会握手失败
+            exe_dir = os.path.dirname(str(cfg.get("exe") or ""))
+            v = str(vis.get("exe") or "")
+            if exe_dir and v and os.path.dirname(v) != exe_dir:
+                cand = os.path.join(exe_dir, os.path.basename(v))
+                if os.path.isfile(cand):
+                    vis["exe"] = cand
+                    changed.append("vision.exe 跟随主 exe")
+        if changed and cfg_path:
+            try:
+                bak = cfg_path + ".bak_before_heal"
+                if not os.path.exists(bak):
+                    shutil.copy2(cfg_path, bak)
+                with open(cfg_path, "w", encoding="utf-8") as fh:
+                    json.dump(cfg, fh, ensure_ascii=False, indent=2)
+            except OSError as e:
+                print(f"[BSAI-LLM-Strata] run config 自愈写盘失败（本次按内存里修好的用）: {e}")
+        if changed:
+            print("[BSAI-LLM-Strata] q4 主引擎 run config 跨机自愈: " + "；".join(changed[:6]))
+        return cfg
+
     @classmethod
     def build_config(cls, pack_dir, tier, ple_path, ctx, use_mtp=True, use_loop=False, gpu=0):
         """按 Strata 的 run config 规范拼一份（serve/server.py --config 读它）。"""
@@ -3492,6 +3611,7 @@ class StrataQ4Manager:
                 cfg = json.load(fh)
         except (OSError, ValueError):
             return None
+        cfg = cls._heal_main_route_cfg(cfg, cfg_path)
         args = [str(a) for a in (cfg.get("args") or [])]
         if "--pack" not in args or "--native" not in args:
             return None                       # 还是 q4-lite 的 --model 形态

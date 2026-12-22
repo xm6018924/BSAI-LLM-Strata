@@ -8,6 +8,7 @@ Exposes:
   - Web routes: /bsai/strata/health, /bsai/strata/config
 """
 import os
+import re
 import sys
 import json
 import time
@@ -362,6 +363,7 @@ class StrataManager:
             ("serve-web-index.html", os.path.join("serve", "web", "index.html")),
             ("serve-web-bsai-logo.png", os.path.join("serve", "web", "bsai-logo.png")),
             ("serve-server.py", os.path.join("serve", "server.py")),
+            ("serve-ds-pictures.py", os.path.join("serve", "ds_pictures.py")),
             ("serve-bsai-model-manager.py", "bsai_model_manager.py"),
         ]
         applied = 0
@@ -378,6 +380,62 @@ class StrataManager:
                 print(f"[BSAI-LLM-Strata] 应用补丁 {patch_name} 失败: {e}")
         if applied > 0:
             print(f"[BSAI-LLM-Strata] 已应用 {applied} 个 BSAI 自定义补丁。")
+        # run json（DeepSeek 各档的 run config）：同样只补缺失。这些 json 里带着
+        # --vision on / --experts 4 / --reserve-mib 这类档位语义，缺了面板档位就退化成
+        # setup.py 的官方默认参数。用户改过的现有 json 一律不动。
+        run_json_dir = os.path.join(patches_dir, "run-json")
+        if os.path.isdir(run_json_dir):
+            restored = 0
+            for name in sorted(os.listdir(run_json_dir)):
+                if not name.lower().endswith(".json"):
+                    continue
+                src = os.path.join(run_json_dir, name)
+                dst = os.path.join(strata_dir, name)
+                if os.path.exists(dst) or not os.path.isfile(src):
+                    continue
+                try:
+                    shutil.copy2(src, dst)
+                    restored += 1
+                except Exception as e:
+                    print(f"[BSAI-LLM-Strata] run json 补回失败 {name}: {e}")
+            if restored:
+                print(f"[BSAI-LLM-Strata] 已补回 {restored} 份 run json（缺失的档位配置）。")
+            # 已有的 run json 不覆盖，但 --reserve-mib 低于 3072 的必须提到 3072：
+            # 1536 在这台 24 GB 卡 + ComfyUI 常驻 2.3 GB 时只剩 ~800 MiB 空闲，
+            # prefill 的临时 buffer 分配失败会让 router 的 gate 输入变 NaN（"the model's
+            # numbers went non-finite"），单图/纯文本请求都会整单失败。3072 留 ~1.9 GB，
+            # 实测文本 624 token、单图 529 token、三帧拼图 1397 token 全部正常。
+            _raised = 0
+            for name in sorted(os.listdir(run_json_dir)):
+                if not name.lower().endswith(".json"):
+                    continue
+                dst = os.path.join(strata_dir, name)
+                if not os.path.isfile(dst):
+                    continue
+                try:
+                    with open(dst, "r", encoding="utf-8") as f:
+                        cfg = json.load(f)
+                    changed = False
+                    for key in ("args", "args_written"):
+                        a = cfg.get(key) or []
+                        if "--reserve-mib" in a:
+                            i = a.index("--reserve-mib")
+                            if i + 1 < len(a):
+                                try:
+                                    if int(a[i + 1]) < 3072:
+                                        a[i + 1] = "3072"
+                                        changed = True
+                                except (TypeError, ValueError):
+                                    pass
+                    if changed:
+                        shutil.copy2(dst, dst + ".bak_reserve")
+                        with open(dst, "w", encoding="utf-8") as f:
+                            json.dump(cfg, f, ensure_ascii=False, indent=2)
+                        _raised += 1
+                except Exception as e:
+                    print(f"[BSAI-LLM-Strata] run json reserve-mib 提升失败 {name}: {e}")
+            if _raised:
+                print(f"[BSAI-LLM-Strata] 已把 {_raised} 份 run json 的 --reserve-mib 提到 3072（防 router NaN）。")
 
     @staticmethod
     def _find_system_python():
@@ -920,6 +978,10 @@ if errorlevel 1 pause
                     pass
         cls._proc = None
         return {"ok": True}
+
+    @classmethod
+    def base_url(cls):
+        return DEFAULT_STRATA_BASE_URL
 
     # ---------- health ----------
     @classmethod
@@ -2926,7 +2988,7 @@ class Qwen4Manager:
                     except Exception:
                         tail = []
                     return False, ("The llama-server process exited. Engine log:\n" + "\n".join(tail) +
-                                   "\n(Qwen4 需要 b12977 及以上的 llama.cpp；旧引擎会报 unknown architecture qwen4exp)")
+                                   "\n(Qwen4 requires llama.cpp b12977 or newer; older engines report: unknown architecture qwen4exp)")
             return False, f"timed out waiting for Qwen4 to start ({wait_timeout:.0f}s). See qwen4-startup.log."
 
     @classmethod
@@ -3173,7 +3235,7 @@ class StrataQ4Manager:
                 "tiers": {}, "ple": {}, "mtp": None, "vision": None, "loop": None,
                 "tokenizer": None, "downloading": [], "missing": []}
         if not pack_dir or not os.path.isdir(pack_dir):
-            info["missing"].append("pack 目录不存在")
+            info["missing"].append("pack directory does not exist")
             return info
         for t in QWEN4S_TIERS:
             p = _qwen4s_find_tier_file(pack_dir, t)
@@ -3195,11 +3257,11 @@ class StrataQ4Manager:
             if f.lower().endswith(".qkdownloading"):
                 info["downloading"].append(f)
         if not info["tiers"]:
-            info["missing"].append("三个 .strata 档位都还没有")
+            info["missing"].append("none of the three .strata tiers is present yet")
         if not info["ple"]:
-            info["missing"].append("PLE 表（PLE-Q4.gguf / PLE-Q8_0.gguf）还没有")
+            info["missing"].append("PLE tables (PLE-Q4.gguf / PLE-Q8_0.gguf) are missing")
         if not info["tokenizer"]:
-            info["missing"].append("tokenizer/ 目录缺失")
+            info["missing"].append("tokenizer/ directory is missing")
         return info
 
     @classmethod
@@ -3265,7 +3327,7 @@ class StrataQ4Manager:
                 p = os.path.join(d, sub)
                 if os.path.isfile(os.path.join(p, "serve", "server.py")):
                     cands.append(p)
-        good, any_ok = None, None
+        good, any_ok = [], None
         for d in cands:
             srv = os.path.join(d, "serve", "server.py")
             if not os.path.isfile(srv):
@@ -3277,9 +3339,16 @@ class StrataQ4Manager:
             except OSError:
                 continue
             if "q4s_engine" in head or "qwen4_kind" in head:
-                good = d
-                break
-        cls._control = good or any_ok
+                good.append(d)
+        # 多个 Control 都能跑 q4s 时按版本号取最高，别被 sorted() 的字典序把旧版顶上来
+        # （Strata 排在 Strata-0.1.78 前面这条老 bug）。
+        if good:
+            def _vkey(p):
+                m = re.search(r"(\d+)\.(\d+)\.(\d+)", os.path.basename(p.rstrip("\\/")))
+                return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
+            cls._control = max(good, key=_vkey)
+        else:
+            cls._control = any_ok
         return cls._control
 
     @classmethod
@@ -3370,6 +3439,125 @@ class StrataQ4Manager:
                     dirs.append(p)
         return dirs
 
+    # ---------- 主引擎路线 run config 的跨机自愈 ----------
+    @classmethod
+    def _newest_q4_engine(cls):
+        """插件里最新一版 q4_lite 引擎的 strata.exe（0.1.81+ 已经没有 strata-q4-lite.exe）。"""
+        root = os.path.join(_PLUGIN_DIR, "engines", "shapes", "q4_lite", "engine")
+        try:
+            names = os.listdir(root)
+        except OSError:
+            return None
+
+        def _vk(n):
+            m = re.search(r"(\d+(?:\.\d+)+)", n)
+            return tuple(int(x) for x in m.group(1).split(".")) if m else (0,)
+
+        for n in sorted(names, key=_vk, reverse=True):
+            exe = os.path.join(root, n, "strata.exe")
+            if os.path.isfile(exe):
+                return exe
+        return None
+
+    @classmethod
+    def _remap_to_models(cls, path):
+        """把别的机器上的绝对路径按本机重接：先按 models_dir 的 LLM\\ 段，再按插件内的 engines\\ 段。"""
+        if not path or not isinstance(path, str):
+            return path
+        if os.path.isfile(path) or os.path.isdir(path):
+            return path
+        norm = path.replace("/", "\\")
+        for anchor in ("\\models\\LLM\\", "\\LLM\\"):
+            i = norm.find(anchor)
+            if i >= 0:
+                cand = os.path.join(folder_paths.models_dir, "LLM", norm[i + len(anchor):])
+                if os.path.exists(cand):
+                    return cand
+        i = norm.find("\\engines\\")
+        if i >= 0:                            # 引擎/视觉塔等插件内文件：换盘符后按本插件重接
+            cand = os.path.join(_PLUGIN_DIR, norm[i + 1:])
+            if os.path.exists(cand):
+                return cand
+        return path
+
+    @classmethod
+    def _heal_log_path(cls, log):
+        """日志路径写死别的盘（E:/…）时改回本插件目录，否则引擎启动就写不了日志。"""
+        if not log or not isinstance(log, str):
+            return log
+        d = os.path.dirname(log.replace("/", "\\"))
+        if os.path.isdir(d):
+            return log
+        return os.path.join(_PLUGIN_DIR, "strata-q4-engine.log").replace("\\", "/")
+
+    @classmethod
+    def _heal_main_route_cfg(cls, cfg, cfg_path=None):
+        """run config 里写死的是某台机器的绝对路径（本机是 C:\\BSAI\\…）：
+
+        换盘符 / 换目录 / 换电脑后 exe 与 --pack 全指空 → _reuse_main_cfg 判定「不是主引擎形态」
+        → 退回 q4-lite 形态，而 0.1.81+ 根本没有 strata-q4-lite.exe，q4s 档直接起不来。
+        这里按「插件内最新 q4_lite 引擎 + 本机 models_dir」就地修好并写回盘（留 .bak_before_heal）。
+        """
+        changed = []
+        exe = str(cfg.get("exe") or "")
+        if exe and not exe.startswith("component:") and not os.path.isfile(exe):
+            new = cls._newest_q4_engine()
+            if new:
+                cfg["exe"] = new
+                cfg["cwd"] = os.path.dirname(new)
+                dirs = [os.path.dirname(new)]
+                for rel in ("cuda/bin", "cuda/x64", "lib", "runtime"):
+                    p = os.path.join(os.path.dirname(new), rel)
+                    if os.path.isdir(p):
+                        dirs.append(p)
+                cfg["lib_dirs"] = dirs
+                changed.append(f"exe → {os.path.basename(os.path.dirname(new))}\\strata.exe")
+        for key in ("tokenizer", "qwen4_mtp", "log"):
+            v = cfg.get(key)
+            nv = cls._heal_log_path(v) if key == "log" else cls._remap_to_models(v)
+            if nv != v:
+                cfg[key] = nv
+                changed.append(f"{key} 重接")
+        args = [str(a) for a in (cfg.get("args") or [])]
+        path_flags = ("--pack", "--native", "--native-dense-gguf", "--ple-gguf",
+                      "--expert-profile", "--model", "--ple")
+        for i, a in enumerate(args):
+            if i and args[i - 1] in path_flags:
+                nv = cls._remap_to_models(a)
+                if nv != a:
+                    args[i] = nv
+                    changed.append(f"{os.path.basename(a)} 重接")
+        if changed:
+            cfg["args"] = args
+        vis = cfg.get("vision")
+        if isinstance(vis, dict):
+            for k in ("exe", "mmproj", "model"):
+                v = vis.get(k)
+                nv = cls._remap_to_models(v)
+                if nv != v:
+                    vis[k] = nv
+                    changed.append(f"vision.{k} 重接")
+            # 视觉塔必须跟主 exe 同一版本目录，否则 0.1.84 的 vision 配 0.1.89 的引擎会握手失败
+            exe_dir = os.path.dirname(str(cfg.get("exe") or ""))
+            v = str(vis.get("exe") or "")
+            if exe_dir and v and os.path.dirname(v) != exe_dir:
+                cand = os.path.join(exe_dir, os.path.basename(v))
+                if os.path.isfile(cand):
+                    vis["exe"] = cand
+                    changed.append("vision.exe 跟随主 exe")
+        if changed and cfg_path:
+            try:
+                bak = cfg_path + ".bak_before_heal"
+                if not os.path.exists(bak):
+                    shutil.copy2(cfg_path, bak)
+                with open(cfg_path, "w", encoding="utf-8") as fh:
+                    json.dump(cfg, fh, ensure_ascii=False, indent=2)
+            except OSError as e:
+                print(f"[BSAI-LLM-Strata] run config 自愈写盘失败（本次按内存里修好的用）: {e}")
+        if changed:
+            print("[BSAI-LLM-Strata] q4 主引擎 run config 跨机自愈: " + "；".join(changed[:6]))
+        return cfg
+
     @classmethod
     def build_config(cls, pack_dir, tier, ple_path, ctx, use_mtp=True, use_loop=False, gpu=0):
         """按 Strata 的 run config 规范拼一份（serve/server.py --config 读它）。"""
@@ -3377,10 +3565,10 @@ class StrataQ4Manager:
         control = cls.find_control()
         engine = cls.find_engine(control)
         if not engine:
-            return None, "找不到 strata-q4-lite.exe（需要 Strata 0.2.26+ 的 q4_lite 组件）"
+            return None, "strata-q4-lite.exe not found (requires the q4_lite component of Strata 0.2.26+)"
         tokenizer = info.get("tokenizer") or cls.find_tokenizer_fallback()
         if not tokenizer:
-            return None, "pack 目录里没有 tokenizer/（Qwen4 的 tokenizer.json 等 4 个文件）"
+            return None, "no tokenizer/ in the pack directory (Qwen4 needs tokenizer.json and its 3 companion files)"
         args = ["--model", info["tiers"][tier],
                 "--ple-gguf", ple_path,
                 "--max-ctx", str(int(ctx)),
@@ -3409,6 +3597,42 @@ class StrataQ4Manager:
         if use_loop and info.get("loop"):
             cfg["qwen4_loop"] = info["loop"]
         return cfg, None
+
+    # ---------- 主引擎路线（Strata 0.2.32+）----------
+    @classmethod
+    def _reuse_main_cfg(cls, cfg_path, tier, want_ctx):
+        """Strata 0.2.32 起 NVIDIA 上没有 strata-q4-lite.exe 了：Qwen4 的 Compact/Balanced/Ultra
+        .strata 档改成由统一 strata.exe 以 --serve --pack ... 起（一次性本地转换由
+        setup.py --move-to-main 完成）。磁盘上的 run config 已经是这个形态时直接沿用，
+        否则 build_config 会用 q4-lite 的 --model 形态把转换结果覆盖掉。
+        返回 cfg 或 None（不是主引擎形态 / 档位不符 / 读不了 -> 交回 build_config）。"""
+        try:
+            with open(cfg_path, encoding="utf-8-sig") as fh:
+                cfg = json.load(fh)
+        except (OSError, ValueError):
+            return None
+        cfg = cls._heal_main_route_cfg(cfg, cfg_path)
+        args = [str(a) for a in (cfg.get("args") or [])]
+        if "--pack" not in args or "--native" not in args:
+            return None                       # 还是 q4-lite 的 --model 形态
+        exe = str(cfg.get("exe") or "")
+        if not exe:
+            return None
+        if not exe.startswith("component:") and not os.path.isfile(exe):
+            return None                       # component:<id> 由 Control 自己解析，别的必须是真实路径
+        if str(cfg.get("model_name") or "") != f"qwen4-35b-a3b-{str(tier).lower()}":
+            return None                       # 换了档位：主引擎形态得重做
+        if want_ctx:                          # 上下文是启动参数，就地改，不为它退回 q4-lite
+            for i, a in enumerate(args[:-1]):
+                if a == "--max-context":
+                    if str(args[i + 1]) != str(int(want_ctx)):
+                        args[i + 1] = str(int(want_ctx))
+                        cfg["args"] = args
+                    break
+            else:
+                cfg["args"] = args + ["--max-context", str(int(want_ctx))]
+        print(f"[BSAI-LLM-Strata] 沿用主引擎路线 run config: {os.path.dirname(exe)}")
+        return cfg
 
     # ---------- ensure running ----------
     @classmethod
@@ -3445,33 +3669,35 @@ class StrataQ4Manager:
                 return True, f"already_running ({chosen})"
 
             if not pack:
-                return False, (f"没找到 Qwen4-35B-A3B 的 .strata 模型。请把 "
-                               f"Compact/Balanced/Ultra.strata + PLE 表放到 "
-                               f"models/LLM/{QWEN4S_DIRNAME}/ 下。")
+                return False, (f"Qwen4-35B-A3B .strata model not found. Please put "
+                               f"Compact/Balanced/Ultra.strata plus the PLE tables under "
+                               f"models/LLM/{QWEN4S_DIRNAME}/.")
             if not chosen:
                 extra = ""
                 if info.get("downloading"):
-                    extra = "（还在下载：" + ", ".join(info["downloading"][:5]) + "）"
-                return False, ("这个 pack 里还没有可用的 .strata 档位" + extra)
+                    extra = " (still downloading: " + ", ".join(info["downloading"][:5]) + ")"
+                return False, ("this pack has no usable .strata tier yet" + extra)
             if not ple_path:
                 extra = ""
                 if info.get("downloading"):
-                    extra = "（还在下载：" + ", ".join(info["downloading"][:5]) + "）"
-                return False, "缺少 PLE 表（PLE-Q4.gguf 或 PLE-Q8_0.gguf）" + extra
+                    extra = " (still downloading: " + ", ".join(info["downloading"][:5]) + ")"
+                return False, "PLE tables (PLE-Q4.gguf or PLE-Q8_0.gguf) are missing" + extra
             control = cls.find_control()
             if not control:
-                return False, ("找不到 Strata Control（需要 0.2.28 的 strata-control 包，"
-                               "serve/server.py 里要认得 q4s）。设 BSAI_QWEN4S_CONTROL 指过去。")
-            cfg, err = cls.build_config(pack, chosen, ple_path, want_ctx, use_mtp, use_loop, gpu)
-            if err:
-                return False, err
-
+                return False, ("Strata Control not found (requires the 0.2.28 strata-control package, "
+                               "whose serve/server.py must recognize q4s). Point BSAI_QWEN4S_CONTROL at it.")
             cfg_path = os.path.join(_PLUGIN_DIR, f"strata-q4-run-{QWEN4S_PORT}.json")
+            cfg = cls._reuse_main_cfg(cfg_path, chosen, want_ctx)
+            if cfg is None:
+                cfg, err = cls.build_config(pack, chosen, ple_path, want_ctx, use_mtp, use_loop, gpu)
+                if err:
+                    return False, err
+
             try:
                 with open(cfg_path, "w", encoding="utf-8") as fh:
                     json.dump(cfg, fh, ensure_ascii=False, indent=2)
             except OSError as e:
-                return False, f"写 run config 失败: {type(e).__name__}: {e}"
+                return False, f"failed to write the run config: {type(e).__name__}: {e}"
 
             if cls._proc is not None and cls._proc.poll() is None:
                 print(f"[BSAI-LLM-Strata] Qwen4 Strata 切换: {cls._active_key} -> {key}")
@@ -3505,7 +3731,7 @@ class StrataQ4Manager:
                                                  cwd=control, env=env,
                                                  stdout=lf, stderr=subprocess.STDOUT)
             except Exception as e:
-                return False, f"启动 Strata Control 失败: {type(e).__name__}: {e}"
+                return False, f"failed to start Strata Control: {type(e).__name__}: {e}"
 
             cls._active_key = key
             deadline = time.time() + wait_timeout
@@ -3523,10 +3749,10 @@ class StrataQ4Manager:
                             tail += open(lp, encoding="utf-8", errors="replace").read().splitlines()[-12:]
                         except Exception:
                             pass
-                    return False, ("Strata Control 进程退出了。日志尾部：\n" + "\n".join(tail)
-                                   + "\n（常见原因：引擎版本低于 0.1.74 / 显存不够 / pack 或 PLE 还在下载）")
-            return False, (f"等待 Qwen4 Strata 启动超时（{wait_timeout:.0f}s）。"
-                           f"看 strata-q4-startup.log 与 strata-q4-engine.log。")
+                    return False, ("Strata Control exited. Log tail:\n" + "\n".join(tail)
+                                   + "\n(common causes: engine older than 0.1.74 / not enough VRAM / pack or PLE still downloading)")
+            return False, (f"timed out waiting for Qwen4 Strata to start ({wait_timeout:.0f}s). "
+                           f"See strata-q4-startup.log and strata-q4-engine.log.")
 
     @classmethod
     def _stop(cls, timeout=20.0):
@@ -3609,7 +3835,46 @@ DEEPSEEK_DEFAULT_ALIAS = "deepseek-v4.1-flash"
 
 # 按 shard 文件名前缀识别 build → setup.py 的 --model 值
 # (setup.py deepseek41 family 接受的 model 名)
+#
+# 2026-12-16: 增加 1214 版。上游 Strata 在 0.2.13 之后已不再支持 DeepSeek，
+# 1214 没有官方 setup.py 通道，pack 由 tools/dsv41/pack_gguf.py 手工打（权重是
+# unsloth 的 1214 UD 集），引擎本体（strata-dsv41 0.1.56）与 ds4.txt 几何原样复用。
+# 可见性由 pack 是否打好决定：pack 没就绪时 1214 不出现在 build 列表里，仍走 1017。
+_DEEPSEEK_1214_LABEL = "1214-IST-DAS-2.00bpw"
+_DEEPSEEK_1214_PACK = "deepseek-v4.1-flash-1214-ist-das-2.00bpw"
+_DEEPSEEK_1214_JSON = "strata-deepseek-v4.1-flash-1214-ist-das-2.00bpw.json"
+# 2026-12-19: 1214 的 dspark 变体档。同一套权重，另复制一份 pack 目录 + 一份
+# --dspark on 的 run json，工作台里与 1214 并列，切换即换推理参数。
+# 实测（同 prompt / temperature=0 / 96 tokens）：生成段 0.81 → 0.87 tok/s（+7%，
+# 最好一段 +14%），prefill 不受益（本机 1.1 tok/s 的预填它帮不上），端到端在长
+# 提示词场景反而慢 15%。所以定位是「短提示 + 长结构化输出」专用档，默认档仍是 1214。
+_DEEPSEEK_1214_DSPARK_LABEL = "1214-dspark-IST-DAS-2.00bpw"
+_DEEPSEEK_1214_DSPARK_PACK = "deepseek-v4.1-flash-1214-dspark-ist-das-2.00bpw"
+_DEEPSEEK_1214_DSPARK_JSON = "strata-deepseek-v4.1-flash-1214-dspark-ist-das-2.00bpw.json"
+# 2026-12-19: 专家档（T8 同思路的 A 档）。1214 原生 40 层 × 384 专家、每 token 取 6 个；
+# --pack-info 实测 6 专家 = 2.451 GB/token。24GB 卡只装得下 896~1293 个专家，其余全走
+# CPU lane/磁盘 → 降专家数几乎是线性提速。与 dspark 档不同，这两档与普通 1214 **共用
+# 同一个 pack 目录**，只差 run json 里的 --experts / DS4_STREAM，所以不需要复制 pack。
+_DEEPSEEK_1214_EXP4_LABEL = "1214-exp4-IST-DAS-2.00bpw"
+_DEEPSEEK_1214_EXP4_JSON = "strata-deepseek-v4.1-flash-1214-exp4-ist-das-2.00bpw.json"
+_DEEPSEEK_1214_EXP4_STREAM_LABEL = "1214-exp4-stream-IST-DAS-2.00bpw"
+_DEEPSEEK_1214_EXP4_STREAM_JSON = "strata-deepseek-v4.1-flash-1214-exp4-stream-ist-das-2.00bpw.json"
+DEEPSEEK_PACKS_DIR = os.path.join(folder_paths.models_dir, "LLM", "Qwen3.8-Flash-Next",
+                                  "Strata-data", "packs")
+# label → pack 目录名（run json 的 --pack 也指向同一目录）
+_DEEPSEEK_PACK_NAMES = {
+    _DEEPSEEK_1214_LABEL: _DEEPSEEK_1214_PACK,
+    _DEEPSEEK_1214_DSPARK_LABEL: _DEEPSEEK_1214_DSPARK_PACK,
+    _DEEPSEEK_1214_EXP4_LABEL: _DEEPSEEK_1214_PACK,
+    _DEEPSEEK_1214_EXP4_STREAM_LABEL: _DEEPSEEK_1214_PACK,
+    "IST-DAS-2.00bpw": "deepseek-v4.1-flash-ist-das-2.00bpw",
+    "IST-DAS-2.25bpw": "deepseek-v4.1-flash-ist-das-2.25bpw",
+    "IST-DAS-1.75bpw": "deepseek-v4.1-flash-ist-das-1.75bpw",
+    "UD-Q8_K_XL": "deepseek-v4.1-flash-ud-q8_k_xl",
+}
+
 _DEEPSEEK_BUILD_PATTERNS = [
+    ("1214-UD-IQ2_XXS", _DEEPSEEK_1214_LABEL),
     ("GSQ-RCO-IQ2_XXS", "IST-DAS-2.00bpw"),
     ("GSQ-RCO-IQ2_XS",  "IST-DAS-2.25bpw"),
     ("GSQ-RCO-IQ1_M",   "IST-DAS-1.75bpw"),
@@ -3626,6 +3891,16 @@ class DeepSeekManager:
     _proc = None
     _model_ids = []
     _active_build = None
+
+    @classmethod
+    def pack_ready(cls, label):
+        """pack 目录里 tensors.txt + tokenizer/vocab.json 都在，引擎才认这一套权重。"""
+        name = _DEEPSEEK_PACK_NAMES.get(label)
+        if not name:
+            return False
+        base = os.path.join(DEEPSEEK_PACKS_DIR, name)
+        return (os.path.isfile(os.path.join(base, "tensors.txt"))
+                and os.path.isfile(os.path.join(base, "tokenizer", "vocab.json")))
 
     # ---------- discovery ----------
     @classmethod
@@ -3644,8 +3919,23 @@ class DeepSeekManager:
                     if pat.lower() in low and "engram" not in low and "mmproj" not in low and "dspark" not in low:
                         found.add(label)
                         break
-        # 优先级: 2.00bpw (官方推荐 12GB) > 2.25 > 1.75 > UD-Q8
-        order = {"IST-DAS-2.00bpw": 0, "IST-DAS-2.25bpw": 1, "IST-DAS-1.75bpw": 2, "UD-Q8_K_XL": 3}
+        # 1214 只有在自建 pack 就绪后才进入候选（否则会抢走默认档却没得跑）
+        if _DEEPSEEK_1214_LABEL in found and not cls.pack_ready(_DEEPSEEK_1214_LABEL):
+            found.discard(_DEEPSEEK_1214_LABEL)
+        # dspark 变体与 1214 共用权重，只有推理参数不同；它自己的 pack 目录就绪才出现
+        if (_DEEPSEEK_1214_LABEL in found
+                and cls.pack_ready(_DEEPSEEK_1214_DSPARK_LABEL)):
+            found.add(_DEEPSEEK_1214_DSPARK_LABEL)
+        # 专家档与 1214 共用同一个 pack 目录（run json 里多 --experts / DS4_STREAM），
+        # pack 就绪即出现，不需要额外复制权重目录。
+        if _DEEPSEEK_1214_LABEL in found:
+            found.add(_DEEPSEEK_1214_EXP4_LABEL)
+            found.add(_DEEPSEEK_1214_EXP4_STREAM_LABEL)
+        # 优先级: 1214 (最新) > 1214-dspark > 1214-exp4 > 1214-exp4-stream > 2.00bpw > 2.25 > 1.75 > UD-Q8
+        order = {_DEEPSEEK_1214_LABEL: 0, _DEEPSEEK_1214_DSPARK_LABEL: 0.5,
+                 _DEEPSEEK_1214_EXP4_LABEL: 0.6, _DEEPSEEK_1214_EXP4_STREAM_LABEL: 0.7,
+                 "IST-DAS-2.00bpw": 1,
+                 "IST-DAS-2.25bpw": 2, "IST-DAS-1.75bpw": 3, "UD-Q8_K_XL": 4}
         return sorted(found, key=lambda x: order.get(x, 99))
 
     @classmethod
@@ -3749,6 +4039,13 @@ class DeepSeekManager:
                 cls._stop()
                 time.sleep(2)
 
+            # 1214 与 1214-dspark 没有官方 setup.py 通道：直接按各自的 run json 起引擎
+            # （与 8081 管理器同一条路）；两者只差 --dspark 与 pack 目录名。
+            if target in (_DEEPSEEK_1214_LABEL, _DEEPSEEK_1214_DSPARK_LABEL,
+                          _DEEPSEEK_1214_EXP4_LABEL, _DEEPSEEK_1214_EXP4_STREAM_LABEL):
+                return cls._launch_via_json(install, wait_timeout=wait_timeout,
+                                            poll_interval=poll_interval, label=target)
+
             log_path = os.path.join(_PLUGIN_DIR, "deepseek-setup.log")
             args = [
                 venv_py or sys.executable, setup_py,
@@ -3814,6 +4111,65 @@ class DeepSeekManager:
                         tail = []
                     return False, "The DeepSeek service process exited. Log:\n" + "\n".join(tail)
             return False, f"timed out waiting for DeepSeek to start ({wait_timeout:.0f}s). See deepseek-setup.log."
+
+    @classmethod
+    def _launch_via_json(cls, install, wait_timeout=1800.0, poll_interval=3.0,
+                         label=None):
+        """起 1214 系档：Strata 自带 serve/server.py + run json（exe/args/port/env 都在 json 里）。
+        setup.py 只认 1017 的固定文件名与 sha256，1214 的权重名完全不同，所以绕开它。
+        label 缺省=普通 1214；传 dspark 标签则用 --dspark on 的那份 json/pack。"""
+        label = label or _DEEPSEEK_1214_LABEL
+        if label == _DEEPSEEK_1214_DSPARK_LABEL:
+            cfg_name, pack_name = _DEEPSEEK_1214_DSPARK_JSON, _DEEPSEEK_1214_DSPARK_PACK
+        elif label == _DEEPSEEK_1214_EXP4_LABEL:
+            cfg_name, pack_name = _DEEPSEEK_1214_EXP4_JSON, _DEEPSEEK_1214_PACK
+        elif label == _DEEPSEEK_1214_EXP4_STREAM_LABEL:
+            cfg_name, pack_name = _DEEPSEEK_1214_EXP4_STREAM_JSON, _DEEPSEEK_1214_PACK
+        else:
+            cfg_name, pack_name = _DEEPSEEK_1214_JSON, _DEEPSEEK_1214_PACK
+        cfg = os.path.join(install, cfg_name)
+        server_py = os.path.join(install, "serve", "server.py")
+        pack = os.path.join(DEEPSEEK_PACKS_DIR, pack_name)
+        if not os.path.isfile(os.path.join(pack, "tensors.txt")):
+            return False, f"1214 pack 未就绪: {pack}"
+        if not (os.path.isfile(cfg) and os.path.isfile(server_py)):
+            return False, f"缺少 run json 或 serve/server.py: {install}"
+
+        py = StrataManager.ensure_strata_venv() or sys.executable
+        try:
+            cls._stop()
+        except Exception:
+            pass
+        log_path = os.path.join(_PLUGIN_DIR, "deepseek-1214-engine.log")
+        creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        print(f"[BSAI-LLM-Strata] 启动 DeepSeek-V4.1-Flash {label} (run json) ...")
+        try:
+            with open(log_path, "a", encoding="utf-8", errors="replace") as lf:
+                lf.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} launch 1214 ---\n")
+                cls._proc = subprocess.Popen(
+                    [py, server_py, "--engine", "strata", "--config", cfg,
+                     "--port", str(DEEPSEEK_PORT)],
+                    cwd=install, creationflags=creationflags,
+                    stdout=lf, stderr=subprocess.STDOUT,
+                )
+        except Exception as e:
+            return False, f"启动 1214 引擎失败: {type(e).__name__}: {e}"
+
+        deadline = time.time() + wait_timeout
+        while time.time() < deadline:
+            time.sleep(poll_interval)
+            h = cls.health(timeout=2.0)
+            if h.get("ok") and h.get("models"):
+                cls._active_build = label
+                print(f"[BSAI-LLM-Strata] DeepSeek {label} 就绪 @{DEEPSEEK_PORT}: {h.get('models')}")
+                return True, f"started_and_ready @{DEEPSEEK_PORT}"
+            if cls._proc is not None and cls._proc.poll() is not None:
+                try:
+                    tail = open(log_path, encoding="utf-8", errors="replace").read().splitlines()[-20:]
+                except Exception:
+                    tail = []
+                return False, "1214 服务进程已退出。日志:\n" + "\n".join(tail)
+        return False, f"等待 1214 引擎超时 ({wait_timeout:.0f}s)，见 deepseek-1214-engine.log"
 
     @classmethod
     def _stop(cls, timeout=15.0):
@@ -4209,19 +4565,23 @@ BASALT_BASE_URL = f"http://{BASALT_HOST}:{BASALT_PORT}/v1"
 BASALT_ENGINE_URL = f"http://{BASALT_HOST}:{BASALT_ENGINE_PORT}/v1"
 BASALT_LLM_DIR = os.path.join(folder_paths.models_dir, "LLM")
 BASALT_ENGINE_ENV = "BSAI_BASALT_ENGINE"
-# 27B 官方默认 8192；24 GB 卡上 16384 上下文的 KV 池（835 MiB）装不下整段会话
-# （需 938 MiB）会直接拒载。实测 8192 双槽可起，图片 / 视频通道均通过。
-BASALT_DEFAULT_CTX = 8192
+# 8192 装不下一段视频反推：引擎的默认视频预算就是 8192 image tokens，
+# 光帧就吃满整个上下文，服务端会直接回 "prompt (9767 tokens) leaves no room to answer"。
+# 默认抬到 16384（KV 池不够会自动减半重试，见 ensure_running 的 _kv_ceiling 逻辑），
+# 并用 BSAI_BASALT_CTX 覆盖。
+BASALT_DEFAULT_CTX = int(os.environ.get("BSAI_BASALT_CTX", "16384") or 16384)
 BASALT_MAX_CTX = 262144
 BASALT_DEFAULT_ALIAS = "basalt-local"
 
 # 文件名关键字 → (家族 id, 默认别名, 建议 KV 类型)
+# 27B 这个包 19.7 GB：int8 KV 下 16K 要 938 MiB，权重装完池子只剩 200~530 MiB，
+# 直接拒载（实测反复复现）。nvfp4 是 int8 的一半（约 470 MiB），24 GB 卡才装得下。
 _BASALT_FAMILIES = (
     ("qwen4", "qwen4-35b-a3b", "int8"),
     ("qwen3.8-fn", "qwen3.8-flash-next", "int8"),
     ("qwen3.8-flash-next", "qwen3.8-flash-next", "int8"),
     ("qwen3.6", "qwen3.6-35b-a3b", "int8"),
-    ("qwen3.8-27b", "qwen3.8-27b", "int8"),
+    ("qwen3.8-27b", "qwen3.8-27b", "nvfp4"),
     ("gemma", "gemma-4", "fp16"),
     ("deepseek", "deepseek-v4.1-flash", "fp8"),
     ("inkling", "inkling-2-mini", "int8"),
@@ -4269,12 +4629,58 @@ def _pids_listening_on(port):
 
 
 def _pid_is_bsai_engine(pid):
-    """按 PID 反查镜像名，确认属于 BSAI 引擎清单（防误杀端口上的其它程序）。"""
+    """按 PID 反查镜像名/命令行，确认属于 BSAI 引擎清单（防误杀端口上的其它程序）。
+
+    basalt 的 8088 是被 `python -m serve.server --engine-bin ...basalt.exe` 的
+    serve 包装进程占着的，真引擎 basalt.exe 是它的子进程：只认镜像名会把包装进程
+    漏掉，结果 stop 之后端口还在、16 GB 显存也不放。
+    """
     try:
         import psutil  # type: ignore
-        name = (psutil.Process(pid).name() or "").lower()
-        return name in BSAI_ENGINE_EXES
+        p = psutil.Process(pid)
+        name = (p.name() or "").lower()
+        if name in BSAI_ENGINE_EXES:
+            return True
+        try:
+            cmd = " ".join(p.cmdline() or []).lower()
+        except Exception:
+            return False
+        return (("serve.server" in cmd or "basalt serve" in cmd or "basalt_ui_proxy" in cmd)
+                and "basalt" in cmd)
     except Exception:
+        return False
+
+
+def _free_comfyui_vram(port=8181, timeout=6.0):
+    """让同机 ComfyUI 把缓存的模型吐出来（只在它完全空闲时才动手）。
+
+    Basalt 的 27B 包本身要吃 ~19 GB 显存；ComfyUI 只要还留着上一轮的视频/图像
+    模型缓存，KV 池就只剩两三百 MiB，引擎必然拒载。队列里有任务时绝不清，
+    否则会把用户正在跑的画/视频打断。
+    关掉这个行为：设环境变量 BSAI_BASALT_AUTO_FREE=0。
+    """
+    if os.environ.get("BSAI_BASALT_AUTO_FREE", "1") == "0":
+        return False
+    base = f"http://127.0.0.1:{int(port)}"
+    try:
+        _status, q_body = _blocking_get_json(f"{base}/queue", timeout=timeout)
+        q = json.loads(q_body)
+        if (q.get("queue_running") or q.get("queue_pending")):
+            print(f"[BSAI-LLM-Strata] ComfyUI @{port} 队列还在跑，跳过显存清理")
+            return False
+    except Exception:
+        return False
+    try:
+        req = urllib.request.Request(f"{base}/free",
+                                     data=json.dumps({"unload_models": True,
+                                                      "free_memory": True}).encode(),
+                                     headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=timeout).read()
+        print(f"[BSAI-LLM-Strata] 已请 ComfyUI @{port} 释放模型缓存（队列空闲）")
+        time.sleep(3)
+        return True
+    except Exception as e:
+        print(f"[BSAI-LLM-Strata] 清理 ComfyUI 显存失败（忽略）: {type(e).__name__}")
         return False
 
 
@@ -4373,6 +4779,9 @@ class BasaltManager:
     _proxy_proc = None
     _active_key = None
     _model_ids = []
+    # pack -> 实测能装下的最大上下文：KV 池被权重挤小后（ComfyUI 还占着显存），
+    # 16384 会直接拒载；把降级结果记住，后续直接按这个值启动，不再白等一次失败。
+    _kv_ceiling = {}
 
     # ---------- discovery ----------
     @classmethod
@@ -4520,9 +4929,10 @@ class BasaltManager:
 
     # ---------- run config ----------
     @classmethod
-    def build_config(cls, pack_path, ctx, kv="Auto", gpu=0, alias=None):
+    def build_config(cls, pack_path, ctx, kv="Auto", gpu=0, alias=None, vision="off",
+                     max_running=1):
         if not pack_path or not os.path.isfile(pack_path):
-            return None, f".basalt 包不存在: {pack_path}"
+            return None, f".basalt package does not exist: {pack_path}"
         fam_alias, fam_kv = cls.family_of(pack_path)
         entry = {"model": pack_path, "alias": alias or fam_alias, "gpu": str(gpu)}
         kv_val = (kv or "Auto")
@@ -4539,14 +4949,24 @@ class BasaltManager:
                 # 700 MiB 的保留在 24 GB 卡上会把 KV 池挤到 751 MiB，
                 # 16K 上下文需要 938 MiB 而直接拒载；降到 256 MiB 让 KV 池够用
                 "vram-reserve-mib": 256,
-                # 默认会按模型上限开 64 个 slot、每个都能吃满 16384 ctx，
-                # KV 池要 2466 MiB；别的引擎占着显存时直接拒载。
-                # 限到 2 个并发后只需 ~77 MiB，显存紧张也能起来。
-                "max-running": 2,
+                # 引擎按 slot 预留 KV：max-running=2 时 16384 ctx 要 ~2466 MiB，
+                # 24 GB 卡被权重占掉后常常只剩 3 GB 可借，直接拒载；
+                # 单 slot 只需一半，配合 ctx 自适应基本不会起不来。
+                "max-running": max(1, int(max_running or 1)),
                 "fit-max-tokens": True,
+                # 视频预算：引擎默认给 8192 image tokens，正好等于原来的 8192 上下文，
+                # 一帧视频就把回复空间挤没了。按上下文的 55% 封顶，剩下的留给提示词和回答。
+                # 放在 engine 级而不是模型条目里：不支持视频的包会被引擎自动忽略，不会拒载。
+                "video-max-tokens": max(1024, min(262144, int(int(ctx) * 0.55))),
             },
             "server": {"host": BASALT_HOST, "port": int(BASALT_ENGINE_PORT)},
         }
+        # 视觉：basalt 0.7.x 只认配置里的 vision（off/dynamic/cpu/GPU 序号），
+        # 命令行 `--vision <值>` 会被 serve 吞掉、引擎端仍是 images=off。
+        # dynamic：编码器按请求临时借 expert cache，静止时不占显存。
+        _vis = str(vision or "off").strip()
+        if _vis.lower() not in ("", "off", "0", "false", "none"):
+            cfg["engine"]["vision"] = _vis
         return cfg, None
 
     # ---------- process control ----------
@@ -4590,7 +5010,7 @@ class BasaltManager:
 
     @classmethod
     def ensure_running(cls, wait_timeout=1800.0, poll_interval=3.0, model_label=None,
-                       ctx=None, kv="Auto", gpu=0, vision=False):
+                       ctx=None, kv="Auto", gpu=0, vision=False, max_running=1):
         # 先把上一轮切走时留下的 Strata 引擎残骸（strata.exe / strata-vision.exe）
         # 清掉并等显存真正回收：WDDM 下它们退出后显存要几十秒才释放，
         # 不清就会出现 "the KV pool's 0 MiB do not hold one conversation" 或引擎直接不起。
@@ -4603,7 +5023,20 @@ class BasaltManager:
         want_ctx = max(2048, min(want_ctx, BASALT_MAX_CTX))
 
         pack = cls.resolve_pack(model_label)
-        key = f"{pack}|{want_ctx}|{kv}|{bool(vision)}"
+        # 之前这个 pack 因为 KV 池装不下被降过上下文：直接按记下来的上限起步
+        _ceil = cls._kv_ceiling.get(pack)
+        if _ceil and want_ctx > _ceil:
+            print(f"[BSAI-LLM-Strata] Basalt：{os.path.basename(pack or '')} 上次 KV 池只够 {_ceil}，"
+                  f"本次按 {_ceil} 启动（要更大上下文请先腾显存）")
+            want_ctx = _ceil
+        # 视觉模式归一化：True -> dynamic；False/None -> off；字符串原样（dynamic/cpu/GPU 序号）。
+        if vision is True:
+            vision_val = "dynamic"
+        elif vision in (None, False, "", "off", "0", "false", "False", "none"):
+            vision_val = "off"
+        else:
+            vision_val = str(vision)
+        key = f"{pack}|{want_ctx}|{kv}|{vision_val}|{int(max_running or 1)}"
         mock = os.environ.get("BSAI_BASALT_MOCK", "") == "1"
 
         _h = cls.health(timeout=1.2)
@@ -4616,20 +5049,21 @@ class BasaltManager:
 
         with cls._lock:
             if not pack and not mock:
-                return False, ("没有找到 .basalt 模型包。Basalt 只吃自有 .basalt 格式（不是 .gguf / .strata），"
-                               "从 https://huggingface.co/jesdga 下对应 -Basalt 仓库，放进 "
-                               "ComfyUI/models/LLM/<任意子目录>/ 即可。")
+                return False, ("No .basalt model package found. Basalt only reads its own .basalt format (not .gguf / .strata); "
+                               "download the matching -Basalt repo from https://huggingface.co/jesdga and put it under "
+                               "ComfyUI/models/LLM/<any subdirectory>/.")
             exe = cls.engine_exe()
             if not exe:
-                return False, ("找不到 basalt 引擎。需要 engines/basalt-<版本>/bin/basalt.exe"
-                               "（或设 BSAI_BASALT_ENGINE 指向解包目录）。")
+                return False, ("basalt engine not found. Expected engines/basalt-<version>/bin/basalt.exe"
+                               "(or set BSAI_BASALT_ENGINE to the unpacked directory).")
             if mock:
                 cfg = {"version": 2,
                        "models": [{"model": "mock.basalt", "alias": "mock"}],
                        "engine": {"max-context": want_ctx},
                        "server": {"host": BASALT_HOST, "port": int(BASALT_ENGINE_PORT)}}
             else:
-                cfg, err = cls.build_config(pack, want_ctx, kv, gpu)
+                cfg, err = cls.build_config(pack, want_ctx, kv, gpu, vision=vision_val,
+                                            max_running=max_running)
                 if err:
                     return False, err
             cfg_path = os.path.join(_PLUGIN_DIR, f"basalt-run-{BASALT_PORT}.json")
@@ -4637,7 +5071,7 @@ class BasaltManager:
                 with open(cfg_path, "w", encoding="utf-8") as fh:
                     json.dump(cfg, fh, ensure_ascii=False, indent=2)
             except OSError as e:
-                return False, f"写 basalt config 失败: {type(e).__name__}: {e}"
+                return False, f"failed to write the basalt config: {type(e).__name__}: {e}"
 
             if cls._proc is not None and cls._proc.poll() is None:
                 print(f"[BSAI-LLM-Strata] Basalt 切换: {cls._active_key} -> {key}")
@@ -4648,12 +5082,13 @@ class BasaltManager:
                 cls._kill_port(BASALT_PORT)
                 cls._kill_port(BASALT_ENGINE_PORT)
 
+            # 27B 包要 ~19 GB 显存：先让同机空闲的 ComfyUI 把模型缓存吐出来，
+            # 否则 KV 池只剩两三百 MiB，引擎一定拒载（队列有任务时不会动它）。
+            _free_comfyui_vram()
             root = cls.engine_root()
             args = [exe, "serve", "--config", cfg_path, "--python", cls.python()]
-            if vision:
-                # --vision 需要一个值：off / dynamic / cpu / GPU 序号。
-                # True 时用 dynamic（按需加载编码器，平时不吃显存）
-                args += ["--vision", vision if isinstance(vision, str) else "dynamic"]
+            # 视觉开关走 config 的 engine.vision，不再往命令行塞 --vision <值>
+            # （0.7.x 的 serve 只把 --vision 当布尔，值会被丢弃，引擎端仍是 images=off）。
             if mock:
                 args.append("--mock-engine")
             log_path = os.path.join(_PLUGIN_DIR, "basalt-startup.log")
@@ -4661,11 +5096,11 @@ class BasaltManager:
                 with open(log_path, "a", encoding="utf-8") as lf:
                     lf.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} BSAI Basalt start "
                              f"@{BASALT_PORT} pack={os.path.basename(pack or "mock")} ctx={want_ctx} "
-                             f"kv={kv} vision={bool(vision)} ---\n")
+                             f"kv={kv} vision={vision_val} ---\n")
                     cls._proc = subprocess.Popen(args, cwd=root, stdout=lf,
                                                  stderr=subprocess.STDOUT)
             except Exception as e:
-                return False, f"启动 basalt 失败: {type(e).__name__}: {e}"
+                return False, f"failed to start basalt: {type(e).__name__}: {e}"
 
             cls._active_key = key
             deadline = time.time() + wait_timeout
@@ -4676,19 +5111,55 @@ class BasaltManager:
                 if h.get("ok") and h.get("models"):
                     engine_ready = True
                     break
+                # 引擎在“装载权重”阶段就把 KV 不足写进日志了；别等 serve 自己重试 3 次
+                # （每次 ~90 s），看到就立刻按减半上下文重起。
+                try:
+                    with open(log_path, encoding="utf-8", errors="replace") as _f:
+                        _f.seek(max(0, os.path.getsize(log_path) - 4000))
+                        _tail_txt = _f.read()
+                except Exception:
+                    _tail_txt = ""
+                if ("do not hold one conversation" in _tail_txt or "KV pool" in _tail_txt):
+                    if want_ctx > 4096:
+                        new_ctx = max(4096, int(want_ctx) // 2)
+                        print(f"[BSAI-LLM-Strata] Basalt：KV 池装不下 {want_ctx} 上下文，"
+                              f"自动降到 {new_ctx} 重启重试")
+                        cls._kv_ceiling[pack] = new_ctx
+                        cls._stop()
+                        time.sleep(3)
+                        return cls.ensure_running(wait_timeout=wait_timeout,
+                                                  poll_interval=poll_interval,
+                                                  model_label=model_label, ctx=new_ctx,
+                                                  kv=kv, gpu=gpu, vision=vision, max_running=max_running)
+                    return False, (f"The Basalt KV pool cannot hold even a 4096 context ({want_ctx}). "
+                                   f"Close VRAM-heavy nodes/renders first, or switch to a smaller .basalt pack.")
                 if cls._proc.poll() is not None:
                     try:
                         tail = open(log_path, encoding="utf-8", errors="replace").read().splitlines()[-15:]
                     except Exception:
                         tail = []
-                    return False, ("basalt 进程退出了。日志尾部：\n" + "\n".join(tail)
-                                   + "\n（常见原因：显卡不是 Blackwell sm_120 / venv 缺依赖 / 包不完整）")
+                    blob = "\n".join(tail)
+                    # KV 池装不下整段上下文（权重先把显存吃掉，池子只剩几百 MiB）：
+                    # 上下文减半重起，并把结果记进 _kv_ceiling 供后续直接复用。
+                    if ("do not hold one conversation" in blob or "KV pool" in blob) and want_ctx > 4096:
+                        new_ctx = max(4096, int(want_ctx) // 2)
+                        print(f"[BSAI-LLM-Strata] Basalt：KV 池装不下 {want_ctx} 上下文，"
+                              f"自动降到 {new_ctx} 重启重试")
+                        cls._kv_ceiling[pack] = new_ctx
+                        cls._stop()
+                        time.sleep(3)
+                        return cls.ensure_running(wait_timeout=wait_timeout,
+                                                  poll_interval=poll_interval,
+                                                  model_label=model_label, ctx=new_ctx,
+                                                  kv=kv, gpu=gpu, vision=vision, max_running=max_running)
+                    return False, ("basalt process exited. Log tail:\n" + "\n".join(tail)
+                                   + "\n(common causes: GPU is not Blackwell sm_120 / venv missing dependencies / incomplete pack)")
             if not engine_ready:
-                return False, (f"等待 Basalt 启动超时（{wait_timeout:.0f}s），看 basalt-startup.log。")
+                return False, (f"timed out waiting for Basalt to start ({wait_timeout:.0f}s); see basalt-startup.log.")
 
             # 引擎就绪：再把 BSAI 工作台代理挂到 8087 上（浏览器看到的是 BSAI 皮肤）
             if not cls._start_ui_proxy():
-                return False, "basalt 引擎已就绪，但 BSAI 工作台代理没起来（看 basalt-ui.log）"
+                return False, "basalt engine is ready, but the BSAI workbench proxy did not come up (see basalt-ui.log)"
             deadline2 = time.time() + 60
             while time.time() < deadline2:
                 time.sleep(1.0)
@@ -4696,7 +5167,7 @@ class BasaltManager:
                     print(f"[BSAI-LLM-Strata] Basalt 就绪 @{BASALT_PORT}（BSAI 工作台页）: "
                           f"{cls._model_ids} ({os.path.basename(pack or 'mock')}, ctx={want_ctx})")
                     return True, f"started_and_ready @{BASALT_PORT}"
-            return False, "BSAI 工作台代理 60 s 内没就绪（看 basalt-ui.log）"
+            return False, "the BSAI workbench proxy was not ready within 60 s (see basalt-ui.log)"
 
     # ---------- helpers ----------
     @classmethod
@@ -4798,10 +5269,114 @@ class BasaltManager:
         return json.loads(raw)
 
 
+# ---------------------------------------------------------------------------
+# 公共卸载：停掉所有在运行的本地 HTTP LLM 引擎 + 清 ComfyUI 缓存
+# 供各提示词增强节点 / 电影工厂在推理输出后、进入渲染前统一调用。
+# ---------------------------------------------------------------------------
+def _stop_port_orphan(port, timeout=15.0):
+    """按监听端口兜底 taskkill 占用进程及其整棵子进程树。
+
+    Manager.stop() 对外部 adopted（非本进程拉起）的实例只释放引用、不杀进程；
+    残留实例仍占着端口和显存/内存，这里按 netstat 监听端口补齐兜底。
+    """
+    if not port:
+        return False
+    try:
+        net = subprocess.run(["netstat", "-ano", "-p", "TCP"],
+                             capture_output=True, timeout=timeout)
+        text = net.stdout.decode("utf-8", "replace") if net.stdout else ""
+        killed = False
+        for line in text.splitlines():
+            if f":{port}" in line and "LISTENING" in line.upper():
+                pid = line.split()[-1]
+                if pid.isdigit():
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", pid],
+                                   capture_output=True, timeout=timeout)
+                    killed = True
+        return killed
+    except Exception:
+        return False
+
+
+def stop_all_running_engines(except_label=None, release_cache=True, verbose=True):
+    """停掉所有当前在运行的 BSAI 本地 HTTP LLM 引擎，并可选回收显存/内存。
+
+    流程：① 遍历 8 个 Manager，health 命中即 ``stop()``（终止本进程拉起的
+    引擎整棵进程树）；② 按监听端口 taskkill 兜底孤儿残留；③ ``release_cache``
+    为真时再 ``gc.collect()`` + ``torch.cuda.empty_cache()`` + ComfyUI 软缓存回收。
+
+    参数：
+      except_label: 需要跳过的引擎标签前缀（当前正在激活的后端），大小写不敏感。
+      release_cache: 是否在停引擎后清 ComfyUI 进程内缓存与 CUDA 缓存。
+      verbose: 是否打印卸载日志。
+
+    返回：被停止/清理的引擎标签列表。
+    """
+    except_label = str(except_label or "").lower()
+    # (标签, Manager 类, 兜底端口常量)
+    targets = [
+        ("BSAI Basalt", getattr(sys.modules[__name__], "BasaltManager", None), BASALT_PORT),
+        ("BSAI Strata Qwen4", getattr(sys.modules[__name__], "StrataQ4Manager", None), QWEN4S_PORT),
+        ("BSAI Strata", StrataManager, DEFAULT_STRATA_PORT),
+        ("BSAI NInfer", NInferManager, NINFER_PORT),
+        ("BSAI Nemotron", NemotronManager, NEMOTRON_PORT),
+        ("BSAI Flint", FlintManager, FLINT_PORT),
+        ("BSAI DeepSeek", DeepSeekManager, DEEPSEEK_PORT),
+        ("BSAI Qwen4", getattr(sys.modules[__name__], "Qwen4Manager", None), QWEN4_PORT),
+    ]
+    stopped = []
+    for label, mgr, fallback_port in targets:
+        if mgr is None:
+            continue
+        if except_label and label.lower().startswith(except_label):
+            continue
+        port = fallback_port
+        try:
+            h = mgr.health(timeout=0.6)
+            if isinstance(h, dict) and not h.get("ok"):
+                continue
+            try:
+                port = _urlparse(mgr.base_url()).port or fallback_port
+            except Exception:
+                port = fallback_port
+            mgr.stop()
+            stopped.append(label)
+            if verbose:
+                print(f"[BSAI-LLM-Strata] Auto-unloaded {label} engine (VRAM/RAM freed).")
+        except Exception:
+            # health/stop 抛异常视为引擎未运行，跳过；不阻断后续清理。
+            pass
+        try:
+            if _stop_port_orphan(port) and verbose:
+                print(f"[BSAI-LLM-Strata] Killed orphan engine on port {port}.")
+        except Exception:
+            pass
+
+    if release_cache:
+        try:
+            import gc as _gc
+            _gc.collect()
+        except Exception:
+            pass
+        try:
+            import torch as _torch
+            if _torch.cuda.is_available():
+                _torch.cuda.empty_cache()
+        except Exception:
+            pass
+        try:
+            import comfy.model_management as _mm
+            if hasattr(_mm, "soft_empty_cache"):
+                _mm.soft_empty_cache()
+        except Exception:
+            pass
+    return stopped
+
+
 __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "StrataManager",
            "NInferManager", "NemotronManager", "FlintManager", "DeepSeekManager",
            "StrataQ4Manager", "BasaltManager",
-           "setup_web_routes",
+           "setup_web_routes", "stop_all_running_engines",
            "DEFAULT_STRATA_BASE_URL", "DEFAULT_STRATA_MODEL", "NINFER_BASE_URL",
            "NINFER_PORT", "NEMOTRON_BASE_URL", "NEMOTRON_PORT",
            "DEEPSEEK_BASE_URL", "DEEPSEEK_PORT"]

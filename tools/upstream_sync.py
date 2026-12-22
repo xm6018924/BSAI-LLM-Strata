@@ -30,6 +30,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tarfile
 import time
@@ -81,7 +82,45 @@ def sha256_file(path: Path, chunk: int = 1 << 20) -> str:
     return h.hexdigest()
 
 
+def nvsmi(query: str) -> list[str]:
+    """nvidia-smi 单字段查询；没有 N 卡 / 没驱动就回空表，不抛异常（换机场景很常见）。"""
+    try:
+        out = subprocess.run(["nvidia-smi", f"--query-gpu={query}", "--format=csv,noheader"],
+                             capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if out.returncode != 0:
+        return []
+    return [ln.strip() for ln in (out.stdout or "").splitlines() if ln.strip()]
+
+
+def engine_meta(engine_dir: Path) -> dict:
+    """引擎目录的元数据：优先 engine-component.json（有 min_driver），退回 BUILD.json。"""
+    for name in ("engine-component.json", "BUILD.json"):
+        f = engine_dir / name
+        if f.is_file():
+            try:
+                return json.loads(f.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                continue
+    return {}
+
+
+def _arch_nums(meta: dict) -> set:
+    """archs 可能是 ['sm_75','compute_120'] 也可能是 [75,86,89,120]，统一成整数集合。"""
+    out = set()
+    for a in meta.get("archs") or []:
+        if isinstance(a, int):
+            out.add(a)
+            continue
+        m = re.search(r"(\d+)", str(a))
+        if m:
+            out.add(int(m.group(1)))
+    return out
+
+
 def ver_tuple(text: str) -> tuple:
+
     out = []
     for part in re.split(r"[.\-+]", str(text).strip()):
         out.append(int(part) if part.isdigit() else 0)
@@ -337,10 +376,20 @@ def native_patch(server_py: Path) -> tuple[bool, str]:
          '   ' + NATIVE_MARKER),
     ]
     if "def has_vision(self)" in text:
-        edits.append((
-            '        if self.vision is not None:\n            return True\n        return bool((self.hy4',
-            '        if self.vision is not None or getattr(self, "native_vision", False):   '
-            + NATIVE_MARKER + '\n            return True\n        return bool((self.hy4'))
+        # 两种版式：0.1.82–0.1.87 是 `if ...: return True` 紧跟 `return bool((self.hy4`；
+        # 0.1.89 起在 `if self.vision is not None:` 后面加了一段 spawn 标志判断，`return True` 被挪走。
+        cands = (
+            ('        if self.vision is not None:\n            return True\n        return bool((self.hy4',
+             '        if self.vision is not None or getattr(self, "native_vision", False):   '
+             + NATIVE_MARKER + '\n            return True\n        return bool((self.hy4'),
+            ('        if self.vision is not None:\n            # A Strata engine started without --vision',
+             '        if self.vision is not None or getattr(self, "native_vision", False):   '
+             + NATIVE_MARKER + '\n            # A Strata engine started without --vision'),
+        )
+        hit_cand = next(((o, n) for o, n in cands if o in text), None)
+        if hit_cand is None:
+            return False, "has_vision() 版式不认识（上游又变了），需人工确认"
+        edits.append(hit_cand)
     else:
         edits += [
             ('engine = {"model": self.model, "max_context": self.reported_ctx(), "images": self.vision is not None',
@@ -426,6 +475,69 @@ def patch_control(control: Path) -> list[str]:
             notes.append("tools/qwen4_tokenizer.py")
     ok, msg = native_patch(control / "serve" / "server.py")
     notes.append(f"server.py 视觉上报: {msg}")
+    return notes
+
+
+# 插件根下由 BSAI 自己维护、上游重装/换机拉取后最容易退回旧版的三份文件。
+# 第三项是「正本必须有的能力标记」：旧管理器只有 Q2_0/IQ2_XS/IQ3_XXS/IQ3_S 四档，
+# 没有 "basalt" 也没有切换锁，所以缺标记 = 旧版，可以安全覆盖。
+ROOT_PATCHED = (
+    ("serve-bsai-model-manager.py", "Strata/bsai_model_manager.py", ('"basalt"', "_SWITCH_LOCK")),
+    ("plugin-strata_manager.py", "strata_manager.py", ()),
+    ("plugin-basalt_ui_proxy.py", "basalt_ui_proxy.py", ()),
+)
+
+
+def root_patch_drift() -> list[dict]:
+    """根目录三份文件与补丁本的比对结果（verify 与 apply 共用）。"""
+    out = []
+    for patch_name, live_rel, marks in ROOT_PATCHED:
+        src = PATCHES / patch_name
+        live = ROOT / live_rel
+        item = {"patch": patch_name, "live": live_rel, "src": src, "dst": live,
+                "same": False, "reason": ""}
+        if not src.is_file():
+            item["reason"] = "补丁缺失"
+        elif not live.is_file():
+            item["reason"] = "现网缺失"
+        elif sha256_file(src) == sha256_file(live):
+            item["same"] = True
+            item["reason"] = "与补丁一致"
+        else:
+            txt = live.read_text(encoding="utf-8", errors="replace")
+            lack = [m for m in marks if m not in txt]
+            item["stale"] = bool(lack) or (src.stat().st_size > live.stat().st_size)
+            item["reason"] = ("现网是旧版（缺 " + "、".join(lack) + "）" if lack
+                              else f"现网 {live.stat().st_size} B / 补丁 {src.stat().st_size} B")
+        out.append(item)
+    return out
+
+
+def restore_root_patches() -> list[str]:
+    """根目录那几份 BSAI 文件按补丁本回写，只覆盖「明显更旧」的现网。
+
+    换电脑或上游重装后，现网会被换成 4 档量化版旧管理器（约 8 KB，没有 basalt），
+    补丁本是正本；这里用「缺能力标记」或「补丁更大」判定旧版再覆盖。
+    反过来（现网比补丁大 / 不缺标记）只告警不写盘，绝不冲掉本机更新。
+    """
+    notes = []
+    for item in root_patch_drift():
+        if item["same"]:
+            continue
+        if not item["src"].is_file():
+            notes.append(f"跳过 {item['live']}：补丁 {item['patch']} 不存在")
+            continue
+        if not item["dst"].is_file():
+            item["dst"].parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(item["src"], item["dst"])
+            notes.append(f"补齐 {item['live']}（现网原本没有）")
+            continue
+        if not item.get("stale"):
+            notes.append(f"告警 {item['live']}：现网比补丁新（{item['reason']}），未覆盖；"
+                         f"确认是本机改的就跑 bsai-patches\\apply-patches.ps1 -Update")
+            continue
+        shutil.copy2(item["src"], item["dst"])
+        notes.append(f"换回正本 {item['live']}（{item['reason']}）")
     return notes
 
 
@@ -567,6 +679,11 @@ def cmd_apply(args) -> int:
             log(f"{c['dir']}: " + "；".join(notes))
             actions.append(f"补丁 {c['dir']}: " + "，".join(notes))
 
+    # 5.5) 根目录三份 BSAI 文件（管理器 / strata_manager / basalt 代理）—— 换机与重装最容易退回旧版
+    for note in restore_root_patches():
+        log("根目录补丁: " + note)
+        actions.append("根目录补丁: " + note)
+
     # 6) 角色映射
     roles = {}
     for role in ("main", "q4s", "deepseek"):
@@ -628,6 +745,34 @@ def cmd_verify(args) -> int:
     checks.append(("q4_lite 引擎对齐 feed", bool(q4s) and ver_tuple(q4s[-1]) >= ver_tuple(want),
                    f"本地 {q4s[-1] if q4s else '-'} / feed {want}"))
 
+    # 3.5) 换卡/换机最硬的一条：本机算力必须在引擎 fatbin 的 archs 里，驱动不能低于 min_driver
+    caps_raw = nvsmi("compute_cap")
+    drv_raw = nvsmi("driver_version")
+    caps = {int(round(float(c) * 10)) for c in caps_raw if re.match(r"^\d+(\.\d+)?$", c)}
+    drv = ver_tuple(drv_raw[0]) if drv_raw else ()
+    for label, eid in (("主引擎", "strata-engine"), ("q4_lite 引擎", "strata-q4-lite")):
+        same = sorted((e for e in eng if e["id"] == eid), key=lambda e: ver_tuple(e["version"]))
+        if not same:
+            continue
+        meta = engine_meta(same[-1]["path"])
+        archs = _arch_nums(meta)
+        if not caps:
+            checks.append((f"{label} 架构覆盖", True, "本机查不到算力（无 nvidia-smi），跳过"))
+        elif not archs:
+            checks.append((f"{label} 架构覆盖", True, "引擎元数据没有 archs 字段，跳过"))
+        else:
+            lack = sorted(caps - archs)
+            checks.append((f"{label} 架构覆盖", not lack,
+                           f"本机 sm_{'/'.join(map(str, sorted(caps)))} 不在引擎 {sorted(archs)} 里，"
+                           f"换 cuda12 变体或旧版引擎" if lack
+                           else f"本机 sm_{'/'.join(map(str, sorted(caps)))} ⊂ {sorted(archs)}"))
+        min_drv = str((meta.get("min_driver") or {}).get("nvidia") or "").strip()
+        if not min_drv or not drv:
+            continue
+        checks.append((f"{label} 驱动版本", drv >= ver_tuple(min_drv),
+                       f"本机 {drv_raw[0]} / 引擎要求 ≥ {min_drv}" if drv < ver_tuple(min_drv)
+                       else f"本机 {drv_raw[0]} ≥ {min_drv}"))
+
     # 4) 主引擎与 q4_lite 必须同时在：8080/8086 各用一套
     checks.append(("主引擎文件存在", any((e["path"] / "strata.exe").is_file() for e in eng if e["id"] == "strata-engine"),
                    "engines/engine 下"))
@@ -651,6 +796,10 @@ def cmd_verify(args) -> int:
     q = pick_control(ctrls, "q4s")
     checks.append(("main/q4s 同一 control", bool(m and q) and m["dir"] == q["dir"],
                    f"{m['dir'] if m else '-'} / {q['dir'] if q else '-'}"))
+
+    # 7) 根目录三份 BSAI 文件必须与补丁本一致（换机 / 上游重装最容易退回旧版管理器）
+    for item in root_patch_drift():
+        checks.append((f"{item['live']} 与补丁一致", item["same"], item["reason"]))
 
     ok = all(c[1] for c in checks)
     for name, good, detail in checks:
