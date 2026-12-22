@@ -3459,6 +3459,233 @@ class StrataQ4Manager:
                 return exe
         return None
 
+    # ---------- 相对路径口径（2026-12-22）----------
+    # 分发包 / 仓库里不允许出现任何本机绝对路径（C:\BSAI\... 之类）：run config 与模型元数据
+    # 一律写「相对 control 目录」的值，由 serve/server.py 在 cwd="."（= control 目录）下解析。
+    # control 恒为 <插件>\<名字>（深度 1），所以这些字符串在任何机器、任何 control 版本上都一样。
+    # 上游自己的 strata-q2_0.json 就是这套写法（cwd="." / exe="..\engines\engine\...\strata.exe"）。
+    @classmethod
+    def _ctl_base(cls):
+        """相对路径的基准目录 = 将要读这份 run config 的 control 目录。"""
+        try:
+            c = cls.find_control()
+        except Exception:
+            c = None
+        return c or os.path.join(_PLUGIN_DIR, "_control_")
+
+    @classmethod
+    def _rel(cls, path):
+        """本机绝对路径 -> 相对 control 目录（server.py 的 cwd="." 基准）。"""
+        if not path or not isinstance(path, str):
+            return path
+        p = path.replace("/", "\\")
+        if p.startswith("component:") or not os.path.isabs(p):
+            return p
+        try:
+            return os.path.relpath(p, cls._ctl_base()).replace("/", "\\")
+        except ValueError:                      # 不同盘符：relpath 无法跨盘，原样返回
+            return p
+
+    @classmethod
+    def _abs(cls, path):
+        """相对 control 目录的值 -> 本机绝对路径（给本进程自己用：PATH / 读日志 / 存在性判断）。"""
+        if not path or not isinstance(path, str):
+            return path
+        p = path.replace("/", "\\")
+        if p.startswith("component:") or os.path.isabs(p):
+            return p
+        return os.path.normpath(os.path.join(cls._ctl_base(), p))
+
+    @classmethod
+    def _heal_main_pack(cls, pack_dir):
+        """模型侧元数据自愈：experts.txt 的 strata_file、compat-bf16.json 的 source 一律改相对。
+
+        上游 iq_pack / qwen4_mtp_strata_rt 是用 os.path.abspath 写进去的，换机就指空；
+        引擎读 experts.txt 时按 control 目录解析相对值（已实测），所以这里就地改成相对并校验。
+        返回改动清单（空表示本来就是相对、不用动）。
+        """
+        changed = []
+        root = os.path.join(pack_dir, "main")
+        if not os.path.isdir(root):
+            return changed
+        for tier in sorted(os.listdir(root)):
+            mp = os.path.join(root, tier)
+            if not os.path.isdir(mp):
+                continue
+            # ① mtp/rt/experts.txt 的 strata_file
+            ef = os.path.join(mp, "mtp", "rt", "experts.txt")
+            if os.path.isfile(ef):
+                try:
+                    lines = open(ef, encoding="utf-8", errors="replace").read().splitlines()
+                except OSError:
+                    lines = []
+                out, touched = [], False
+                for line in lines:
+                    parts = line.strip().split(None, 1)
+                    if len(parts) == 2 and parts[0] == "strata_file":
+                        val = parts[1].strip()
+                        cand = os.path.normpath(cls._abs(val)) if not os.path.isabs(val) else val
+                        if not os.path.isfile(cand):
+                            sib = os.path.join(pack_dir, os.path.basename(val))
+                            if os.path.isfile(sib):
+                                cand = sib
+                        if os.path.isfile(cand):
+                            new = cls._rel(cand)
+                        else:
+                            new = val
+                        if new != val:
+                            line = f"strata_file {new}"
+                            touched = True
+                            changed.append(f"{tier}/experts.txt strata_file → 相对")
+                    out.append(line)
+                if touched:
+                    try:
+                        with open(ef, "w", encoding="utf-8", newline="\n") as fh:
+                            fh.write("\n".join(out) + "\n")
+                    except OSError as e:
+                        print(f"[BSAI-LLM-Strata] experts.txt 写盘失败: {e}")
+            # ② pack/compat-bf16.json 的 source
+            cf = os.path.join(mp, "pack", "compat-bf16.json")
+            if os.path.isfile(cf):
+                try:
+                    doc = json.load(open(cf, encoding="utf-8"))
+                except (OSError, ValueError):
+                    doc = None
+                src = doc.get("source") if isinstance(doc, dict) else None
+                if isinstance(src, str) and (os.path.isabs(src) or "\\" in src or "/" in src):
+                    doc["source"] = os.path.basename(src.replace("/", "\\"))
+                    try:
+                        with open(cf, "w", encoding="utf-8") as fh:
+                            json.dump(doc, fh, ensure_ascii=False, indent=2)
+                        changed.append(f"{tier}/compat-bf16.json source → 文件名")
+                    except OSError as e:
+                        print(f"[BSAI-LLM-Strata] compat-bf16.json 写盘失败: {e}")
+            # ③ pack 的 q4s 修好标记：缺了说明下载漏文件（提示，不改）
+            if not os.path.isfile(os.path.join(mp, "pack", ".strata-q4s-pack-fixed")):
+                changed.append(f"{tier}/pack 缺 .strata-q4s-pack-fixed（可能下载不完整）")
+        if changed:
+            print("[BSAI-LLM-Strata] main 包元数据自愈: " + "；".join(changed[:5]))
+        return changed
+
+    @classmethod
+    def _free_vram_mib(cls):
+        """本机单卡最大空闲显存（MiB）；取不到就返回 0（按保守档处理）。"""
+        try:
+            out = subprocess.run(["nvidia-smi", "--query-gpu=memory.total,memory.used",
+                                  "--format=csv,noheader,nounits"],
+                                 capture_output=True, text=True, timeout=20).stdout
+        except Exception:
+            return 0
+        best = 0
+        for line in (out or "").splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+                best = max(best, int(parts[0]) - int(parts[1]))
+        return best
+
+    @classmethod
+    def _main_route_config(cls, pack_dir, tier, ctx, gpu=0, use_mtp=True, use_loop=False,
+                           ple_path=None):
+        """0.1.81+ 的主引擎形态（--serve --pack …）配置：pack/main/<tier>/ 就绪时返回它，否则 None。
+
+        新机器从仓库拉下来时磁盘上没有 run config（它在 .gitignore 里），只能由这里现场生成：
+        以前 build_config 只会拼 q4-lite 的 --model 形态，而 0.1.81+ 的引擎包里已经没有
+        strata-q4-lite.exe，于是 8086 直接起不来。这里按显存自动选 PLE 档与上下文，
+        并把所有路径写成相对 control 目录（分发到任何机器都不用改）。
+        """
+        mp = os.path.join(pack_dir, "main", str(tier).lower())
+        if not os.path.isdir(mp):
+            return None
+        try:
+            ggufs = [n for n in os.listdir(mp) if n.lower().endswith(".gguf")]
+        except OSError:
+            return None
+        if not ggufs or not os.path.isfile(os.path.join(mp, "pack", "index.txt")):
+            return None
+        prof = os.path.join(mp, "profile.bin")
+        if not os.path.isfile(prof):
+            return None
+        tokenizer = os.path.join(mp, "pack", "tokenizer")
+        if not os.path.isfile(os.path.join(tokenizer, "tokenizer.json")):
+            return None
+        engine = cls._newest_q4_engine()          # 0.1.81+ 只有 strata.exe，没有 strata-q4-lite.exe
+        if not engine:
+            return None
+        gguf = os.path.join(mp, sorted(ggufs)[0])
+
+        # PLE 与上下文按显存自适应：24 GB 卡上 Q8_0(20 GB) 会把 32K 上下文的 KV 挤爆
+        free = cls._free_vram_mib()
+        ple = ple_path if (ple_path and os.path.isfile(ple_path)) else None
+        if not ple:
+            for cand in ("Qwen4-35B-A3B-PLE-Q8_0.gguf", "Qwen4-35B-A3B-PLE-Q4.gguf"):
+                if free and free < 22000 and "Q8_0" in cand:
+                    continue
+                p = os.path.join(pack_dir, cand)
+                if os.path.isfile(p):
+                    ple = p
+                    break
+        if not ple:
+            try:
+                for n in sorted(os.listdir(pack_dir)):
+                    if n.lower().startswith("qwen4-35b-a3b-ple") and n.lower().endswith(".gguf"):
+                        ple = os.path.join(pack_dir, n)
+                        break
+            except OSError:
+                pass
+        if not ple or not os.path.isfile(ple):
+            return None
+
+        big = (not free) or free >= 22000
+        want_ctx = int(ctx) if ctx else (32768 if big else 16384)
+        if not big:
+            want_ctx = min(want_ctx, 16384)
+
+        args = ["--pack", cls._rel(os.path.join(mp, "pack")),
+                "--native", cls._rel(gguf),
+                "--native-dense-gguf", cls._rel(gguf),
+                "--ple-gguf", cls._rel(ple),
+                "--expert-profile", cls._rel(prof),
+                "--ple-io", "direct",
+                "--expert-cache", "auto",
+                "--kv-grow",
+                "--prefill", str(4096 if big else 2048),
+                "--kv", "int8",
+                "--max-context", str(int(want_ctx))]
+        vis = os.path.join(mp, "vision")
+        ve = os.path.join(os.path.dirname(engine), "strata-vision.exe")
+        mm = None
+        if os.path.isdir(vis):
+            try:
+                mm = next((os.path.join(vis, n) for n in sorted(os.listdir(vis))
+                           if n.lower().endswith(".gguf")), None)
+            except OSError:
+                mm = None
+        cfg = {
+            "exe": cls._rel(engine),
+            "args": args,
+            "cwd": ".",
+            "tokenizer": cls._rel(tokenizer),
+            "model_name": f"qwen4-35b-a3b-{str(tier).lower()}",
+            "log": cls._rel(os.path.join(_PLUGIN_DIR, "strata-q4-engine.log")),
+            "lib_dirs": [cls._rel(d) for d in cls._lib_dirs(cls.find_control(), engine)],
+            "port": QWEN4S_PORT,
+            "backend": "cuda",
+            "fit_max_tokens": True,
+            "env": {"STRATA_PREFILL_CPU_SHARE": "auto"},
+        }
+        if use_mtp and os.path.isdir(os.path.join(mp, "mtp", "rt")):
+            args += ["--spec", "2"]
+            cfg["qwen4_mtp"] = cls._rel(os.path.join(mp, "mtp", "rt"))
+            cfg["qwen4_mtp_mode"] = "auto"
+        if mm and os.path.isfile(ve):
+            args += ["--vision"]
+            cfg["vision"] = {"exe": cls._rel(ve), "mmproj": cls._rel(mm),
+                             "model": cls._rel(gguf), "gpu": bool(big), "max_tokens": 1024}
+            if not big:                            # 小显存卡把视觉塔放 CPU，别抢 KV
+                cfg["vision"]["gpu"] = False
+        cfg["args"] = args
+        return cfg
+
     @classmethod
     def _remap_to_models(cls, path):
         """把别的机器上的绝对路径按本机重接：先按 models_dir 的 LLM\\ 段，再按插件内的 engines\\ 段。"""
@@ -3492,58 +3719,105 @@ class StrataQ4Manager:
 
     @classmethod
     def _heal_main_route_cfg(cls, cfg, cfg_path=None):
-        """run config 里写死的是某台机器的绝对路径（本机是 C:\\BSAI\\…）：
+        """把 run config 里的路径统一成「相对 control 目录」，并校验它在本机是否真的指得到文件。
 
-        换盘符 / 换目录 / 换电脑后 exe 与 --pack 全指空 → _reuse_main_cfg 判定「不是主引擎形态」
-        → 退回 q4-lite 形态，而 0.1.81+ 根本没有 strata-q4-lite.exe，q4s 档直接起不来。
-        这里按「插件内最新 q4_lite 引擎 + 本机 models_dir」就地修好并写回盘（留 .bak_before_heal）。
+        2026-12-22 起分发出去的包不带任何绝对路径：老配置里写死的 C:\\BSAI\\… / E:\\… 在这里
+        一次性改写成相对值（cwd="."、exe=..\\engines\\…、--pack ..\\..\\..\\models\\…），与上游
+        strata-q2_0.json 同款口径。相对值只做存在性校验：缺哪个文件就按名字点名，不再静默退回
+        q4-lite 形态（0.1.81+ 没有 strata-q4-lite.exe，一退回档位就直接起不来）。
+        写盘只在真的改了时发生，并留 .bak_before_heal。
         """
-        changed = []
+        changed, missing = [], []
+
+        def fix(v, kind="file", label="path"):
+            """把值改成本机相对路径：老绝对路径先按 models_dir/插件重接，再转相对；仍缺就点名。"""
+            if not v or not isinstance(v, str) or v.startswith("component:"):
+                return v
+            rel = cls._rel(v)
+            a = cls._abs(rel)
+            ok = os.path.isdir(a) if kind == "dir" else os.path.isfile(a)
+            if not ok and os.path.isabs(a):
+                r2 = cls._remap_to_models(a)
+                if r2 != a:
+                    rel2 = cls._rel(r2)
+                    a2 = cls._abs(rel2)
+                    if (os.path.isdir(a2) if kind == "dir" else os.path.isfile(a2)):
+                        return rel2
+            if not ok:
+                missing.append(f"{label}={os.path.basename(a) or a}")
+            return rel
+
         exe = str(cfg.get("exe") or "")
-        if exe and not exe.startswith("component:") and not os.path.isfile(exe):
-            new = cls._newest_q4_engine()
+        if exe and not exe.startswith("component:") and not os.path.isfile(cls._abs(exe)):
+            new = cls._newest_q4_engine()          # 引擎版本目录跟着插件里的实际版本走
             if new:
-                cfg["exe"] = new
-                cfg["cwd"] = os.path.dirname(new)
-                dirs = [os.path.dirname(new)]
-                for rel in ("cuda/bin", "cuda/x64", "lib", "runtime"):
-                    p = os.path.join(os.path.dirname(new), rel)
-                    if os.path.isdir(p):
-                        dirs.append(p)
-                cfg["lib_dirs"] = dirs
-                changed.append(f"exe → {os.path.basename(os.path.dirname(new))}\\strata.exe")
-        for key in ("tokenizer", "qwen4_mtp", "log"):
+                cfg["exe"] = cls._rel(new)
+                changed.append(f"exe → {os.path.basename(os.path.dirname(new))}/strata.exe")
+            else:
+                missing.append("exe=引擎")
+        elif exe:
+            rel = cls._rel(exe)
+            if rel != exe:
+                cfg["exe"] = rel
+                changed.append("exe 改相对")
+
+        if str(cfg.get("cwd") or "") != ".":       # 引擎的 cwd 固定在 control 目录，相对值才有基准
+            cfg["cwd"] = "."
+            changed.append('cwd = "."')
+
+        for key, kind in (("tokenizer", "dir"), ("qwen4_mtp", "dir"), ("qwen4_loop", "file")):
             v = cfg.get(key)
-            nv = cls._heal_log_path(v) if key == "log" else cls._remap_to_models(v)
+            if v is None:
+                continue
+            nv = fix(v, kind, key)
             if nv != v:
                 cfg[key] = nv
-                changed.append(f"{key} 重接")
+                changed.append(f"{key} 改相对")
+
+        want_log = cls._rel(os.path.join(_PLUGIN_DIR, "strata-q4-engine.log"))
+        if str(cfg.get("log") or "") != want_log:  # 日志固定落在插件根，跟着包走
+            cfg["log"] = want_log
+            changed.append("log 改相对")
+
         args = [str(a) for a in (cfg.get("args") or [])]
-        path_flags = ("--pack", "--native", "--native-dense-gguf", "--ple-gguf",
-                      "--expert-profile", "--model", "--ple")
+        flag_kind = {"--pack": "dir", "--native": "file", "--native-dense-gguf": "file",
+                     "--ple-gguf": "file", "--expert-profile": "file", "--model": "file",
+                     "--ple": "file"}
         for i, a in enumerate(args):
-            if i and args[i - 1] in path_flags:
-                nv = cls._remap_to_models(a)
+            if i and args[i - 1] in flag_kind:
+                nv = fix(a, flag_kind[args[i - 1]], args[i - 1].lstrip("-"))
                 if nv != a:
                     args[i] = nv
-                    changed.append(f"{os.path.basename(a)} 重接")
-        if changed:
-            cfg["args"] = args
+                    changed.append(f"{args[i - 1]} 改相对")
+        cfg["args"] = args
+
+        # 引擎 cwd 不再是引擎目录后，DLL 必须靠 lib_dirs 找到：把引擎目录补进去
+        edir = os.path.dirname(cls._abs(str(cfg.get("exe") or "")))
+        dirs = [str(d) for d in (cfg.get("lib_dirs") or [])]
+        dirs = [fix(d, "dir", "lib_dirs") for d in dirs]
+        if edir and os.path.isdir(edir):
+            known = {os.path.normcase(os.path.normpath(cls._abs(d))) for d in dirs}
+            if os.path.normcase(os.path.normpath(edir)) not in known:
+                dirs.insert(0, cls._rel(edir))
+                changed.append("lib_dirs += 引擎目录")
+        if dirs != [str(d) for d in (cfg.get("lib_dirs") or [])]:
+            cfg["lib_dirs"] = dirs
+            changed.append("lib_dirs 改相对")
+
         vis = cfg.get("vision")
         if isinstance(vis, dict):
             for k in ("exe", "mmproj", "model"):
                 v = vis.get(k)
-                nv = cls._remap_to_models(v)
+                nv = fix(v, "file", f"vision.{k}")
                 if nv != v:
                     vis[k] = nv
-                    changed.append(f"vision.{k} 重接")
+                    changed.append(f"vision.{k} 改相对")
             # 视觉塔必须跟主 exe 同一版本目录，否则 0.1.84 的 vision 配 0.1.89 的引擎会握手失败
-            exe_dir = os.path.dirname(str(cfg.get("exe") or ""))
             v = str(vis.get("exe") or "")
-            if exe_dir and v and os.path.dirname(v) != exe_dir:
-                cand = os.path.join(exe_dir, os.path.basename(v))
+            if edir and v and os.path.dirname(cls._abs(v)) != edir:
+                cand = os.path.join(edir, os.path.basename(v))
                 if os.path.isfile(cand):
-                    vis["exe"] = cand
+                    vis["exe"] = cls._rel(cand)
                     changed.append("vision.exe 跟随主 exe")
         if changed and cfg_path:
             try:
@@ -3553,14 +3827,24 @@ class StrataQ4Manager:
                 with open(cfg_path, "w", encoding="utf-8") as fh:
                     json.dump(cfg, fh, ensure_ascii=False, indent=2)
             except OSError as e:
-                print(f"[BSAI-LLM-Strata] run config 自愈写盘失败（本次按内存里修好的用）: {e}")
+                print(f"[BSAI-LLM-Strata] run config 写盘失败（本次按内存里改好的用）: {e}")
         if changed:
-            print("[BSAI-LLM-Strata] q4 主引擎 run config 跨机自愈: " + "；".join(changed[:6]))
+            print("[BSAI-LLM-Strata] q4 主引擎 run config 改相对: " + "；".join(changed[:6]))
+        if missing:
+            print("[BSAI-LLM-Strata] run config 指向的文件在本机缺失: " + "；".join(missing[:8]))
         return cfg
 
     @classmethod
     def build_config(cls, pack_dir, tier, ple_path, ctx, use_mtp=True, use_loop=False, gpu=0):
-        """按 Strata 的 run config 规范拼一份（serve/server.py --config 读它）。"""
+        """按 Strata 的 run config 规范拼一份（serve/server.py --config 读它）。
+
+        先试主引擎形态（pack/main/<tier>/ 已转换好时）：0.1.81+ 的引擎包里没有
+        strata-q4-lite.exe，只有主形态能起来；主形态没就绪才退回 q4-lite 的 --model 形态。
+        """
+        main_cfg = cls._main_route_config(pack_dir, tier, ctx, gpu, use_mtp, use_loop,
+                                          ple_path=ple_path)
+        if main_cfg:
+            return main_cfg, None
         info = cls.pack_info(pack_dir)
         control = cls.find_control()
         engine = cls.find_engine(control)
@@ -3569,8 +3853,8 @@ class StrataQ4Manager:
         tokenizer = info.get("tokenizer") or cls.find_tokenizer_fallback()
         if not tokenizer:
             return None, "no tokenizer/ in the pack directory (Qwen4 needs tokenizer.json and its 3 companion files)"
-        args = ["--model", info["tiers"][tier],
-                "--ple-gguf", ple_path,
+        args = ["--model", cls._rel(info["tiers"][tier]),
+                "--ple-gguf", cls._rel(ple_path),
                 "--max-ctx", str(int(ctx)),
                 "--device", str(int(gpu))]
         if info.get("vision"):
@@ -3578,24 +3862,25 @@ class StrataQ4Manager:
             # request (GEN) while no other request is running"）：不指定时引擎按显存开 16 个 slot，
             # 发图必被拒；给 1 个 slot 才能读图（顺带把 KV 显存压下来留给 MTP）
             par = os.environ.get("BSAI_QWEN4S_PARALLEL")
-            args += ["--vision", info["vision"], "--parallel", str(int(par) if par else 1)]
+            args += ["--vision", cls._rel(info["vision"]), "--parallel", str(int(par) if par else 1)]
+        # 全部写相对 control 目录的值（cwd="."）：分发包换任何机器、任何盘符都不用改一个字节。
         cfg = {
-            "exe": engine,
+            "exe": cls._rel(engine),
             "args": args,
-            "cwd": os.path.dirname(engine),
-            "tokenizer": tokenizer,
+            "cwd": ".",
+            "tokenizer": cls._rel(tokenizer),
             "model_name": f"qwen4-35b-a3b-{tier.lower()}",
-            "log": os.path.join(_PLUGIN_DIR, "strata-q4-engine.log").replace("\\", "/"),
-            "lib_dirs": cls._lib_dirs(control, engine),
+            "log": cls._rel(os.path.join(_PLUGIN_DIR, "strata-q4-engine.log")),
+            "lib_dirs": [cls._rel(d) for d in cls._lib_dirs(control, engine)],
             "port": QWEN4S_PORT,
             "backend": "cuda",
             "fit_max_tokens": True,
         }
         if use_mtp and info.get("mtp"):
-            cfg["qwen4_mtp"] = info["mtp"]
+            cfg["qwen4_mtp"] = cls._rel(info["mtp"])
             cfg["qwen4_mtp_mode"] = "auto"
         if use_loop and info.get("loop"):
-            cfg["qwen4_loop"] = info["loop"]
+            cfg["qwen4_loop"] = cls._rel(info["loop"])
         return cfg, None
 
     # ---------- 主引擎路线（Strata 0.2.32+）----------
@@ -3618,7 +3903,7 @@ class StrataQ4Manager:
         exe = str(cfg.get("exe") or "")
         if not exe:
             return None
-        if not exe.startswith("component:") and not os.path.isfile(exe):
+        if not exe.startswith("component:") and not os.path.isfile(cls._abs(exe)):
             return None                       # component:<id> 由 Control 自己解析，别的必须是真实路径
         if str(cfg.get("model_name") or "") != f"qwen4-35b-a3b-{str(tier).lower()}":
             return None                       # 换了档位：主引擎形态得重做
@@ -3631,7 +3916,7 @@ class StrataQ4Manager:
                     break
             else:
                 cfg["args"] = args + ["--max-context", str(int(want_ctx))]
-        print(f"[BSAI-LLM-Strata] 沿用主引擎路线 run config: {os.path.dirname(exe)}")
+        print(f"[BSAI-LLM-Strata] 沿用主引擎路线 run config: {os.path.dirname(cls._abs(exe))}")
         return cfg
 
     # ---------- ensure running ----------
@@ -3645,6 +3930,11 @@ class StrataQ4Manager:
         want_ctx = max(2048, min(want_ctx, QWEN4S_MAX_CTX))
 
         pack = cls.resolve_pack(model_label)
+        if pack:                                  # 模型侧元数据先归一到相对，免得带着别机的绝对路径起引擎
+            try:
+                cls._heal_main_pack(pack)
+            except Exception as e:                # 自愈失败不该拦住启动
+                print(f"[BSAI-LLM-Strata] main 包元数据自愈跳过: {type(e).__name__}: {e}")
         info = cls.pack_info(pack)
         chosen = cls.pick_tier(info, tier)
         ple_key, ple_path = cls.pick_ple(info, ple)
@@ -3713,7 +4003,8 @@ class StrataQ4Manager:
                 py = sys.executable
             server_py = os.path.join(control, "serve", "server.py")
             env = os.environ.copy()
-            path_parts = list(cfg.get("lib_dirs") or []) + [env.get("PATH", "")]
+            # run config 里是相对 control 目录的 lib_dirs：PATH 必须用本机绝对路径
+            path_parts = [cls._abs(p) for p in (cfg.get("lib_dirs") or [])] + [env.get("PATH", "")]
             env["PATH"] = os.pathsep.join([p for p in path_parts if p])
             env.setdefault("STRATA_ARENA_PIN_GIB", "auto")
             env.setdefault("STRATA_PIN_BY_NEED", "1")
@@ -3744,7 +4035,7 @@ class StrataQ4Manager:
                     return True, f"started_and_ready @{QWEN4S_PORT}"
                 if cls._proc.poll() is not None:
                     tail = []
-                    for lp in (log_path, cfg.get("log")):
+                    for lp in (log_path, cls._abs(cfg.get("log"))):
                         try:
                             tail += open(lp, encoding="utf-8", errors="replace").read().splitlines()[-12:]
                         except Exception:

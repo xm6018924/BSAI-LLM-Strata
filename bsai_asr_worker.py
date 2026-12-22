@@ -24,10 +24,14 @@ import time
 import wave
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_CACHE = r"G:\BSAI\ModelCache\modelscope"
+# 2026-12-22：默认值不再写死本机盘符，换了电脑也指得到（可被环境变量覆盖）
+DEFAULT_CACHE = os.environ.get(
+    "BSAI_MODELSCOPE_CACHE",
+    os.path.normpath(os.path.join(HERE, "_cache", "modelscope")),
+)
 WHISPER_DIR = os.environ.get(
     "BSAI_WHISPER_DIR",
-    r"C:\BSAI\ComfyUI-BSAI_pro_v44\ComfyUI\models\whisper",
+    os.path.normpath(os.path.join(HERE, "..", "..", "models", "whisper")),
 )
 
 

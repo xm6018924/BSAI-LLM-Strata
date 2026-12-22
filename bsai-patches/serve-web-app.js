@@ -2097,7 +2097,10 @@ async function initBottomModelSwitcher() {
           const relPath = firstFile.webkitRelativePath;
           const folderName = relPath.split("/")[0];
           if (folderName) {
-            document.getElementById("work-dir").value = "C:\\BSAI\\BSAI-Workspace\\" + folderName;
+            // 2026-12-22：工作区根不再写死本机盘符；管理器可注入 window.BSAI_WORKSPACE_ROOT，
+            // 没注入时只填文件夹名（输入框可手改）
+            const _wsRoot = (window.BSAI_WORKSPACE_ROOT || "").replace(/[\\/]+$/, "");
+            document.getElementById("work-dir").value = (_wsRoot ? _wsRoot + "\\" : "") + folderName;
           }
         }
       });

@@ -216,7 +216,12 @@ def _ensure_basalt_ffmpeg_dlls():
 # ---------------------------------------------------------------- local ASR
 # 音频没有"原生"多模态通道：Basalt 各档的 input 只有 text/image/video，
 # 所以工作台把音频先本地转写成文字，再交给模型做理解/推理。
-ASR_MODELSCOPE_CACHE = os.environ.get("BSAI_MODELSCOPE_CACHE", r"G:\BSAI\ModelCache\modelscope")
+ASR_MODELSCOPE_CACHE = os.environ.get(
+    "BSAI_MODELSCOPE_CACHE",
+    # 2026-12-22：不再写死本机盘符。默认落在插件内 _cache/modelscope
+    # （本机可放一个指向大容量盘的目录联接，分发到别的电脑则各自下载）。
+    os.path.normpath(str(INSTALL_DIR / ".." / "_cache" / "modelscope")),
+)
 ASR_MAX_BYTES = 300 * 1024 * 1024
 _asr_model = None
 _asr_lock = threading.Lock()

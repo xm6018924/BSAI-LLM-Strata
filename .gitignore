@@ -42,3 +42,8 @@ dist/
 
 # upstream feed cache
 tools/.cache/
+
+# ASR / modelscope 缓存（本机可放目录联接到大容量盘，内容不入库）
+_cache/
+# GGUF 元数据原地改写的原始字节备份
+_logs/*.bin
