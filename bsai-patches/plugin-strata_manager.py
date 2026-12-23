@@ -198,6 +198,83 @@ def _bsai_engine_dir(base):
     return base
 
 
+# ---------------------------------------------------------------------------
+# serve/web 静态白名单自愈（工作台 logo / favicon 一直 404 的根因）
+# ---------------------------------------------------------------------------
+# 上游 control 的 /web/ 静态路由只放行 .css/.js/.svg：
+#     if path.startswith("/web/"):
+#         types = {".css": ..., ".js": ..., ".svg": "image/svg+xml"}
+# 而工作台 index.html 引用的是 web/bsai-logo.png（favicon 也是它），于是图片一律
+# 404，浏览器只剩 alt 文字 —— 看起来就是"BSAI 的 logo 不显示"。
+# 这里给每个 control 打一个幂等标记补丁，只往 types 字典补 .png/.jpg/.jpeg/.woff2，
+# 别的一行不动（server.py 是上游代码，整文件覆盖会把新版 control 冻结成旧代码）。
+_WEB_TYPES_MARKER = "# BSAI: web asset types (logo/favicon)"
+_WEB_TYPES_RE = re.compile(r'^([ \t]*)types[ \t]*=[ \t]*\{([^{}]*)\}', re.M)
+_WEB_SECTION = 'path.startswith("/web/")'
+
+
+def _heal_serve_web_types(verbose=True):
+    r"""给 <插件>\Strata*\serve\server.py 的 /web/ 白名单补图片类型（幂等）。
+
+    返回本次实际改写的 control 目录名列表。只碰紧跟 /web/ 分支的那个 types 字典。
+    """
+    changed = []
+    try:
+        names = sorted(os.listdir(_PLUGIN_DIR))
+    except OSError:
+        return changed
+    for name in names:
+        if not name.startswith("Strata") or name.endswith("_backup"):
+            continue
+        server_py = os.path.join(_PLUGIN_DIR, name, "serve", "server.py")
+        if not os.path.isfile(server_py):
+            continue
+        try:
+            with open(server_py, "r", encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        except OSError:
+            continue
+        pos = text.find(_WEB_SECTION)
+        if pos < 0:
+            continue
+        m = _WEB_TYPES_RE.search(text, pos)
+        if not m or m.start() - pos > 400:      # 只认紧跟 /web/ 分支的那个字典
+            continue
+        body = m.group(2)
+        if '".css"' not in body or '".svg"' not in body:
+            continue
+        if _WEB_TYPES_MARKER in text or '".png"' in body:
+            continue                            # 已打补丁，或本来就放行 png
+        ind = m.group(1)
+        pad = " " * (len(ind) + len("types = {"))
+        head = (ind + 'types = {".css": "text/css; charset=utf-8", '
+                     '".js": "text/javascript; charset=utf-8",')
+        mid = pad + '".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg",'
+        tail = pad + '".jpeg": "image/jpeg", ".woff2": "font/woff2"}   ' + _WEB_TYPES_MARKER
+        new = head + "\n" + mid + "\n" + tail
+        try:
+            bak = server_py + ".bak_before_web_types"
+            if not os.path.exists(bak):
+                with open(bak, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+            with open(server_py, "w", encoding="utf-8") as fh:
+                fh.write(text[:m.start()] + new + text[m.end():])
+        except OSError:
+            continue
+        changed.append(name)
+    if changed and verbose:
+        print("[BSAI-LLM-Strata] serve/web 白名单自愈: 已给 " + ", ".join(changed)
+              + " 的 /web/ 补上 png/jpg/jpeg/woff2（重启该档 control 后生效）")
+    return changed
+
+
+# 插件加载即执行：pull 到新代码 + 重启 ComfyUI 就把 logo 修好，不需要额外命令。
+try:
+    _heal_serve_web_types()
+except Exception as _e:                          # 自愈失败不影响插件其余功能
+    print(f"[BSAI-LLM-Strata] serve/web 白名单自愈跳过: {type(_e).__name__}: {_e}")
+
+
 class StrataManager:
     """Lightweight manager: probe health, optionally spawn Strata if a
     run-<quant>.bat script is found. We do NOT auto-spawn by default because
