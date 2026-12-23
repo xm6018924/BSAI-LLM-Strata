@@ -1,48 +1,53 @@
 {
   "schema": 1,
-  "checked_at": "2026-12-22 11:35:28",
+  "checked_at": "2026-12-23 13:33:13",
   "feed": {
-    "app": "0.2.37",
-    "control": "0.1.89",
-    "engine": "0.1.84",
+    "app": "0.2.40",
+    "control": "0.1.92",
+    "engine": "0.1.91",
     "shapes": {
+      "dsv41": "0.1.91",
+      "glimmer": "0.1.91",
       "hy4": "0.1.83",
       "inkling2": "0.1.83",
       "ling32": "0.1.83",
-      "nemochonk": "0.1.88",
+      "nemochonk": "0.1.91",
       "q4_lite": "0.1.89"
     },
     "dsv41": "0.1.59"
   },
   "roles": {
     "main": {
-      "control_dir": "Strata-0.1.89",
-      "control": "0.1.89",
-      "deepseek_supported": false
+      "control_dir": "Strata-0.1.92",
+      "control": "0.1.92",
+      "deepseek_supported": true
     },
     "q4s": {
-      "control_dir": "Strata-0.1.89",
-      "control": "0.1.89",
-      "deepseek_supported": false
+      "control_dir": "Strata-0.1.92",
+      "control": "0.1.92",
+      "deepseek_supported": true
     },
     "deepseek": {
-      "control_dir": "Strata",
-      "control": "0.2.9",
+      "control_dir": "Strata-0.1.92",
+      "control": "0.1.92",
       "deepseek_supported": true
     }
   },
   "actions": [
-    "主档引擎绑定: strata-iq2_xs.json → ..\\engines\\engine\\0.1.84-windows-x86_64-cuda-cuda13\\strata.exe",
-    "主档引擎绑定: strata-iq3_s.json → ..\\engines\\engine\\0.1.84-windows-x86_64-cuda-cuda13\\strata.exe",
-    "主档引擎绑定: strata-iq3_xxs.json → ..\\engines\\engine\\0.1.84-windows-x86_64-cuda-cuda13\\strata.exe",
-    "dsv41 0.1.59 → Strata\\engine-dsv41\\0.1.59-windows-x86_64-cuda-cuda13",
-    "补丁 Strata: server.py 视觉上报: 已打过",
-    "补丁 Strata-0.1.82: server.py 视觉上报: 已打过",
-    "补丁 Strata-0.1.83: server.py 视觉上报: 已打过",
-    "补丁 Strata-0.1.84: server.py 视觉上报: 已打过",
-    "补丁 Strata-0.1.85: server.py 视觉上报: 已打过",
-    "补丁 Strata-0.1.87: server.py 视觉上报: 已打过",
-    "补丁 Strata-0.1.89: server.py 视觉上报: 已打过"
+    "control 0.1.92 → Strata-0.1.92",
+    "主引擎 0.1.91 → engines\\engine\\0.1.91-windows-x86_64-cuda-cuda13",
+    "主档引擎绑定: strata-iq2_xs.json → ..\\engines\\engine\\0.1.91-windows-x86_64-cuda-cuda13\\strata.exe",
+    "主档引擎绑定: strata-iq3_s.json → ..\\engines\\engine\\0.1.91-windows-x86_64-cuda-cuda13\\strata.exe",
+    "主档引擎绑定: strata-iq3_xxs.json → ..\\engines\\engine\\0.1.91-windows-x86_64-cuda-cuda13\\strata.exe",
+    "主档引擎绑定: strata-q2_0.json → ..\\engines\\engine\\0.1.91-windows-x86_64-cuda-cuda13\\strata.exe",
+    "补丁 Strata: serve-web-app.js→serve\\web\\app.js，server.py 视觉上报: 已打过",
+    "补丁 Strata-0.1.82: serve-web-app.js→serve\\web\\app.js，server.py 视觉上报: 已打过",
+    "补丁 Strata-0.1.83: serve-web-app.js→serve\\web\\app.js，server.py 视觉上报: 已打过",
+    "补丁 Strata-0.1.84: serve-web-app.js→serve\\web\\app.js，server.py 视觉上报: 已打过",
+    "补丁 Strata-0.1.85: serve-web-app.js→serve\\web\\app.js，server.py 视觉上报: 已打过",
+    "补丁 Strata-0.1.87: serve-web-app.js→serve\\web\\app.js，server.py 视觉上报: 已打过",
+    "补丁 Strata-0.1.89: serve-web-app.js→serve\\web\\app.js，server.py 视觉上报: 已打过",
+    "补丁 Strata-0.1.92: serve-web-app.js→serve\\web\\app.js，serve-web-index.html→serve\\web\\index.html，serve-web-bsai-logo.png→serve\\web\\bsai-logo.png，webfiles.py（共享皮肤），server.py 视觉上报: 已打 3 处"
   ],
   "controls": [
     {
@@ -86,10 +91,16 @@
       "version": "0.1.89",
       "kind": "bundle",
       "deepseek": false
+    },
+    {
+      "dir": "Strata-0.1.92",
+      "version": "0.1.92",
+      "kind": "bundle",
+      "deepseek": true
     }
   ],
   "verify": {
-    "at": "2026-12-22 12:10:09",
+    "at": "2026-12-23 13:33:39",
     "ok": true,
     "checks": [
       {
@@ -163,24 +174,34 @@
         "detail": "已打"
       },
       {
+        "name": "Strata-0.1.92 工作台 app.js",
+        "ok": true,
+        "detail": "与 bsai-patches 一致"
+      },
+      {
+        "name": "Strata-0.1.92 视觉上报补丁",
+        "ok": true,
+        "detail": "已打"
+      },
+      {
         "name": "角色 main 有可用 control",
         "ok": true,
-        "detail": "Strata-0.1.89 (0.1.89)"
+        "detail": "Strata-0.1.92 (0.1.92)"
       },
       {
         "name": "角色 q4s 有可用 control",
         "ok": true,
-        "detail": "Strata-0.1.89 (0.1.89)"
+        "detail": "Strata-0.1.92 (0.1.92)"
       },
       {
         "name": "角色 deepseek 有可用 control",
         "ok": true,
-        "detail": "Strata (0.2.9)"
+        "detail": "Strata-0.1.92 (0.1.92)"
       },
       {
         "name": "主引擎对齐 feed",
         "ok": true,
-        "detail": "本地 0.1.84 / feed 0.1.84"
+        "detail": "本地 0.1.91 / feed 0.1.91"
       },
       {
         "name": "q4_lite 引擎对齐 feed",
@@ -220,7 +241,7 @@
       {
         "name": "main/q4s 同一 control",
         "ok": true,
-        "detail": "Strata-0.1.89 / Strata-0.1.89"
+        "detail": "Strata-0.1.92 / Strata-0.1.92"
       },
       {
         "name": "Strata/bsai_model_manager.py 与补丁一致",
