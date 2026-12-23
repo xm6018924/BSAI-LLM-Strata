@@ -1,5 +1,5 @@
 {
-  "exe": ".\\engine-dsv41\\0.1.56-windows-x86_64-cuda-cuda13\\strata-dsv41.exe",
+  "exe": ".\\engine-dsv41\\0.1.59-windows-x86_64-cuda-cuda13\\strata-dsv41.exe",
   "args": [
     "--pack",
     "..\\..\\..\\models\\LLM\\Qwen3.8-Flash-Next\\Strata-data\\packs\\deepseek-v4.1-flash-1214-ist-das-2.00bpw",
@@ -29,7 +29,7 @@
   "reasoning_budget_tokens": 8192,
   "log": ".\\strata-deepseek-v4.1-flash-1214-exp4-ist-das-2.00bpw.log",
   "lib_dirs": [
-    "engine-dsv41\\0.1.56-windows-x86_64-cuda-cuda13"
+    "engine-dsv41\\0.1.59-windows-x86_64-cuda-cuda13"
   ],
   "port": 8083,
   "engine_ready_s": 3600,
