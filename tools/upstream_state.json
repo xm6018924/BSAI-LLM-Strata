@@ -100,7 +100,7 @@
     }
   ],
   "verify": {
-    "at": "2026-12-23 14:06:05",
+    "at": "2026-12-23 14:38:56",
     "ok": true,
     "checks": [
       {
@@ -109,19 +109,9 @@
         "detail": "与 bsai-patches 一致"
       },
       {
-        "name": "Strata 视觉上报补丁",
-        "ok": true,
-        "detail": "已打"
-      },
-      {
         "name": "Strata-0.1.89 工作台 app.js",
         "ok": true,
         "detail": "与 bsai-patches 一致"
-      },
-      {
-        "name": "Strata-0.1.89 视觉上报补丁",
-        "ok": true,
-        "detail": "已打"
       },
       {
         "name": "Strata-0.1.92 工作台 app.js",

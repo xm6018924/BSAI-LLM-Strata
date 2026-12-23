@@ -257,6 +257,32 @@ def controls() -> list[dict]:
     return out
 
 
+def empty_control_shells() -> list[Path]:
+    """像 Strata-0.1.92 这样的空壳目录：名字是 control，里面却没有 serve/server.py。
+
+    下载中断、手工清理、搬盘只搬了顶层目录都会留下它。`controls()` 看不见这些目录，
+    但 upstream_state.json 的角色映射可能正指着它 —— 那就是"运行期回落到老源码、
+    视觉补丁只命中 4/8"的真正来源。这里把它们报出来，交给 prune 收拾。
+    """
+    out = []
+    for d in sorted(ROOT.iterdir()):
+        if not d.is_dir() or not d.name.lower().startswith("strata-"):
+            continue
+        # 只认 Strata-<版本号>，否则会把 Strata-data（模型/数据目录）当成空壳删掉
+        if not re.search(r"Strata-\d+\.\d+", d.name):
+            continue
+        if "backup" in d.name.lower() or (d / "serve" / "server.py").is_file():
+            continue
+        try:
+            entries = sum(1 for _ in d.rglob("*"))
+        except OSError:
+            entries = 0
+        # 只认定"几乎没有内容"的空壳，避免误报搬盘搬了一半的真实 control
+        if entries <= 6:
+            out.append(d)
+    return out
+
+
 def engine_inventory() -> list[dict]:
     """engines/ 与各 control 的 engine-dsv41/ 下的 engine-component.json。
 
@@ -352,7 +378,7 @@ def feed_versions(feed: dict) -> dict:
 
 
 # ---------------------------------------------------------------------------------------------- 补丁
-def native_patch(server_py: Path) -> tuple[bool, str]:
+def native_patch(server_py: Path, in_use: bool = True) -> tuple[bool, str]:
     """给 serve/server.py 打幂等补丁：按 run config 的 --vision 置 svc.native_vision。
 
     0.1.82 起能力判断收口到 has_vision()；更早版本各处直写 self.vision is not None。
@@ -411,7 +437,12 @@ def native_patch(server_py: Path) -> tuple[bool, str]:
             text = text.replace(old, new, 1)
             hit += 1
     if hit < len(edits):
-        return False, f"锚点只命中 {hit}/{len(edits)} 处（上游版式变了，需人工确认）"
+        if not in_use:
+            return False, f"版式较老（锚点 {hit}/{len(edits)}），非在用 control，跳过"
+        miss = [old.splitlines()[0][:50] for old, new in edits if old not in text]
+        return False, (f"锚点只命中 {hit}/{len(edits)} 处，未匹配：" + " | ".join(miss)
+                       + "。该 control 版式太老，图片会被工作台拦成 text-only；"
+                       "跑 apply --targets control 补装官方最新 control")
     backup = server_py.with_suffix(".py.bak_before_native_vision")
     if not backup.exists():
         backup.write_bytes(server_py.read_bytes())
@@ -449,7 +480,7 @@ def bind_main_engine(engine_dir: Path) -> list[str]:
     return changed
 
 
-def patch_control(control: Path) -> list[str]:
+def patch_control(control: Path, in_use: bool = True) -> list[str]:
     """把 BSAI 的工作台 UI / 共享皮肤 / 分词器 / 视觉上报补丁回写到某个 control。"""
     notes = []
     web_dir = control / "serve" / "web"
@@ -473,7 +504,7 @@ def patch_control(control: Path) -> list[str]:
         if dst.read_bytes() != tok.read_bytes():
             shutil.copy2(tok, dst)
             notes.append("tools/qwen4_tokenizer.py")
-    ok, msg = native_patch(control / "serve" / "server.py")
+    ok, msg = native_patch(control / "serve" / "server.py", in_use=in_use)
     notes.append(f"server.py 视觉上报: {msg}")
     return notes
 
@@ -585,6 +616,22 @@ def cmd_check(args) -> int:
             todo.append(f"{shape} 引擎 → {ver}")
     if f["dsv41"] and ver_tuple(f["dsv41"]) > max([ver_tuple(e["version"]) for e in ds] or [(0,)]):
         todo.append(f"dsv41 引擎 → {f['dsv41']}（默认不动，需 --dsv41）")
+    # 空壳 control + 角色指向空壳：这两件不报出来，就只剩管理器启动时那句看不懂的 4/8
+    shells = empty_control_shells()
+    if shells:
+        log("空壳 control 目录（无 serve/server.py，可用 prune 清理）: "
+            + ", ".join(s.name for s in shells))
+    if STATE_FILE.is_file():
+        try:
+            st = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        except Exception:                 # noqa: BLE001
+            st = {}
+        for role, info in (st.get("roles") or {}).items():
+            d = ROOT / str(info.get("control_dir") or "")
+            if not (d / "serve" / "server.py").is_file():
+                log(f"角色 {role} 指向不可用的 {d.name}：运行期会回落到老源码 control，"
+                    f"视觉上报补丁只能命中 4/8（跑 apply --targets control 修）")
+                todo.append(f"角色 {role} 重映射")
     log("待办: " + ("；".join(todo) if todo else "无，本地已是 feed 最新"))
     if args.json:
         print(json.dumps({"feed": f, "local": snap, "todo": todo}, ensure_ascii=False))
@@ -672,9 +719,12 @@ def cmd_apply(args) -> int:
                 actions.append(f"dsv41 {ver} → {dest.relative_to(ROOT)}")
 
     # 5) 所有 control 重打 BSAI 补丁（新装的、被覆盖的、旧的统一）
+    #    先算角色映射：非在用 control 版式对不上是正常的，只记一句，不该冒充告警。
     all_controls = controls()
+    role_picks = {r: pick_control(all_controls, r) for r in ("main", "q4s", "deepseek")}
+    in_use = {p["dir"] for p in role_picks.values() if p}
     for c in all_controls:
-        notes = patch_control(c["path"])
+        notes = patch_control(c["path"], in_use=c["dir"] in in_use)
         if notes:
             log(f"{c['dir']}: " + "；".join(notes))
             actions.append(f"补丁 {c['dir']}: " + "，".join(notes))
@@ -684,10 +734,27 @@ def cmd_apply(args) -> int:
         log("根目录补丁: " + note)
         actions.append("根目录补丁: " + note)
 
+    # 5.6) 空壳 control 目录（下载中断/被清理留下的 Strata-0.1.9x，只有一个 .gitignore）
+    #      roles 若指向它，运行期就得回落到老源码、补丁只命中 4/8 —— 这里直接报出来。
+    shells = empty_control_shells()
+    for s in shells:
+        log(f"空壳 control 目录: {s.name}（无 serve/server.py，建议删除）")
+        actions.append(f"空壳 control 目录: {s.name}")
+    if STATE_FILE.is_file():
+        try:
+            old_roles = json.loads(STATE_FILE.read_text(encoding="utf-8")).get("roles") or {}
+        except Exception:                 # noqa: BLE001
+            old_roles = {}
+        for role, info in old_roles.items():
+            d = ROOT / str(info.get("control_dir") or "")
+            if (d / "serve" / "server.py").is_file():
+                continue
+            log(f"角色 {role} 原来指向不可用的 {d.name}，已按最新完整 control 重映射")
+            actions.append(f"角色 {role} 原指向空壳 {d.name}，已重映射")
+
     # 6) 角色映射
     roles = {}
-    for role in ("main", "q4s", "deepseek"):
-        pick = pick_control(all_controls, role)
+    for role, pick in role_picks.items():
         if pick:
             roles[role] = {"control_dir": pick["dir"], "control": pick["version"],
                            "deepseek_supported": deepseek_supported(pick["path"])}
@@ -720,14 +787,20 @@ def cmd_verify(args) -> int:
     # 1) 所有 control 的工作台补丁一致
     app_src = PATCHES / "serve-web-app.js"
     src_sha = sha256_file(app_src) if app_src.is_file() else ""
+    role_dirs = {p["dir"] for p in (pick_control(ctrls, r) for r in ("main", "q4s", "deepseek")) if p}
     for c in ctrls:
         app = c["path"] / "serve" / "web" / "app.js"
         same = app.is_file() and sha256_file(app) == src_sha
         checks.append((f"{c['dir']} 工作台 app.js", same, "与 bsai-patches 一致" if same else "被上游覆盖/缺失"))
         srv = c["path"] / "serve" / "server.py"
         txt = srv.read_text(encoding="utf-8", errors="replace") if srv.is_file() else ""
-        checks.append((f"{c['dir']} 视觉上报补丁", NATIVE_MARKER in txt,
-                       "已打" if NATIVE_MARKER in txt else "未打（q4_lite/dsv41 会谎报无视觉）"))
+        has_marker = NATIVE_MARKER in txt
+        if c["dir"] in role_dirs:
+            checks.append((f"{c['dir']} 视觉上报补丁", has_marker,
+                           "已打" if has_marker else "未打（q4_lite/dsv41 会谎报无视觉）"))
+        elif not has_marker:
+            # 历史副本（角色已不指向它）版式不同属正常，不算失败项，别把它混进 ❌
+            checks.append((f"{c['dir']} 视觉上报补丁（历史副本）", True, "非在用 control，跳过"))
 
     # 2) 每个角色都有可用 control
     for role in ("main", "q4s", "deepseek"):
@@ -848,6 +921,9 @@ def cmd_prune(args) -> int:
             continue
         log(f"删除旧 control {c['dir']}（{c['version']}）")
         shutil.rmtree(c["path"], ignore_errors=True)
+    for s in empty_control_shells():
+        log(f"删除空壳 control 目录 {s.name}")
+        shutil.rmtree(s, ignore_errors=True)
     return 0
 
 

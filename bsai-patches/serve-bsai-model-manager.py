@@ -31,19 +31,60 @@ PYTHON_EXE = sys.executable
 _UPSTREAM_STATE = INSTALL_DIR.parent / "tools" / "upstream_state.json"
 
 
+def _control_usable(d):
+    """control 目录是否可用：必须有 serve/server.py。
+
+    上游下载被中断/被清理后常留下空壳目录（只有 .gitignore），旧代码只判 is_dir()
+    就会把角色指到空壳、运行期再退回老源码，于是补丁只命中 4/8。
+    """
+    try:
+        return bool(d) and (d / "serve" / "server.py").is_file()
+    except OSError:
+        return False
+
+
+def _control_ver_key(d):
+    """排序键：(是否完整 bundle, 版本号)。Strata-0.1.92 > Strata 源码。"""
+    import re
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", d.name)
+    ver = tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
+    is_bundle = (d / "BUNDLE.json").is_file() or (d / "COMMIT").is_file()
+    return (1 if is_bundle else 0, ver)
+
+
+def _fallback_control(role, why):
+    """映射不可用时选最新的完整 control，而不是老源码 INSTALL_DIR。
+
+    老源码 control（Strata，0.2.x 源码态）版式与新版不同，serve/server.py 的视觉
+    上报补丁只能命中 4/8，等于静默丢掉"能看图"的能力。宁可换一个完整 bundle，
+    也不要不吭声地降级。
+    """
+    base = INSTALL_DIR.parent
+    cands = [c for c in base.glob("Strata*")
+             if not c.name.endswith("_backup") and _control_usable(c)]
+    cands.sort(key=_control_ver_key, reverse=True)
+    pick = cands[0] if cands else INSTALL_DIR
+    tail = "" if pick != INSTALL_DIR else "（没有完整 control，只能用老源码；建议先跑 upstream_sync.py apply --targets control）"
+    print(f"[BSAI Manager] 角色 {role} 的 control {why}，改用最新完整 control {pick.name}{tail}")
+    return pick
+
+
 def _control_dir_for(role):
-    """按 upstream_state.json 选 control 目录；读不到/目录不完整就回落到安装目录（老行为）。"""
+    """按 upstream_state.json 选 control 目录。
+
+    映射缺失 / 指到空壳 / 目录不完整时，选最新的完整 control，避免回落到版式
+    不兼容的老源码再触发"能力补丁 4/8"这类静默降级。
+    """
     try:
         st = json.loads(_UPSTREAM_STATE.read_text(encoding="utf-8"))
         cand = INSTALL_DIR.parent / st["roles"][role]["control_dir"]
-        if (cand / "serve" / "server.py").is_file():
+        if _control_usable(cand):
             return cand
-        print(f"[BSAI Manager] 角色 {role} 指定的 {cand.name} 不完整，回落到 {INSTALL_DIR.name}")
+        return _fallback_control(role, f"{cand.name} 不完整")
     except FileNotFoundError:
-        pass
+        return _fallback_control(role, "映射文件不存在")
     except Exception as e:
-        print(f"[BSAI Manager] 角色 {role} 映射读取失败，回落到 {INSTALL_DIR.name}: {e}")
-    return INSTALL_DIR
+        return _fallback_control(role, f"映射读取失败: {e}")
 # BSAI 工作台静态页（与引擎 8080 同一套皮肤），由常驻管理器 8081 兜底托管，
 # 这样任何引擎没起来时，"返回 BSAI 工作台"都有页面可回。
 WEB_DIR = INSTALL_DIR / "serve" / "web"
@@ -1192,11 +1233,38 @@ def _serve_server_copies():
 
 
 def _patch_serve_server_modal():
+    live = _live_control_dirs()
     for server_py in _serve_server_copies():
-        _patch_one_serve_server(server_py)
+        _patch_one_serve_server(server_py, is_live=server_py.parent.parent.resolve() in live)
 
 
-def _patch_one_serve_server(server_py):
+def _live_control_dirs():
+    """这台机真正会被拉起的 control（角色映射里完整可用的那些）。
+
+    用来区分"在用 control 补丁失败"（必须报）和"磁盘上的历史副本版式不同"（一句话即可），
+    避免每次启动都甩一条看不懂的 4/8 告警。注意 INSTALL_DIR（Strata 目录）只是管理器
+    落地的地方，角色不再指向它时就属于历史副本，不算在用。
+    """
+    live = set()
+    try:
+        roles = (json.loads(_UPSTREAM_STATE.read_text(encoding="utf-8")).get("roles") or {})
+    except Exception:
+        roles = {}
+    for info in roles.values():
+        d = INSTALL_DIR.parent / str(info.get("control_dir") or "")
+        if _control_usable(d):
+            live.add(d.resolve())
+    if not live:
+        # 映射全不可用：运行期会走 _fallback_control，这里按同一规则算，保持口径一致
+        base = INSTALL_DIR.parent
+        cands = [c for c in base.glob("Strata*")
+                 if not c.name.endswith("_backup") and _control_usable(c)]
+        cands.sort(key=_control_ver_key, reverse=True)
+        live.add((cands[0] if cands else INSTALL_DIR).resolve())
+    return live
+
+
+def _patch_one_serve_server(server_py, is_live=True):
     try:
         text = server_py.read_text(encoding="utf-8")
     except OSError as e:
@@ -1237,12 +1305,27 @@ def _patch_one_serve_server(server_py):
              '"modalities": {"vision": ' + native_svc + '}'),
         ]
     changed = 0
+    missed = []
     for old, new in edits:
         if old in text:
             text = text.replace(old, new, 1)
             changed += 1
+        else:
+            missed.append(old)
     if changed < len(edits):
-        print(f"[BSAI Manager] server.py 能力补丁未生效（命中 {changed}/{len(edits)} 处，版式可能已变）")
+        # 历史副本（已被换代、不再被角色映射选中的 control）版式不同是正常的，
+        # 只记一句；真正在用的 control 打不上，才需要报警并给出下一步。
+        ctrl = server_py.parent.parent
+        if not is_live:
+            print(f"[BSAI Manager] 历史 control {ctrl.name} 版式不同（命中 {changed}/{len(edits)}），"
+                  f"不是在用 control，跳过")
+            return
+        print(f"[BSAI Manager] 在用 control {ctrl.name} 的 server.py 视觉上报补丁只命中 "
+              f"{changed}/{len(edits)} 处，未匹配锚点：")
+        for old in missed:
+            print(f"[BSAI Manager]   · {old.splitlines()[0][:70]}")
+        print("[BSAI Manager] 该 control 版式太老，无法打视觉上报补丁（图片会被工作台拦成 text-only）。"
+              "下一步：python tools/upstream_sync.py apply --targets control")
         return
     try:
         backup = server_py.with_suffix(".py.bak_before_native_vision")
