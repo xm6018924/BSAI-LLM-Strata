@@ -866,6 +866,55 @@ When ComfyUI is running, these endpoints are available:
 
 ## Troubleshooting / 常见问题
 
+### `server.py 能力补丁未生效（命中 4/8 处，版式可能已变）` / the 4/8 capability-patch warning
+
+**原因 / Cause.** 角色映射（`tools/upstream_state.json`）指向了一个**空壳 control 目录**，
+例如 `Strata-0.1.92/` 里只剩一个 82 B 的 `.gitignore`，没有 `serve/server.py`。管理器读映射时
+发现目录不完整，只能回落到 `Strata/` 里的老源码 control；老源码的版式只对得上视觉上报补丁
+8 个锚点里的 4 个，补丁器"全有或全无"地放弃写盘，于是留下这条告警——而结果是工作台把图片
+拦成 text-only，用户看到"这一档没有视觉通道"。这不是补丁写错，也不是上游改版，是**本机
+control 没装全**。
+
+The role map in `tools/upstream_state.json` points at an empty control directory (only a
+`.gitignore`, no `serve/server.py`). The manager falls back to the legacy source control in
+`Strata/`, whose layout matches only 4 of the 8 patch anchors; the patcher then aborts and the
+workbench reports text-only. Nothing is wrong with the patch itself — the control is not installed.
+
+**30 秒自查 / 30-second check (any machine, any drive):**
+
+```bash
+python tools/upstream_sync.py check      # 看「空壳 control 目录」和「角色指向不可用」
+python tools/upstream_sync.py status     # 看每个角色现在指向哪个 control
+```
+
+**根治 / Fix (recommended, keeps working after you move the folder):**
+
+```bash
+python tools/upstream_sync.py apply --targets control   # 补装官方最新 control（~64 MB）
+python tools/upstream_sync.py verify                    # 应出现「<control> 视觉上报补丁: 已打」
+```
+
+只补 control 就够了；如果 `check` 还报 `主引擎 → 0.1.91` / `本地主引擎:` 为空，说明主引擎包
+也没落盘（主档 Q2_0/IQ2_XS/IQ3_XXS/IQ3_S 都依赖它），再补一次：
+
+```bash
+python tools/upstream_sync.py apply --targets engine    # 主引擎，体积大，按需
+```
+
+**已内置的自愈 / Built into v3.2+ (no manual step needed after a restart):**
+
+- 运行期选 control 先判可用性（必须有 `serve/server.py`），映射指到空壳时**改用最新的完整
+  control**，不再静默回落老源码；
+- 补丁器区分「在用 control」（必须报警，列出未匹配锚点 + 下一步命令）与「历史副本」（一句
+  note 跳过），所以换代后启动横幅不再刷看不懂的 4/8；
+- `check` 会直接点名空壳目录，`prune` 顺手清 `Strata-<版本>` 空壳（严格排除 `Strata-data`、
+  `*_backup`）。
+
+**换机搬迁时最省事的顺序 / Cleanest order when moving to a new machine:** 先装 Python 与
+插件 → `apply --targets control`（必要时加 `engine shapes`）→ `verify` 全绿 → 才启动管理
+器。跳过这一步就会出现 4/8 告警：`Strata-*` 目录被 `.gitignore` 排除，`git clone` 只带回
+代码，control bundle 必须由同步器下载。
+
 ### "Model directory not found"
 
 Make sure you extracted the model package into `ComfyUI/models/LLM/Qwen3.8-Flash-Next/`. The plugin looks for this exact path.
