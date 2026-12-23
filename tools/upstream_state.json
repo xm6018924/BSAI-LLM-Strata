@@ -100,7 +100,7 @@
     }
   ],
   "verify": {
-    "at": "2026-12-23 13:47:12",
+    "at": "2026-12-23 14:06:05",
     "ok": true,
     "checks": [
       {
@@ -110,56 +110,6 @@
       },
       {
         "name": "Strata 视觉上报补丁",
-        "ok": true,
-        "detail": "已打"
-      },
-      {
-        "name": "Strata-0.1.82 工作台 app.js",
-        "ok": true,
-        "detail": "与 bsai-patches 一致"
-      },
-      {
-        "name": "Strata-0.1.82 视觉上报补丁",
-        "ok": true,
-        "detail": "已打"
-      },
-      {
-        "name": "Strata-0.1.83 工作台 app.js",
-        "ok": true,
-        "detail": "与 bsai-patches 一致"
-      },
-      {
-        "name": "Strata-0.1.83 视觉上报补丁",
-        "ok": true,
-        "detail": "已打"
-      },
-      {
-        "name": "Strata-0.1.84 工作台 app.js",
-        "ok": true,
-        "detail": "与 bsai-patches 一致"
-      },
-      {
-        "name": "Strata-0.1.84 视觉上报补丁",
-        "ok": true,
-        "detail": "已打"
-      },
-      {
-        "name": "Strata-0.1.85 工作台 app.js",
-        "ok": true,
-        "detail": "与 bsai-patches 一致"
-      },
-      {
-        "name": "Strata-0.1.85 视觉上报补丁",
-        "ok": true,
-        "detail": "已打"
-      },
-      {
-        "name": "Strata-0.1.87 工作台 app.js",
-        "ok": true,
-        "detail": "与 bsai-patches 一致"
-      },
-      {
-        "name": "Strata-0.1.87 视觉上报补丁",
         "ok": true,
         "detail": "已打"
       },
