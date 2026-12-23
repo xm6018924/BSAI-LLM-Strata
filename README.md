@@ -907,8 +907,23 @@ python tools/upstream_sync.py apply --targets engine    # 主引擎，体积大�
   control**，不再静默回落老源码；
 - 补丁器区分「在用 control」（必须报警，列出未匹配锚点 + 下一步命令）与「历史副本」（一句
   note 跳过），所以换代后启动横幅不再刷看不懂的 4/8；
+- **主引擎 exe 绑定开机自愈**：run config 里的 `exe` 指向不存在的路径（上一台机的绝对路径、
+  已被删除的旧 `engine\strata.exe`）时，管理器启动时自动改成「现成的最新引擎」的相对路径
+  `..\engines\engine\<ver>-windows-x86_64-cuda-cuda13\strata.exe`，原文件留
+  `.bak_before_engine_bind` 备份。所以**把 `0.1.91-windows-x86_64-cuda-cuda13` 整个目录拷进
+  `custom_nodes/BSAI-LLM-Strata/engines/engine/`，然后双击启动脚本就够了，不用再跑 bind**；
+  每次切换模型前也会再自愈一次（引擎包是启动后才拷进来的同样生效）。
 - `check` 会直接点名空壳目录，`prune` 顺手清 `Strata-<版本>` 空壳（严格排除 `Strata-data`、
   `*_backup`）。
+
+**Only the engine folder is ported? / 只搬引擎目录也行：** copy the whole
+`engines/engine/0.1.91-windows-x86_64-cuda-cuda13/` folder (790 MB, 8 files: `strata.exe`,
+`strata-vision.exe`, `cublas64_13.dll`, `cublasLt64_13.dll`, `BUILD.json`,
+`engine-component.json`, `licenses/`) into `custom_nodes/BSAI-LLM-Strata/engines/engine/`, then
+just start the launcher — the manager rebinds every stale `exe` automatically and prints
+`引擎绑定已自愈: strata-*.json → ..\engines\engine\...`. The folder name must stay exactly as is
+(the run configs and `verify` resolve the engine by that name).
+
 
 **换机搬迁时最省事的顺序 / Cleanest order when moving to a new machine:** 先装 Python 与
 插件 → `apply --targets control`（必要时加 `engine shapes`）→ `verify` 全绿 → 才启动管理

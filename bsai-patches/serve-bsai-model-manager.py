@@ -89,6 +89,79 @@ def _control_dir_for(role):
 # 这样任何引擎没起来时，"返回 BSAI 工作台"都有页面可回。
 WEB_DIR = INSTALL_DIR / "serve" / "web"
 
+
+def _main_run_configs():
+    """主档（Q2_0/IQ2_XS/IQ3_XXS/IQ3_S）的 run config 路径。
+
+    只认 MODELS 里带 json 且不是 deepseek 的那几个：deepseek 的 exe 指向
+    engine-dsv41，q4s 的是 shapes/q4_lite，都不能被主引擎绑定覆盖。
+    """
+    names = {v["json"] for v in MODELS.values()
+             if v.get("json") and "deepseek" not in v["json"].lower()}
+    return [INSTALL_DIR / n for n in sorted(names) if (INSTALL_DIR / n).is_file()]
+
+
+def _engine_candidates():
+    """现成的主引擎 exe：engines/engine/<ver>-.../strata.exe（新版优先）> Strata/engine/strata.exe。"""
+    out = []
+    eng_root = INSTALL_DIR.parent / "engines" / "engine"
+    if eng_root.is_dir():
+        out.extend(sorted(eng_root.glob("*/strata.exe")))
+
+    def key(e):
+        import re as _re
+        m = _re.search(r"(\d+)\.(\d+)\.(\d+)", e.parent.name)
+        return (1, tuple(int(x) for x in m.groups())) if m else (0, (0, 0, 0))
+
+    out.sort(key=key, reverse=True)
+    legacy = INSTALL_DIR / "engine" / "strata.exe"
+    if legacy.is_file():
+        out.append(legacy)
+    return out
+
+
+def repair_engine_bind():
+    """run config 的 exe 指向不存在的引擎时，开机自动绑到现成的最新引擎（相对路径）。
+
+    换电脑、或只把 engines/engine/<ver> 整个目录拷进插件时，配置里往往还留着上一台机
+    的绝对路径（C:\\BSAI\\...\\Strata\\engine\\strata.exe）或已经不存在的旧 engine\\strata.exe。
+    以前要手工跑 upstream_sync.py apply --targets engine 才会改写；现在启动时自愈，
+    用户把引擎目录放对、双击启动脚本就能跑。
+    """
+    cands = _engine_candidates()
+    if not cands:
+        print("[BSAI Manager] 引擎绑定: engines/engine 下没有 strata.exe（主档需要引擎包："
+              "放到 engines/engine/0.1.91-windows-x86_64-cuda-cuda13/ 后重启即可自动绑定）")
+        return
+    best = cands[0]
+    rel = os.path.relpath(best, INSTALL_DIR)
+    fixed = []
+    for cfg_path in _main_run_configs():
+        try:
+            raw = cfg_path.read_text(encoding="utf-8-sig")
+            cfg = json.loads(raw)
+        except Exception:                 # noqa: BLE001
+            continue
+        cur = str(cfg.get("exe") or "")
+        if not cur:
+            continue
+        cur_abs = Path(cur) if os.path.isabs(cur) else (INSTALL_DIR / cur)
+        if cur_abs.is_file():
+            continue
+        backup = cfg_path.with_suffix(cfg_path.suffix + ".bak_before_engine_bind")
+        try:
+            if not backup.exists():
+                backup.write_text(raw, encoding="utf-8")
+            cfg["exe"] = rel
+            cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=4), encoding="utf-8")
+            fixed.append(f"{cfg_path.name} → {rel}")
+        except OSError as e:
+            print(f"[BSAI Manager] 引擎绑定失败 {cfg_path.name}: {e}")
+    if fixed:
+        print("[BSAI Manager] 引擎绑定已自愈（原 exe 指向不存在的引擎）:")
+        for line in fixed:
+            print(f"[BSAI Manager]   · {line}")
+
 # Model options
 MODELS = {
     "Q2_0": {"json": "strata-q2_0.json", "desc": "最快 / fastest"},
@@ -1346,6 +1419,9 @@ def start_strata(model_name):
     if model_name not in live_models:
         raise ValueError(_unknown_model_message(model_name, live_models))
 
+    # 每次拉起引擎前再自愈一次：引擎包是启动管理器之后才拷进来的，也能直接用
+    repair_engine_bind()
+
     # 切换前先卸载旧模型驻留（句柄杀 -> 端口清 -> 镜像兜底 -> 等显存/内存回收），
     # 只留下目标档；否则旧引擎攥着 16~24 GB 显存，新档要么起不来要么被算成 0 专家缓存。
     _unload_other_models(model_name)
@@ -2089,6 +2165,8 @@ def main():
     initial_model = sys.argv[1] if len(sys.argv) > 1 else "IQ3_XXS"
 
     restore_ui_patches()
+    # 引擎包放对位置后就不用再手工 bind：配置里指向不存在引擎的 exe 在开机时自愈
+    repair_engine_bind()
 
     print(f"[BSAI Manager] Starting with model: {initial_model}")
     print(f"[BSAI Manager] 管理器文件: {_manager_fingerprint()}")
