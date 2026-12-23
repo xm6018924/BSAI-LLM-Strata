@@ -907,12 +907,14 @@ python tools/upstream_sync.py apply --targets engine    # 主引擎，体积大�
   control**，不再静默回落老源码；
 - 补丁器区分「在用 control」（必须报警，列出未匹配锚点 + 下一步命令）与「历史副本」（一句
   note 跳过），所以换代后启动横幅不再刷看不懂的 4/8；
-- **主引擎 exe 绑定开机自愈**：run config 里的 `exe` 指向不存在的路径（上一台机的绝对路径、
-  已被删除的旧 `engine\strata.exe`）时，管理器启动时自动改成「现成的最新引擎」的相对路径
-  `..\engines\engine\<ver>-windows-x86_64-cuda-cuda13\strata.exe`，原文件留
-  `.bak_before_engine_bind` 备份。所以**把 `0.1.91-windows-x86_64-cuda-cuda13` 整个目录拷进
-  `custom_nodes/BSAI-LLM-Strata/engines/engine/`，然后双击启动脚本就够了，不用再跑 bind**；
-  每次切换模型前也会再自愈一次（引擎包是启动后才拷进来的同样生效）。
+- **主引擎 exe 绑定开机自愈**：run config 里的 `exe` **指向不存在的路径，或指向的引擎比现成的
+  最新引擎更旧**时（上一台机的绝对路径、已被淘汰的旧 `engine\strata.exe`），管理器启动时自动
+  改成最新引擎的相对路径 `..\engines\engine\<ver>-windows-x86_64-cuda-cuda13\strata.exe`，
+  原文件留 `.bak_before_engine_bind` 备份。所以**把 `0.1.91-windows-x86_64-cuda-cuda13` 整个
+  目录拷进 `custom_nodes/BSAI-LLM-Strata/engines/engine/`，然后双击启动脚本就够了**：启动横幅会
+  打印 `引擎绑定已自愈（统一到最新引擎 0.1.91）`，不用再跑 bind。每次切换模型前也会再自愈一次
+  （引擎包是启动后才拷进来的同样生效）；版本号从 `BUILD.json` / `engine-component.json` 读，
+  读不到再退回目录名。
 - `check` 会直接点名空壳目录，`prune` 顺手清 `Strata-<版本>` 空壳（严格排除 `Strata-data`、
   `*_backup`）。
 

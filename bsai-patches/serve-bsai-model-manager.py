@@ -128,12 +128,36 @@ def repair_engine_bind():
     以前要手工跑 upstream_sync.py apply --targets engine 才会改写；现在启动时自愈，
     用户把引擎目录放对、双击启动脚本就能跑。
     """
+def _engine_ver(exe):
+    """引擎 exe 的版本：优先读同目录 BUILD.json / engine-component.json，退回目录名。"""
+    import re as _re
+    for meta in ("BUILD.json", "engine-component.json"):
+        try:
+            v = str(json.loads((exe.parent / meta).read_text(encoding="utf-8-sig")).get("version") or "")
+        except Exception:                 # noqa: BLE001
+            continue
+        m = _re.search(r"(\d+)\.(\d+)\.(\d+)", v)
+        if m:
+            return tuple(int(x) for x in m.groups())
+    m = _re.search(r"(\d+)\.(\d+)\.(\d+)", exe.parent.name)
+    return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
+
+
+def repair_engine_bind():
+    """run config 的 exe 缺失、或比现成的最新引擎旧时，开机自动重绑（相对路径）。
+
+    换电脑、或只把 engines/engine/<ver> 整个目录拷进插件时，配置里往往还留着上一台机
+    的绝对路径、或指向已经不用的旧 engine\\strata.exe。以前要手工跑
+    upstream_sync.py apply --targets engine 才会改写；现在启动时自愈：
+    把引擎目录放对、双击启动脚本，就自动用上最新的那份。
+    """
     cands = _engine_candidates()
     if not cands:
         print("[BSAI Manager] 引擎绑定: engines/engine 下没有 strata.exe（主档需要引擎包："
-              "放到 engines/engine/0.1.91-windows-x86_64-cuda-cuda13/ 后重启即可自动绑定）")
+              "放到 engines/engine/<ver>-windows-x86_64-cuda-cuda13/ 后重启即可自动绑定）")
         return
     best = cands[0]
+    best_ver = _engine_ver(best)
     rel = os.path.relpath(best, INSTALL_DIR)
     fixed = []
     for cfg_path in _main_run_configs():
@@ -146,8 +170,10 @@ def repair_engine_bind():
         if not cur:
             continue
         cur_abs = Path(cur) if os.path.isabs(cur) else (INSTALL_DIR / cur)
-        if cur_abs.is_file():
+        if cur_abs.resolve() == best.resolve():
             continue
+        if cur_abs.is_file() and _engine_ver(cur_abs) >= best_ver:
+            continue                      # 现成的引擎已经不比最新的旧，不动
         backup = cfg_path.with_suffix(cfg_path.suffix + ".bak_before_engine_bind")
         try:
             if not backup.exists():
@@ -158,9 +184,14 @@ def repair_engine_bind():
         except OSError as e:
             print(f"[BSAI Manager] 引擎绑定失败 {cfg_path.name}: {e}")
     if fixed:
-        print("[BSAI Manager] 引擎绑定已自愈（原 exe 指向不存在的引擎）:")
+        print(f"[BSAI Manager] 引擎绑定已自愈（统一到最新引擎 {best_ver_str(best_ver)}）:")
         for line in fixed:
             print(f"[BSAI Manager]   · {line}")
+
+
+def best_ver_str(v):
+    return ".".join(str(x) for x in v)
+
 
 # Model options
 MODELS = {
