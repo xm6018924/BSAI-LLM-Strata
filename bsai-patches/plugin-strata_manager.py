@@ -4330,6 +4330,69 @@ _DEEPSEEK_BUILD_PATTERNS = [
     ("UD-Q8_K_XL",      "UD-Q8_K_XL"),
 ]
 
+# ---------------------------------------------------------------------------
+# Meta Muse-Glimmer 1.5 30B（strata-glimmer，8089）：GGUF 主模型 + mmproj 视觉侧车
+# + DFlash-2 投机解码草稿侧车。规格对齐上游 strata_control/glimmer_family.py。
+# 权重只放 models/LLM/glimmer（不进 C 盘）。
+# ---------------------------------------------------------------------------
+GLIMMER_HOST = "127.0.0.1"
+GLIMMER_PORT = 8089
+GLIMMER_BASE_URL = f"http://{GLIMMER_HOST}:{GLIMMER_PORT}/v1"
+GLIMMER_MODEL_DIR = os.path.join(folder_paths.models_dir, "LLM", "glimmer")
+GLIMMER_FAMILY = "glimmer"
+GLIMMER_DEFAULT_BUILD = "GSQ-RCO-IQ3_S"
+#: 主模型 GGUF：build -> 文件名（与上游 glimmer_family 保持一致）。
+GLIMMER_BUILD_FILES = {
+    "GSQ-RCO-IQ2_XS": "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS.gguf",
+    "GSQ-RCO-IQ2_S":  "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S.gguf",
+    "GSQ-RCO-IQ3_XXS": "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf",
+    "GSQ-RCO-IQ3_S":  "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf",
+    "NVFP4":          "Muse-Glimmer-1.5-30B-NVFP4.gguf",
+    "UD-Q4_K_XL":     "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+    "UD-IQ4_XS":      "Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf",
+    "UD-Q5_K_XL":     "Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf",
+    "UD-Q6_K_XL":     "Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf",
+    "Q8_0":           "Muse-Glimmer-1.5-30B-Q8_0.gguf",
+    "BF16":           "Muse-Glimmer-1.5-30B-BF16.gguf",
+    "INT4-Q4_K":      "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+}
+#: 各构建的主模型体积（GiB，仅用于候选排序）。
+GLIMMER_BUILD_GIB = {
+    "GSQ-RCO-IQ2_XS": 10.23, "GSQ-RCO-IQ2_S": 10.99, "GSQ-RCO-IQ3_XXS": 11.76,
+    "GSQ-RCO-IQ3_S": 12.52, "NVFP4": 15.24, "UD-Q4_K_XL": 14.61, "UD-IQ4_XS": 14.60,
+    "UD-Q5_K_XL": 20.28, "UD-Q6_K_XL": 24.44, "Q8_0": 27.58, "BF16": 51.90, "INT4-Q4_K": 14.61,
+}
+GLIMMER_SIDECAR_PREFIXES = ("dflash-", "mmproj-")
+GLIMMER_ENGINE_EXES = ("strata-glimmer.exe", "strata-glimmer")
+
+
+def _glimmer_control_dir():
+    """找带 serve/server.py 的 control bundle（优先完整 bundle + 版本号最高）。
+
+    与主管理器 _control_dir_for("main") 同口径：源码态 Strata/ 版式旧，
+    新版 control（Strata-0.1.9x）才认得 muse-glimmer 家族。
+    """
+    cands = []
+    try:
+        for name in os.listdir(_PLUGIN_DIR):
+            d = os.path.join(_PLUGIN_DIR, name)
+            if os.path.isdir(d) and os.path.isfile(os.path.join(d, "serve", "server.py")):
+                cands.append(d)
+    except OSError:
+        pass
+
+    def _vkey(p):
+        m = re.search(r"(\d+)\.(\d+)\.(\d+)", os.path.basename(p.rstrip("\\/")))
+        return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
+
+    def _is_bundle(p):
+        return (os.path.isfile(os.path.join(p, "BUNDLE.json"))
+                or os.path.isfile(os.path.join(p, "COMMIT")))
+
+    if not cands:
+        return None
+    return max(cands, key=lambda d: (1 if _is_bundle(d) else 0, _vkey(d)))
+
 
 class DeepSeekManager:
     """Auto-discover DeepSeek-V4.1-Flash GGUF shards under models/LLM/DeepSeek,
@@ -4664,6 +4727,221 @@ class DeepSeekManager:
         if status >= 400:
             raise RuntimeError(f"DeepSeek HTTP {status}: {raw[:300]}")
         return json.loads(raw)
+
+
+# ---------------------------------------------------------------------------
+# GlimmerManager — local Muse-Glimmer 1.5 30B (strata-glimmer @127.0.0.1:8089)
+# 所有 BSAI 插件必须通过 GlimmerManager (ensure_running / models / base_url /
+# stop) 调用；配置由 control bundle setup.py 生成，引擎走 Control serve/server.py。
+# ---------------------------------------------------------------------------
+class GlimmerManager:
+    """Auto-discover the Muse-Glimmer 1.5 30B GGUF under models/LLM/glimmer,
+    generate the run config via the control bundle setup.py, and start the
+    strata-glimmer server through the Control serve/server.py on 8089.
+    Health-checks /v1/models like the other Strata-family managers."""
+
+    _lock = threading.Lock()
+    _proc = None
+    _model_ids = []
+    _active_build = None
+
+    # ---------- discovery ----------
+    @classmethod
+    def _scan(cls):
+        """Return (build, gguf_path) for the main model GGUF; mmproj-/dflash-
+        sidecars are ignored. (None, None) when no main model is on disk."""
+        if not os.path.isdir(GLIMMER_MODEL_DIR):
+            return None, None
+        found = {}
+        try:
+            names = os.listdir(GLIMMER_MODEL_DIR)
+        except OSError:
+            return None, None
+        for f in names:
+            low = f.lower()
+            if low.startswith(GLIMMER_SIDECAR_PREFIXES) or not low.endswith(".gguf"):
+                continue
+            for build, fname in GLIMMER_BUILD_FILES.items():
+                if f.lower() == fname.lower():
+                    found[build] = os.path.join(GLIMMER_MODEL_DIR, f)
+                    break
+        if not found:
+            return None, None
+        if GLIMMER_DEFAULT_BUILD in found:
+            return GLIMMER_DEFAULT_BUILD, found[GLIMMER_DEFAULT_BUILD]
+        build = sorted(found, key=lambda b: GLIMMER_BUILD_GIB.get(b, 99))[0]
+        return build, found[build]
+
+    # ---------- health ----------
+    @classmethod
+    def health(cls, timeout=1.5):
+        url = f"http://{GLIMMER_HOST}:{GLIMMER_PORT}/v1/models"
+        try:
+            _status, body = _blocking_get_json(url, timeout=timeout)
+            data = json.loads(body)
+            cls._model_ids = [m.get("id", "?") for m in data.get("data", [])]
+            return {"ok": True, "models": cls._model_ids}
+        except Exception as e:
+            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+    @classmethod
+    def models(cls):
+        h = cls.health(timeout=1.0)
+        return h.get("models") or cls._model_ids
+
+    @classmethod
+    def base_url(cls):
+        return GLIMMER_BASE_URL
+
+    # ---------- config generation ----------
+    @classmethod
+    def _ensure_config(cls, install, control, build):
+        """Ensure strata-glimmer-<build>.json exists in the install dir; if
+        missing, generate it through the control bundle setup.py (runpy
+        bootstrap, because the embedded Python is isolated .pth layout)."""
+        json_file = os.path.join(install, f"strata-glimmer-{build.lower()}.json")
+        if os.path.isfile(json_file):
+            return json_file
+
+        setup_py = os.path.join(control, "setup.py")
+        if not os.path.isfile(setup_py):
+            setup_py = os.path.join(install, "setup.py")
+        if not os.path.isfile(setup_py):
+            raise FileNotFoundError(f"setup.py not found for Glimmer config: {setup_py}")
+
+        venv_py = StrataManager.ensure_strata_venv() or sys.executable
+        log_path = os.path.join(_PLUGIN_DIR, "glimmer-setup.log")
+        root = os.path.dirname(setup_py)
+        # 隔离 .pth 下 bundle setup.py 不自插 ROOT，runpy 引导先把 bundle ROOT 塞进 sys.path。
+        bootstrap = (
+            "import sys,runpy; "
+            f"sys.path.insert(0, r'{root}'); "
+            f"sys.argv=[r'{setup_py}']+sys.argv[1:]; "
+            f"runpy.run_path(r'{setup_py}', run_name='__main__')"
+        )
+        cmd = [
+            venv_py, "-c", bootstrap, setup_py,
+            "--family", GLIMMER_FAMILY, "--model", build,
+            "--gguf-dir", GLIMMER_MODEL_DIR, "--models-dir", folder_paths.models_dir,
+            "--port", str(GLIMMER_PORT), "--no-browser", "--no-start", "--yes",
+        ]
+        env = os.environ.copy()
+        # bundle home() 只在 CONTROL 模式认 STRATA_INSTALL_DIR；配置/tokenizer 落 install。
+        env["STRATA_INSTALL_DIR"] = install
+        env["STRATA_CONTROL_INSTALL"] = "1"
+        # component:strata-glimmer 要靠它在 engines/shapes/glimmer 下解析到本机引擎。
+        env.setdefault("STRATA_COMPONENTS_DIR", os.path.join(_PLUGIN_DIR, "engines"))
+        with open(log_path, "a", encoding="utf-8", errors="replace") as lf:
+            lf.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} glimmer setup build={build} ---\n")
+            try:
+                p = subprocess.Popen(cmd, cwd=install, env=env,
+                                     stdout=lf, stderr=subprocess.STDOUT)
+                p.wait(timeout=300)
+                rc = p.returncode
+            except subprocess.TimeoutExpired:
+                raise RuntimeError(f"setup.py 超时 (300s), 日志: {log_path}")
+        if rc != 0:
+            raise RuntimeError(f"setup.py failed rc={rc}, see {log_path}")
+        if not os.path.isfile(json_file):
+            raise FileNotFoundError(f"setup.py finished but no config: {json_file}")
+        return json_file
+
+    # ---------- ensure running ----------
+    @classmethod
+    def ensure_running(cls, wait_timeout=1800.0, poll_interval=3.0):
+        target, _gguf = cls._scan()
+        _h = cls.health(timeout=1.0)
+        # 端口上已有健康且带模型的服务就认账，不论进程是不是本实例拉起的。
+        if (_h.get("ok") and _h.get("models")
+                and not (cls._proc is not None and cls._proc.poll() is None
+                         and cls._active_build not in (None, target))):
+            return True, f"already_running ({cls._active_build or target or '?'})"
+
+        if not target:
+            return False, ("No Muse-Glimmer 1.5 30B main GGUF found under models/LLM/glimmer/. "
+                            "Download the main GGUF plus mmproj- and dflash- sidecars there first.")
+
+        with cls._lock:
+            _h2 = cls.health(timeout=1.0)
+            if (cls._proc is not None and cls._proc.poll() is None
+                    and cls._active_build == target and _h2.get("ok") and _h2.get("models")):
+                return True, f"already_running ({target})"
+
+            install = StrataManager.find_install()
+            if not install:
+                return False, ("No Strata engine install found. Run the Qwen3.8-Flash-Next "
+                                "backend once to install the Strata runtime, then retry.")
+            control = _glimmer_control_dir()
+            if not control:
+                return False, "No Strata Control bundle with serve/server.py found."
+
+            try:
+                json_file = cls._ensure_config(install, control, target)
+            except Exception as e:
+                return False, f"Glimmer config generation failed: {type(e).__name__}: {e}"
+
+            # 切换 build 时先停旧实例，释放端口与显存。
+            if cls._proc is not None and cls._proc.poll() is None and cls._active_build != target:
+                print(f"[BSAI-LLM-Strata] Glimmer 切换模型: {cls._active_build} -> {target}")
+                cls._stop()
+                time.sleep(2)
+
+            server_py = os.path.join(control, "serve", "server.py")
+            if not os.path.isfile(server_py):
+                return False, f"serve/server.py missing in control: {control}"
+            venv_py = StrataManager.ensure_strata_venv() or sys.executable
+
+            env = os.environ.copy()
+            env.setdefault("STRATA_COMPONENTS_DIR", os.path.join(_PLUGIN_DIR, "engines"))
+            creationflags = subprocess.CREATE_NEW_CONSOLE if sys.platform == "win32" else 0
+            try:
+                cls._proc = subprocess.Popen(
+                    [venv_py, server_py, "--engine", "strata", "--config", json_file,
+                     "--port", str(GLIMMER_PORT)],
+                    cwd=install, env=env, creationflags=creationflags, close_fds=True,
+                )
+            except Exception as e:
+                return False, f"failed to start strata-glimmer: {type(e).__name__}: {e}"
+
+            deadline = time.time() + wait_timeout
+            while time.time() < deadline:
+                time.sleep(poll_interval)
+                h = cls.health(timeout=2.0)
+                if h.get("ok") and h.get("models"):
+                    cls._active_build = target
+                    print(f"[BSAI-LLM-Strata] Glimmer 引擎就绪 @{GLIMMER_PORT}: {h.get('models')}")
+                    return True, f"started_and_ready @{GLIMMER_PORT}"
+                if cls._proc.poll() is not None:
+                    return False, ("The Glimmer service process exited. "
+                                   "See glimmer-setup.log / strata-glimmer-*.log.")
+            return False, f"timed out waiting for Glimmer to start ({wait_timeout:.0f}s)."
+
+    # ---------- process control ----------
+    @classmethod
+    def _stop(cls, timeout=15.0):
+        proc = cls._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(timeout)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+            if proc.poll() is None:
+                try:
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                                   capture_output=True, timeout=10)
+                except Exception:
+                    pass
+        cls._proc = None
+        cls._model_ids = []
+
+    @classmethod
+    def stop(cls):
+        cls._stop()
+        return {"ok": True}
 
 
 # ---------------------------------------------------------------------------
@@ -5773,6 +6051,7 @@ def stop_all_running_engines(except_label=None, release_cache=True, verbose=True
         ("BSAI Nemotron", NemotronManager, NEMOTRON_PORT),
         ("BSAI Flint", FlintManager, FLINT_PORT),
         ("BSAI DeepSeek", DeepSeekManager, DEEPSEEK_PORT),
+        ("BSAI Glimmer", getattr(sys.modules[__name__], "GlimmerManager", None), GLIMMER_PORT),
         ("BSAI Qwen4", getattr(sys.modules[__name__], "Qwen4Manager", None), QWEN4_PORT),
     ]
     stopped = []
@@ -5826,8 +6105,8 @@ def stop_all_running_engines(except_label=None, release_cache=True, verbose=True
 
 __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "StrataManager",
            "NInferManager", "NemotronManager", "FlintManager", "DeepSeekManager",
-           "StrataQ4Manager", "BasaltManager",
+           "StrataQ4Manager", "BasaltManager", "GlimmerManager",
            "setup_web_routes", "stop_all_running_engines",
            "DEFAULT_STRATA_BASE_URL", "DEFAULT_STRATA_MODEL", "NINFER_BASE_URL",
            "NINFER_PORT", "NEMOTRON_BASE_URL", "NEMOTRON_PORT",
-           "DEEPSEEK_BASE_URL", "DEEPSEEK_PORT"]
+           "DEEPSEEK_BASE_URL", "DEEPSEEK_PORT", "GLIMMER_BASE_URL", "GLIMMER_PORT"]
