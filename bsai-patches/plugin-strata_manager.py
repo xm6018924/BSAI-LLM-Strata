@@ -4394,6 +4394,102 @@ def _glimmer_control_dir():
     return max(cands, key=lambda d: (1 if _is_bundle(d) else 0, _vkey(d)))
 
 
+# Glimmer run-config 自愈：换机 / 整包拷贝后，旧 json 里写死的上一台机绝对路径
+# （旧版本目录、别的盘符 pack、旧 bundle cwd）按本机 models 目录与插件根重接。
+# 与主档 _heal_main_route_cfg 同口径：只在文件真的改了时落盘，并留 .bak_before_glimmer_heal。
+_GLIMMER_PATH_FLAGS = ("--model", "--draft", "--mmproj")
+
+
+def _heal_glimmer_json_cfg(json_file):
+    """把旧 Glimmer run config 里的失效绝对路径重接到本机；返回改动说明列表（空=无需改）。"""
+    if not os.path.isfile(json_file):
+        return []
+    try:
+        with open(json_file, encoding="utf-8-sig") as fh:
+            cfg = json.load(fh)
+    except Exception:
+        return []
+
+    local = {}
+    if os.path.isdir(GLIMMER_MODEL_DIR):
+        for name in os.listdir(GLIMMER_MODEL_DIR):
+            p = os.path.join(GLIMMER_MODEL_DIR, name)
+            if os.path.isfile(p):
+                local[name.lower()] = p
+
+    def _remap(val):
+        if not val or not isinstance(val, str) or val.startswith("component:"):
+            return val, False
+        if os.path.isabs(val) and os.path.isfile(val):
+            return val, False
+        base = os.path.basename(val.replace("/", os.sep)).lower()
+        cand = local.get(base)
+        return (cand, True) if cand else (val, False)
+
+    changed = []
+
+    def _rewrite_args(args):
+        args = [str(a) for a in (args or [])]
+        for i, a in enumerate(args):
+            if i and args[i - 1] in _GLIMMER_PATH_FLAGS:
+                nv, ok = _remap(a)
+                if ok:
+                    args[i] = nv
+                    changed.append(f"{args[i-1]} → 本机 {os.path.basename(nv)}")
+        return args
+
+    cfg["args"] = _rewrite_args(cfg.get("args"))
+    cfg["args_written"] = _rewrite_args(cfg.get("args_written"))
+
+    for key in ("glimmer_mmproj", "glimmer_draft"):
+        v = cfg.get(key)
+        nv, ok = _remap(v)
+        if ok:
+            cfg[key] = nv
+            changed.append(f"{key} → 本机 {os.path.basename(nv)}")
+
+    if str(cfg.get("cwd") or ".") != ".":
+        cfg["cwd"] = "."
+        changed.append('cwd = "."')
+
+    want_log = os.path.join(_PLUGIN_DIR, os.path.basename(json_file).replace(".json", ".log"))
+    if str(cfg.get("log") or "") != want_log:
+        cfg["log"] = want_log
+        changed.append("log 改回插件根")
+
+    tok = cfg.get("tokenizer")
+    if tok and isinstance(tok, str) and os.path.isabs(tok) and not os.path.isdir(tok):
+        cfg["tokenizer"] = ""
+        changed.append("tokenizer 失效绝对路径已清除")
+
+    env_gpu = os.environ.get("BSAI_GLIMMER_GPU", "").strip()
+    if env_gpu and str(cfg.get("gpu") or "0") != env_gpu:
+        cfg["gpu"] = int(env_gpu) if env_gpu.isdigit() else env_gpu
+        changed.append(f"gpu = {cfg['gpu']}（环境变量）")
+    env_vis = os.environ.get("BSAI_GLIMMER_VISION", "").strip().lower()
+    if env_vis in ("gpu", "cpu"):
+        if str(cfg.get("glimmer_vision_device") or "") != env_vis:
+            cfg["glimmer_vision_device"] = env_vis
+            changed.append(f"vision-device = {env_vis}（环境变量）")
+        for i, a in enumerate(cfg["args"]):
+            if a == "--vision-mode" and i + 1 < len(cfg["args"]):
+                if cfg["args"][i + 1] != env_vis:
+                    cfg["args"][i + 1] = env_vis
+                    changed.append("--vision-mode 跟随环境变量")
+
+    if not changed:
+        return changed
+    try:
+        bak = json_file + ".bak_before_glimmer_heal"
+        if not os.path.exists(bak):
+            shutil.copy2(json_file, bak)
+        with open(json_file, "w", encoding="utf-8") as fh:
+            json.dump(cfg, fh, ensure_ascii=False, indent=4)
+    except OSError as e:
+        print(f"[BSAI-LLM-Strata] Glimmer 配置写盘失败（本次按内存里改好的用）: {e}")
+    return changed
+
+
 class DeepSeekManager:
     """Auto-discover DeepSeek-V4.1-Flash GGUF shards under models/LLM/DeepSeek,
     run Strata's setup.py with --family deepseek41, start the strata-dsv41
@@ -4801,6 +4897,7 @@ class GlimmerManager:
         bootstrap, because the embedded Python is isolated .pth layout)."""
         json_file = os.path.join(install, f"strata-glimmer-{build.lower()}.json")
         if os.path.isfile(json_file):
+            _heal_glimmer_json_cfg(json_file)
             return json_file
 
         setup_py = os.path.join(control, "setup.py")
@@ -4877,6 +4974,11 @@ class GlimmerManager:
 
             try:
                 json_file = cls._ensure_config(install, control, target)
+                healed = _heal_glimmer_json_cfg(json_file)
+                if healed:
+                    print("[BSAI-LLM-Strata] Glimmer 配置已按本机自愈:")
+                    for line in healed:
+                        print(f"[BSAI-LLM-Strata]   · {line}")
             except Exception as e:
                 return False, f"Glimmer config generation failed: {type(e).__name__}: {e}"
 

@@ -91,6 +91,30 @@ def _control_dir_for(role):
 WEB_DIR = INSTALL_DIR / "serve" / "web"
 
 
+def _find_brand_logo():
+    """按多候选顺序找 BSAI 品牌图标，返回存在的第一个 Path，都没有返回 None。
+
+    候选：当前 control 目录 serve/web/、插件根 bsai-patches/、插件根 web/、
+    插件根 serve/web/；png 优先，找不到再退 .ico。这样无论管理器跑在源码态
+    Strata/ 还是某个 Strata-0.1.9x bundle 里，品牌图标都不会 404 裂图。
+    """
+    candidates = []
+    for base in (INSTALL_DIR, INSTALL_DIR.parent):
+        candidates += [
+            base / "serve" / "web" / "bsai-logo.png",
+            base / "bsai-patches" / "serve-web-bsai-logo.png",
+            base / "web" / "bsai-logo.png",
+            base / "web" / "bsai-logo.ico",
+        ]
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
 def _main_run_configs():
     """主档（Q2_0/IQ2_XS/IQ3_XXS/IQ3_S）的 run config 路径。
 
@@ -1140,6 +1164,108 @@ def _ensure_setup_json(model_name, json_file, role="main"):
     return True
 
 
+# Glimmer run-config 自愈：换机 / 整包拷贝后，旧 json 里写死的上一台机绝对路径
+# （v44 目录、G 盘 pack、旧 bundle cwd）在这里按本机 models 目录与插件根重接。
+# 与主档 repair_engine_bind 同口径：只在文件真的改了时落盘，并留 .bak_before_glimmer_heal。
+_GLIMMER_PATH_FLAGS = ("--model", "--draft", "--mmproj")
+
+
+def _heal_glimmer_json(json_file, control_dir=None):
+    """把旧 Glimmer run config 里的失效绝对路径重接到本机；返回改动说明列表（空=无需改）。"""
+    if not json_file.is_file():
+        return []
+    try:
+        cfg = json.loads(json_file.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return []
+
+    glim_dir = _glimmer_dir()
+    local: dict[str, Path] = {}
+    if glim_dir.is_dir():
+        for f in glim_dir.iterdir():
+            if f.is_file():
+                local[f.name.lower()] = f
+
+    def _remap(val):
+        """返回 (本机可用路径, 是否需要改)；找不到本地同名文件时保留原值并标记缺失。"""
+        if not val or not isinstance(val, str) or val.startswith("component:"):
+            return val, False
+        if os.path.isabs(val) and Path(val).is_file():
+            return val, False                      # 本机仍指得到，不动
+        base = os.path.basename(val.replace("/", os.sep)).lower()
+        cand = local.get(base)
+        if cand is not None:
+            return str(cand), True
+        return val, False                          # 本地缺权重：原值留给后续报错点名
+
+    changed: list[str] = []
+
+    def _rewrite_args(args):
+        args = [str(a) for a in (args or [])]
+        for i, a in enumerate(args):
+            if i and args[i - 1] in _GLIMMER_PATH_FLAGS:
+                nv, ok = _remap(a)
+                if ok:
+                    args[i] = nv
+                    changed.append(f"{args[i-1]} → 本机 {os.path.basename(nv)}")
+        return args
+
+    cfg["args"] = _rewrite_args(cfg.get("args"))
+    cfg["args_written"] = _rewrite_args(cfg.get("args_written"))
+
+    for key in ("glimmer_mmproj", "glimmer_draft"):
+        v = cfg.get(key)
+        nv, ok = _remap(v)
+        if ok:
+            cfg[key] = nv
+            changed.append(f"{key} → 本机 {os.path.basename(nv)}")
+
+    # cwd 固定回 "."：旧配置可能指到别的版本 bundle 目录，server 进程的 cwd 由 Popen 给定。
+    if str(cfg.get("cwd") or ".") != ".":
+        cfg["cwd"] = "."
+        changed.append('cwd = "."')
+
+    # 日志固定落在插件根，跟着包走，不写死上一台机的 Strata 目录。
+    want_log = str(INSTALL_DIR / json_file.name.replace(".json", ".log"))
+    if str(cfg.get("log") or "") != want_log:
+        cfg["log"] = want_log
+        changed.append("log 改回插件根")
+
+    # tokenizer：本机仍存在才保留；指向旧盘/旧目录的失效绝对路径清掉，交给服务端默认。
+    tok = cfg.get("tokenizer")
+    if tok and isinstance(tok, str):
+        if os.path.isabs(tok) and not Path(tok).is_dir():
+            cfg["tokenizer"] = ""
+            changed.append("tokenizer 失效绝对路径已清除")
+
+    # GPU 编号 / 视觉设备允许环境变量覆盖，避免写死 gpu0 / gpu 视觉绑死特定机型。
+    env_gpu = os.environ.get("BSAI_GLIMMER_GPU", "").strip()
+    if env_gpu and str(cfg.get("gpu") or "0") != env_gpu:
+        cfg["gpu"] = int(env_gpu) if env_gpu.isdigit() else env_gpu
+        changed.append(f"gpu = {cfg['gpu']}（环境变量）")
+    env_vis = os.environ.get("BSAI_GLIMMER_VISION", "").strip().lower()
+    if env_vis in ("gpu", "cpu"):
+        if str(cfg.get("glimmer_vision_device") or "") != env_vis:
+            cfg["glimmer_vision_device"] = env_vis
+            changed.append(f"vision-device = {env_vis}（环境变量）")
+        for i, a in enumerate(cfg["args"]):
+            if a == "--vision-mode" and i + 1 < len(cfg["args"]):
+                if cfg["args"][i + 1] != env_vis:
+                    cfg["args"][i + 1] = env_vis
+                    changed.append("--vision-mode 跟随环境变量")
+
+    if not changed:
+        return changed
+    try:
+        bak = json_file.with_suffix(json_file.suffix + ".bak_before_glimmer_heal")
+        if not bak.exists():
+            shutil.copy2(json_file, bak)
+        json_file.write_text(json.dumps(cfg, ensure_ascii=False, indent=4), encoding="utf-8")
+    except OSError as e:
+        print(f"[BSAI Manager] Glimmer 配置写盘失败（本次按内存里改好的用）: {e}")
+    return changed
+
+
 # ------------------------------------------------------------------ BSAI 联网搜索
 # 网页里的 SEARCH: 流程调用 GET /api/websearch?q=...；后端抓 Bing（国内可达，
 # DuckDuckGo/Google 直连会超时），只用标准库，8 秒超时，失败就返回空结果。
@@ -1478,7 +1604,12 @@ def restore_ui_patches():
         for base in dict.fromkeys(targets):
             dst = base / rel
             if not dst.parent.is_dir():
-                continue
+                # 换机/轻量包可能连 serve/web 目录都没落地：这里补建目录，
+                # 否则 logo / 界面被整段跳过，加载页只剩裂图。
+                try:
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                except OSError:
+                    continue
             if not dst.exists() or dst.stat().st_size != src.stat().st_size:
                 shutil.copy2(src, dst)
                 print(f"[BSAI Manager] UI 补丁已恢复: {name} -> {base.name}")
@@ -1827,6 +1958,11 @@ def start_strata(model_name):
         free_port(GLIMMER_PORT)
         json_file = INSTALL_DIR / f"strata-glimmer-{build.lower()}.json"
         _ensure_setup_json(model_name, json_file, role="main")
+        _healed = _heal_glimmer_json(json_file, _control_dir_for("main"))
+        if _healed:
+            print("[BSAI Manager] Glimmer 配置已按本机自愈:")
+            for line in _healed:
+                print(f"[BSAI Manager]   · {line}")
         server_py = _control_dir_for("main") / "serve" / "server.py"
         _vp = _find_venv_python()
         # 配置 exe 是 component:strata-glimmer，服务端要靠 STRATA_COMPONENTS_DIR
@@ -2261,11 +2397,10 @@ class ManagerHandler(http.server.BaseHTTPRequestHandler):
                         .replace("__REDIRECT_URL__", redirect_url))
             self.send_html(html)
         elif self.path == "/logo.png":
-            # Serve BSAI logo
-            logo_path = INSTALL_DIR / "serve" / "web" / "bsai-logo.png"
-            if not logo_path.exists():
-                logo_path = INSTALL_DIR / "bsai-patches" / "serve-web-bsai-logo.png"
-            if logo_path.exists():
+            # BSAI logo：按「control 目录 → 插件根 bsai-patches → 插件根 web」多候选回退，
+            # 不再依赖某一层固定目录（换机 / 只拷源码态 Strata/ 时也不会裂图）。
+            logo_path = _find_brand_logo()
+            if logo_path is not None:
                 self.send_response(200)
                 self.send_header("Content-Type", "image/png")
                 self.end_headers()

@@ -30,6 +30,8 @@
 
 **换机同步（其他电脑）**：`git pull` 只拿到代码、run-json 模板与补丁；control 包、`engines/`（含 `strata-glimmer.exe`）、权重目录都在 `.gitignore` 里，不会跟着拉。落地引擎：`python tools/upstream_sync.py apply --targets control engine shapes --shapes q4_lite glimmer`——`--shapes` 默认只补 q4_lite，**不显式写 `glimmer` 会跳过 Glimmer 形状引擎**。三份 GGUF 权重（见上表与 E 章）不由仓库或 `apply` 提供，需单独从 hf-mirror 下载到 `ComfyUI/models/LLM/glimmer/`（钉死 revision `50d3ef7c9a9df569ab7ada95cb9bd816bb9279e1`）。首切 8089 时管理器调 bundle `setup.py` 自动生成配置并导出 tokenizer 四件套；引擎或权重缺失时只报 not ready，不会后台自动下载。全家桶：`BSAI-MiniMAX-H3-Prompt` 的目录登记在独立仓库，需单独拉；`BSAI-ComfyUI-Magi-2` 的 `Muse-Glimmer (8089)` 预设落在被根 `.gitignore` 忽略的目录，无跟踪改动可推，新机需手动补。
 
+**跨机路径自愈与机型适配（2026-12-24）**：旧 `strata-glimmer-*.json` 若从别的机器/版本目录拷来，管理器在拉起前会按本机 `models/LLM/glimmer/` 目录重接 `--model/--draft/--mmproj` 与 `glimmer_mmproj/glimmer_draft`（按文件名匹配），把失效的 `cwd` 清回 `.`、日志固定到插件根、指向旧盘/旧目录的失效 tokenizer 路径清除；改动前留 `.bak_before_glimmer_heal`。所有路径都相对插件根/整合包根解析，分发包与跟踪源码里不写死盘符或版本目录。显卡适配：默认用第 0 块 GPU、视觉走 GPU；多卡或 CPU/集显机型可用环境变量覆盖——`BSAI_GLIMMER_GPU=1` 指定 GPU 编号，`BSAI_GLIMMER_VISION=cpu` 把视觉侧车降到 CPU（`gpu` 为 GPU）。BSAI 品牌图标按 `control 目录 → 插件根 bsai-patches → 插件根 web` 多候选回退，缺 `serve/web` 目录时自动补建，不再裂图。
+
 **English**: the **Meta Muse-Glimmer 1.5 30B** model is wired in as a new tier (`glimmer`, family `glimmer`, arch `muse-glimmer`) following upstream `glimmer_family.py`, served by the `strata-glimmer` **0.1.93** engine (Windows x64 / CUDA13, archs sm_75/80/86/89/90/120/compute_120, min driver 580.65) at `http://127.0.0.1:8089/v1`. Port 8085 is already taken by Nemotron, so glimmer gets **8089**.
 
 **Weights** (`ComfyUI/models/LLM/glimmer/`, Apache-2.0: main GGUF + mmproj vision sidecar + DFlash-2 draft sidecar):
@@ -49,6 +51,8 @@ The manager recognizes 12 main builds (IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S / NVFP4 
 **Sources**: engine package from GitHub release `Niko1221/Strata` v0.2.41 (`strata-glimmer-0.1.93-windows-x86_64-cuda-cuda13.tar.gz`); weights from the hf-mirror `ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF` (pinned revision `50d3ef7c9a9df569ab7ada95cb9bd816bb9279e1`).
 
 **On another PC**: `git pull` only brings code, run-json templates and patches; the control bundle, `engines/` (including `strata-glimmer.exe`) and the weights dir are git-ignored and are not pulled. To land the engine: `python tools/upstream_sync.py apply --targets control engine shapes --shapes q4_lite glimmer` — the default `--shapes` only installs q4_lite, so **omitting `glimmer` skips the Glimmer shape engine**. The three GGUF weights (table above / chapter E) are not shipped by the repo or `apply`; download them separately from the hf-mirror into `ComfyUI/models/LLM/glimmer/` (pinned revision `50d3ef7c9a9df569ab7ada95cb9bd816bb9279e1`). On the first switch to 8089 the manager calls the bundle `setup.py` to generate the config and export the tokenizer quartet; a missing engine or weights reports not-ready only — there is no background auto-download. Consumer plugins: the `BSAI-MiniMAX-H3-Prompt` directory registry lives in its own repo and must be pulled separately; the `BSAI-ComfyUI-Magi-2` `Muse-Glimmer (8089)` preset sits in a root-`.gitignore`-ignored directory with no tracked change to push, so add it manually on a new PC.
+
+**Cross-machine path self-heal & hardware adaptation (2026-12-24)**: if an old `strata-glimmer-*.json` was copied from another PC or an older version dir, the manager re-binds `--model/--draft/--mmproj` and the `glimmer_mmproj/glimmer_draft` fields to the local `models/LLM/glimmer/` folder (matched by filename) before launch; a stale `cwd` is reset to `.`, the log is fixed to the plugin root, and a tokenizer path pointing at a missing old drive/dir is cleared. A `.bak_before_glimmer_heal` backup is kept before any write. All paths resolve relative to the plugin / integration root; no drive letter or version dir is baked into the distribution or tracked source. GPU adaptation: GPU 0 and on-GPU vision are the defaults; on multi-GPU, CPU-only or iGPU machines the defaults can be overridden by env vars — `BSAI_GLIMMER_GPU=1` picks the GPU index, `BSAI_GLIMMER_VISION=cpu` moves the vision sidecar to CPU (`gpu` keeps it on GPU). The BSAI brand logo resolves through a candidate list (control dir → plugin-root `bsai-patches` → plugin-root `web`) and the missing `serve/web` dir is created automatically, so the logo never renders as a broken image.
 
 ### Strata 0.2.41 全组件升级（2026-12-24）/ control 0.1.93 + main engine 0.1.93 + q4_lite 0.1.93
 
@@ -467,6 +471,92 @@ Qwen-only users are unaffected: the DeepSeek files are optional, and port 8080 /
 >
 > **DeepSeek-V4.1-Flash / DeepSeek 模型**: 需要 24 GB 可用显存、≥ 64 GB 内存、约 257 GB 磁盘（2.00bpw），
 > 详见上文的「Latest release / 最新版本」章节。Qwen 的最低配置不变。
+
+---
+
+## Cross-machine setup (new PC / different GPU) / 换机通用下载·安装·启用全流程
+
+> **English** — This plugin is built to be portable: no source file references a drive letter or an old package folder. All runtime paths are resolved relative to the plugin / ComfyUI root at startup, and a config copied from another machine is healed automatically. This section is the from-zero flow for a brand-new computer or a different GPU.
+>
+> **中文** — 本插件按可移植口径开发：源码里不写死盘符或旧版本目录；所有运行时路径在启动时按插件根 / ComfyUI 根相对解析，从别的机器拷来的旧配置会被自动纠偏。下面是全新电脑或不同显卡机型从零开始的完整流程。
+
+### What ships in git vs what you land per machine / 仓库带什么、每台机器要落什么
+
+| 类别 | 是否进 git | 说明 |
+|---|---|---|
+| 插件代码、run-json 模板、UI 补丁、本 README | 是 | clone / pull 即得 |
+| control 运行时包（`Strata/`） | 否（`.gitignore`） | 换机后由 `upstream_sync.py apply` 重新落地 |
+| 主引擎 / q4_lite / Glimmer 引擎二进制（`engines/`） | 否（`.gitignore`） | 按引擎包重新落地，不随代码分发 |
+| 模型权重、pack、tokenizer | 否 | 放到本机 `ComfyUI/models/LLM/` 下对应目录（见下文） |
+
+### Step 1 — Check prerequisites / 核对环境
+
+- Windows 10/11 x64；NVIDIA GPU（≥16 GB 显存，24 GB+ 推荐；DeepSeek 档需 24 GB 显存 + ≥64 GB 内存）。
+- 嵌入式/便携 Python 3.10–3.14；磁盘预留权重 + 运行时体积。
+- AMD / Intel Arc / 纯 CPU 机型不在 Strata 引擎支持范围内。
+
+### Step 2 — Install the plugin / 安装插件
+
+通过 ComfyUI Manager 安装，或 clone 到 `custom_nodes/`（**不需要** `--recursive`，引擎不在仓库里）：
+
+```bash
+cd ComfyUI/custom_nodes
+git clone https://github.com/xm6018924/BSAI-LLM-Strata.git
+```
+
+### Step 3 — Place the weights / 摆放权重
+
+权重放到 ComfyUI 根目录下的相对位置，**不要放系统盘（C:）**，也不要改动模型子目录名：
+
+| 模型族 | 相对目录（相对 ComfyUI 根） |
+|---|---|
+| Qwen3.8-Flash-Next | `models/LLM/Qwen3.8-Flash-Next/` |
+| DeepSeek V4.1 1214 | `models/LLM/DeepSeek/`（权重 + pack） |
+| Qwen4-35B-A3B `.strata` | `models/LLM/Qwen4/`（按本机既有结构） |
+| Muse-Glimmer 1.5 30B | `models/LLM/glimmer/`（主模型 + mmproj + DFlash 草稿三件套） |
+
+### Step 4 — Land control + engine binaries / 落地 control 与引擎
+
+control 与引擎二进制在 `.gitignore` 内，换机后用自带同步工具重新拉取（不手工解压覆盖）：
+
+```powershell
+python tools/upstream_sync.py check                                   # 看上游版本 vs 本地
+python tools/upstream_sync.py apply --targets control engine shapes --shapes q4_lite glimmer
+python tools/upstream_sync.py verify                                  # 全项校验
+```
+
+Glimmer 引擎包取 GitHub release `Niko1221/Strata` 对应版本的 `strata-glimmer-<ver>-windows-x86_64-cuda-cuda13.tar.gz`；`--shapes` 不显式写 `glimmer` 会跳过该形状引擎。
+
+### Step 5 — Restart ComfyUI and let it self-configure / 重启并自动配置
+
+重启 ComfyUI 后，管理器会自动：检测模型目录 → 定位引擎二进制 → 识别可用量化档位 → 按**本机真实路径**重新生成 run config 与启动脚本。在任一 BSAI 节点把后端选成对应引擎即按需自动拉起，无需手动开服务。
+
+### Step 6 — Multi-GPU / iGPU / CPU-vision adaptation / 多卡与视觉设备适配
+
+引擎不写死 `gpu0`。需要选卡或把视觉侧车降到 CPU 时，用环境变量覆盖（Glimmer 档）：
+
+| 环境变量 | 作用 | 取值 |
+|---|---|---|
+| `BSAI_GLIMMER_GPU` | 指定推理所用 GPU 编号 | 如 `0`、`1` |
+| `BSAI_GLIMMER_VISION` | 视觉侧车运行设备 | `gpu`（默认）/ `cpu`（集显、弱显卡机型） |
+
+> 其它档位仍继承 Strata 引擎的 NVIDIA/CUDA 前提；环境变量只覆盖 Glimmer 档的选卡与视觉设备。
+
+### Step 7 — What happens to a config copied from another PC / 旧配置如何自愈
+
+从旧机器整包拷来的 run json，只要里面的路径在本机失效，管理器在拉起前会自动纠偏，**不需要手改**：
+
+- 按文件名在本机 `models/LLM/<family>/` 下重新匹配 `--model / --draft / --mmproj`（含镜像字段 `glimmer_mmproj / glimmer_draft`）；
+- 失效的 `cwd` 清回 `.`，日志固定写到插件根；指向旧盘 / 旧目录的失效 `tokenizer` 字段清空；
+- 写盘前先留 `.bak_before_heal` 备份，仅在确有改动时落盘。
+
+### Step 8 — Brand logo / 品牌图标
+
+BSAI logo 按多候选顺序解析：当前 control 目录 `serve/web/` → 插件根 `bsai-patches/` → 插件根 `web/`（png 优先、ico 兜底）；目标目录缺失时自动补建再拷贝。若安装后等待页图标裂图，先重启一次 ComfyUI 让回补逻辑跑完。
+
+### Step 9 — Verify / 验收
+
+在管理器工作台选中目标档位，健康探针通过后，任一支持 OpenAI 格式的节点即可调用 `http://127.0.0.1:<port>/v1`。端口表：8080 Strata-Qwen / 8082 Flint / 8083 DeepSeek / 8084 Qwen4 GGUF / 8085 Nemotron / 8086 Qwen4 `.strata` / 8087 Basalt 代理 / 8088 Basalt 本体 / **8089 Glimmer**。常见起不来的原因与排查见文末「Troubleshooting / 常见问题」。
 
 ---
 
