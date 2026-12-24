@@ -47,3 +47,8 @@ tools/.cache/
 _cache/
 # GGUF 元数据原地改写的原始字节备份
 _logs/*.bin
+
+# 启动自愈的本机状态（每台机器不同，不入库）
+_logs/env_profile.json
+_logs/env_bootstrap.json
+_logs/env_bootstrap.log

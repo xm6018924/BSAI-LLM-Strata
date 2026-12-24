@@ -102,6 +102,23 @@ def _generate_strata_launcher():
 _generate_strata_launcher()
 
 
+def _bootstrap_environment():
+    """换机自适应：后台补 control / 引擎、修 run config 的引擎绑定与显存参数、避让端口。
+
+    只碰插件自己目录（engines/、Strata-*/、Strata\\*.json、根目录 strata-*-run-*.json）；
+    不碰启动器、不写环境变量、不动 ComfyUI 主程序。默认延后 8 秒、后台线程执行，
+    ComfyUI 启动不受影响；`BSAI_STRATA_AUTOHEAL=0` 可关掉，两次自动跑最小间隔 6 小时。
+    """
+    try:
+        from .bsai_env_bootstrap import start_background
+        start_background("comfyui-startup")
+    except Exception as e:
+        log.warning(f"[BSAI-LLM-Strata] env bootstrap skipped: {e}")
+
+
+_bootstrap_environment()
+
+
 __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "WEB_DIRECTORY",
            "StrataManager", "NemotronManager", "DEFAULT_STRATA_BASE_URL",
            "DEFAULT_STRATA_MODEL", "NEMOTRON_BASE_URL"]

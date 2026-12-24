@@ -952,20 +952,48 @@ def cmd_prune(args) -> int:
     return 0
 
 
+def cmd_bootstrap(args) -> int:
+    """换机自适应引导：探测本机硬件 → 选对引擎变体 → 缺什么装什么 → 修 run config。
+
+    真正的实现放在插件根的 bsai_env_bootstrap.py（ComfyUI 启动时也调它），这里只做转发，
+    保证“手动一条命令”和“开机自动”走的是同一套逻辑。
+    """
+    import importlib.util
+
+    path = ROOT / "bsai_env_bootstrap.py"
+    spec = importlib.util.spec_from_file_location("bsai_env_bootstrap", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault("bsai_env_bootstrap", mod)
+    spec.loader.exec_module(mod)
+    argv = ["plan" if getattr(args, "plan_only", False) else "apply"]
+    if getattr(args, "no_download", False):
+        argv.append("--no-download")
+    if getattr(args, "upgrade", False):
+        argv.append("--upgrade")
+    if getattr(args, "shapes", None):
+        argv += ["--shapes"] + list(args.shapes)
+    if getattr(args, "json", False):
+        argv.append("--json")
+    return mod.main(argv)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="BSAI Strata 上游自动跟踪/同步")
-    ap.add_argument("command", choices=["check", "apply", "verify", "status", "prune"])
+    ap.add_argument("command", choices=["check", "apply", "verify", "status", "prune", "bootstrap"])
     ap.add_argument("--no-cache", action="store_true", help="忽略 1 小时 feed 缓存")
     ap.add_argument("--targets", nargs="*", help="apply 只做这些：control engine shapes dsv41")
     ap.add_argument("--shapes", nargs="*", help="要同步的形状引擎（默认只 q4_lite）")
     ap.add_argument("--dsv41", action="store_true", help="连 dsv41 引擎一起升（默认不动）")
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--no-bind", action="store_true", help="不改主档 run config 的 exe")
+    ap.add_argument("--no-download", action="store_true", help="bootstrap 只修本地，不下载")
+    ap.add_argument("--plan-only", action="store_true", help="bootstrap 只算计划，不动盘")
+    ap.add_argument("--upgrade", action="store_true", help="bootstrap 连已能跑的档一起升到 feed 最新")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--keep", type=int, default=3)
     args = ap.parse_args(argv)
     return {"check": cmd_check, "apply": cmd_apply, "verify": cmd_verify,
-            "status": cmd_status, "prune": cmd_prune}[args.command](args)
+            "status": cmd_status, "prune": cmd_prune, "bootstrap": cmd_bootstrap}[args.command](args)
 
 
 if __name__ == "__main__":

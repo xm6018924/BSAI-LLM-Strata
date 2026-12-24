@@ -79,6 +79,30 @@ def _blocking_post_json(url, body_bytes, timeout=60.0, headers=None):
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
+def _env_guard(shape: str) -> tuple[bool, str]:
+    """起引擎前的最后一道换机自愈：本机缺引擎 / 算力或驱动不匹配时，先补再起。
+
+    只在引擎真的不可用时才走网络（正常机器是几次本地文件读，几十毫秒），
+    失败也只返回 (False, 原因)，绝不改写调用方传入的档位/采样参数。
+    `BSAI_STRATA_AUTOHEAL_DOWNLOAD=0` 可以关掉这里的自动下载（只报原因）。
+    """
+    try:
+        try:
+            from .bsai_env_bootstrap import ensure_for       # 插件内正常路径
+        except Exception:                                    # 被 importlib 单独加载时
+            import importlib.util as _ilu
+            import pathlib as _pl
+
+            _p = _pl.Path(__file__).resolve().parent / "bsai_env_bootstrap.py"
+            _spec = _ilu.spec_from_file_location("bsai_env_bootstrap", _p)
+            _mod = _ilu.module_from_spec(_spec)
+            _spec.loader.exec_module(_mod)
+            ensure_for = _mod.ensure_for
+        return ensure_for(shape)
+    except Exception as _e:                                  # noqa: BLE001
+        return True, f"env-guard 跳过: {_e}"
+
+
 DEFAULT_STRATA_HOST = "127.0.0.1"
 DEFAULT_STRATA_PORT = 8080
 DEFAULT_STRATA_BASE_URL = f"http://{DEFAULT_STRATA_HOST}:{DEFAULT_STRATA_PORT}/v1"
@@ -1318,6 +1342,10 @@ if errorlevel 1 pause
         h = cls.health(timeout=1.0)
         if h.get("ok"):
             return True, "already_running"
+
+        _env_ok, _env_msg = _env_guard("main")      # 换机后第一次起引擎：缺引擎就地补
+        if not _env_ok:
+            return False, _env_msg
 
         # The launcher only ever starts a pinned install.
         ok_pin, msg_pin = cls._verify_install_pin(cls.find_install())
@@ -4122,6 +4150,9 @@ class StrataQ4Manager:
     @classmethod
     def ensure_running(cls, wait_timeout=1200.0, poll_interval=2.0, model_label=None,
                        tier="Auto", ple="Auto", ctx=None, use_mtp=True, use_loop=False, gpu=0):
+        _env_ok, _env_msg = _env_guard("q4_lite")   # 8086 的引擎缺失/不适配本机显卡时先补
+        if not _env_ok:
+            return False, _env_msg
         try:
             want_ctx = int(ctx) if ctx and int(ctx) >= 512 else QWEN4S_DEFAULT_CTX
         except (TypeError, ValueError):
@@ -4649,6 +4680,9 @@ class DeepSeekManager:
     # ---------- ensure running ----------
     @classmethod
     def ensure_running(cls, wait_timeout=600.0, poll_interval=3.0, model_build=None):
+        _env_ok, _env_msg = _env_guard("glimmer")   # 8089 的引擎缺失/不适配本机显卡时先补
+        if not _env_ok:
+            return False, _env_msg
         target = model_build or cls.detect_build()
         _h = cls.health(timeout=1.0)
         # BSAI 2026-11-01: 端口上已有健康且带模型的服务就直接认账 —— 不论这个进程

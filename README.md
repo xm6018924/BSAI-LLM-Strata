@@ -8,6 +8,32 @@
 
 ## Latest release / 最新版本
 
+### 换机全自动引导：任何电脑 / 显卡 / 环境，放好文件就自动跑（2026-12-24）/ Zero-touch bootstrap on any PC, any GPU
+
+**中文** —— 新增插件内置的 `bsai_env_bootstrap.py`，ComfyUI 启动 8 秒后自动在后台跑一次（也可手动 `python bsai_env_bootstrap.py apply`），把“跟本机硬件绑定、又不能进仓库”的东西全部按本机实际情况生成，不再需要人执行 `apply`：
+
+- **探测**：平台（windows/linux/macos）× 显卡厂商（NVIDIA / AMD / Intel Arc / Apple）× 算力（`sm_120` / `sm_89` / `sm_86` / `sm_75`）× 驱动版本 × 显存 × 内存 × 卡数。
+- **选变体**：从上游 feed 里按“平台 + 厂商 + 算力∩archs + 驱动≥min_driver”挑唯一装得上的包——NVIDIA 走高驱动 `cuda13`、驱动偏旧自动退回 `cuda12`；AMD 走 `hip`、Intel Arc 走 `sycl`、macOS 走 `metal`；挑不到时写清每个候选被拒的原因（例如 `驱动 535.00 < 要求 580.65`），不会硬装错包。
+- **补二进制**：control 包体、主引擎、`q4_lite`、`glimmer` 引擎缺失就地下载并 sha256 校验（镜像按 gh-proxy → ghfast → 直连回退）；已经装好且适配本机的档**不重装、不升级**（要升才加 `--upgrade`）。
+- **修 run config**：只改“跑不动”的字段——失效的 `exe` 重新绑定到本机引擎（`component:` 引用解析不到时改相对路径）、失效的引擎 `lib_dirs` 补回、`vision.exe` 指到真实存在的那份、`--resident-budget-gib / --vram-reserve-mib / --kv-resident / --max-context / --prefill` 明显超出本机显存内存时才拉回合理区间、`gpu` 序号超过卡数改 0、端口被**非同族**进程占用时顺延；采样/档位参数（`--spec / --kv / --mtp / --expert-cache` 等）一律不动，改前留 `.bak_before_bootstrap`。
+- **日志与报告**：`_logs/env_bootstrap.log` 一行一条，`_logs/env_bootstrap.json` 落本机指纹与本次动作；全部就绪时只写一行“已就绪”，不改文件。
+- **开关**：`BSAI_STRATA_AUTOHEAL=0` 关掉启动自动跑；`BSAI_STRATA_AUTOHEAL_DOWNLOAD=0` 只修本地不下载；`BSAI_STRATA_AUTOHEAL_INTERVAL_H` 两次自动跑最小间隔（默认 6 小时）。手动入口：`python bsai_env_bootstrap.py plan|apply|report|probe`，或 `python tools/upstream_sync.py bootstrap [--plan-only] [--no-download] [--upgrade]`。
+- **运行期兜底**：`StrataManager` / `StrataQ4Manager`（8086）/ `GlimmerManager`（8089）在起引擎前先过一道 `_env_guard`：引擎缺失或不适配本机显卡时先补再起，补不上就返回原因，不会带着错配置硬起。
+
+**边界**：只改插件自己目录内的文件（`engines/`、`Strata-*/`、`Strata\*.json`、根目录 `strata-*-run-*.json`）；不碰启动器（.bat/.cmd/.ps1）、不写环境变量、不动 ComfyUI 主程序、不自动下载权重、不启停任何服务。
+
+**English** —— New built-in `bsai_env_bootstrap.py`. Eight seconds after ComfyUI starts it runs once in a background thread (or run it by hand: `python bsai_env_bootstrap.py apply`) and regenerates everything that is machine-bound and therefore cannot live in git:
+
+- **Probe**: platform (windows / linux / macos) × GPU vendor (NVIDIA / AMD / Intel Arc / Apple) × compute capability (`sm_120`, `sm_89`, …) × driver × VRAM × RAM × GPU count.
+- **Pick the variant**: from the upstream feed, the only package that satisfies platform + vendor + `archs ∩ local sm` + `driver ≥ min_driver` — NVIDIA gets `cuda13`, older drivers fall back to `cuda12`; AMD gets `hip`, Intel Arc `sycl`, macOS `metal`. When nothing fits, every rejection reason is printed (e.g. `driver 535.00 < required 580.65`) instead of installing the wrong build.
+- **Install binaries**: control bundle, main engine, `q4_lite`, `glimmer` engine are downloaded on demand with sha256 verification (mirror fallback gh-proxy → ghfast → direct). A tier that already fits this machine is left alone — no reinstall, no silent upgrade (`--upgrade` opts in).
+- **Repair run configs**: only what cannot run — dead `exe` rebound to the local engine (`component:` refs fall back to a relative path when unresolvable), dead engine `lib_dirs` restored, `vision.exe` pointed at a file that exists, `--resident-budget-gib / --vram-reserve-mib / --kv-resident / --max-context / --prefill` clamped only when they exceed this machine's VRAM/RAM, `gpu` index reset when there are fewer cards, ports shifted only when a **foreign** process holds them. Sampling/tier arguments (`--spec / --kv / --mtp / --expert-cache`, …) are never touched; a `.bak_before_bootstrap` copy is written first.
+- **Logs**: one line per action in `_logs/env_bootstrap.log`, machine fingerprint + actions in `_logs/env_bootstrap.json`. A healthy machine gets a single “ready” line and no file changes.
+- **Switches**: `BSAI_STRATA_AUTOHEAL=0` disables the startup run; `BSAI_STRATA_AUTOHEAL_DOWNLOAD=0` repairs locally only; `BSAI_STRATA_AUTOHEAL_INTERVAL_H` sets the minimum gap (6 h). Manual: `python bsai_env_bootstrap.py plan|apply|report|probe` or `python tools/upstream_sync.py bootstrap`.
+- **Runtime guard**: `StrataManager`, `StrataQ4Manager` (8086) and `GlimmerManager` (8089) call `_env_guard` before starting an engine — missing or non-fitting engine is fixed first, otherwise the start is refused with the reason instead of running a broken config.
+
+**Scope**: plugin-owned files only (`engines/`, `Strata-*/`, `Strata\*.json`, root `strata-*-run-*.json`); no launcher scripts, no environment variables, no changes to ComfyUI itself, no weight downloads, no service start/stop.
+
 ### 流式与 DSpark：参数已确认真正生效，但本机收益受 USB 盘限制（2026-12-24）/ DS4_STREAM + DSpark are now genuinely live — but the gain is capped by the external drive
 
 **中文**：两处“参数写了但没生效”已修好，并用引擎日志逐条证实。但**推翻上一版 README 的“5.3 倍”说法**——那个数字来自短请求 + prompt 缓存复用，不可稳定复现；用同一批 prompt 做严格 A/B 后，本机真实情况是：参数生效了，收益却很小，个别组合明确负收益。
@@ -517,15 +543,15 @@ Qwen-only users are unaffected: the DeepSeek files are optional, and port 8080 /
 | 类别 | 是否进 git | 说明 |
 |---|---|---|
 | 插件代码、run-json 模板、UI 补丁、本 README | 是 | clone / pull 即得 |
-| control 运行时包（`Strata/`） | 否（`.gitignore`） | 换机后由 `upstream_sync.py apply` 重新落地 |
-| 主引擎 / q4_lite / Glimmer 引擎二进制（`engines/`） | 否（`.gitignore`） | 按引擎包重新落地，不随代码分发 |
+| control 运行时包（`Strata/`） | 否（`.gitignore`） | 换机后由启动自愈自动落地（`bsai_env_bootstrap.py`），也可手动 `upstream_sync.py bootstrap` |
+| 主引擎 / q4_lite / Glimmer 引擎二进制（`engines/`） | 否（`.gitignore`） | 启动时按本机显卡算力/驱动自动选变体并落地，不随代码分发 |
 | 模型权重、pack、tokenizer | 否 | 放到本机 `ComfyUI/models/LLM/` 下对应目录（见下文） |
 
 ### Step 1 — Check prerequisites / 核对环境
 
 - Windows 10/11 x64；NVIDIA GPU（≥16 GB 显存，24 GB+ 推荐；DeepSeek 档需 24 GB 显存 + ≥64 GB 内存）。
 - 嵌入式/便携 Python 3.10–3.14；磁盘预留权重 + 运行时体积。
-- 本包内置 CUDA 构建，面向 NVIDIA GPU；AMD / Intel Arc / 纯 CPU 需走上游对应后端（Arc 走独立 XPU 构建），不由本包 CUDA 引擎直接承载。
+- 本包内置 CUDA 构建，Windows + NVIDIA 是主路径；换机自愈会对 AMD / Intel Arc / macOS 自动挑上游对应的 `hip` / `sycl` / `metal` 变体，但能不能出片仍取决于该厂商的驱动与权重是否齐备（Arc 另需独立 XPU 构建）。
 
 ### Step 2 — Install the plugin / 安装插件
 
@@ -547,21 +573,25 @@ git clone https://github.com/xm6018924/BSAI-LLM-Strata.git
 | Qwen4-35B-A3B `.strata` | `models/LLM/Qwen4/`（按本机既有结构） |
 | Muse-Glimmer 1.5 30B | `models/LLM/glimmer/`（主模型 + mmproj + DFlash 草稿三件套） |
 
-### Step 4 — Land control + engine binaries / 落地 control 与引擎
+### Step 4 — Restart ComfyUI: control + engines land themselves / 重启即自动落地 control 与引擎
 
-control 与引擎二进制在 `.gitignore` 内，换机后用自带同步工具重新拉取（不手工解压覆盖）：
+**中文** —— control 与引擎二进制在 `.gitignore` 内，但**不需要人再执行任何命令**：ComfyUI 启动 8 秒后，`bsai_env_bootstrap.py` 会在后台探测本机显卡、选出唯一装得上的变体、把缺的 control / 主引擎 / q4_lite / glimmer 下载并校验、修好 run config 的引擎绑定与显存参数。首次换机大约要拉 1.6 GB（control 66 MB + 主引擎 548 MB + q4_lite 562 MB + glimmer 580 MB，只拉本机 config 里用到的档）。
+
+想先看它要做什么、不下载：
 
 ```powershell
-python tools/upstream_sync.py check                                   # 看上游版本 vs 本地
-python tools/upstream_sync.py apply --targets control engine shapes --shapes q4_lite glimmer
-python tools/upstream_sync.py verify                                  # 全项校验
+python bsai_env_bootstrap.py plan            # 只打印计划（本机指纹 + 每档选哪个变体 + 体积）
+python bsai_env_bootstrap.py apply           # 立刻执行（与开机自动跑的是同一套逻辑）
+python tools/upstream_sync.py bootstrap      # 同上，走同步工具入口
 ```
 
-Glimmer 引擎包取 GitHub release `Niko1221/Strata` 对应版本的 `strata-glimmer-<ver>-windows-x86_64-cuda-cuda13.tar.gz`；`--shapes` 不显式写 `glimmer` 会跳过该形状引擎。
+**English** — Control and engine binaries are gitignored, but **nobody has to run anything**: eight seconds after ComfyUI starts, `bsai_env_bootstrap.py` probes the GPU, picks the only variant that fits, downloads and sha256-verifies the missing control / main engine / q4_lite / glimmer, then repairs the run configs. A fresh machine pulls roughly 1.6 GB (control 66 MB + main engine 548 MB + q4_lite 562 MB + glimmer 580 MB — only the tiers its own configs reference).
 
-### Step 5 — Restart ComfyUI and let it self-configure / 重启并自动配置
+To inspect the plan first, without downloading: `python bsai_env_bootstrap.py plan`, then `apply` (same code path as the startup run) or `python tools/upstream_sync.py bootstrap`.
 
-重启 ComfyUI 后，管理器会自动：检测模型目录 → 定位引擎二进制 → 识别可用量化档位 → 按**本机真实路径**重新生成 run config 与启动脚本。在任一 BSAI 节点把后端选成对应引擎即按需自动拉起，无需手动开服务。
+### Step 5 — Let it self-configure / 自动配置
+
+重启 ComfyUI 后，管理器会自动：检测模型目录 → 定位引擎二进制 → 识别可用量化档位 → 按**本机真实路径**重新生成 run config 与启动脚本；`bsai_env_bootstrap.py` 同时把引擎变体、`lib_dirs`、显存参数、端口按本机硬件摆对（详见上方 Latest release）。在任一 BSAI 节点把后端选成对应引擎即按需自动拉起，无需手动开服务；若引擎中途缺失，`StrataManager / StrataQ4Manager / GlimmerManager` 起引擎前还有一道 `_env_guard` 兜底。
 
 ### Step 6 — Multi-GPU / iGPU / CPU-vision adaptation / 多卡与视觉设备适配
 
@@ -581,6 +611,7 @@ Glimmer 引擎包取 GitHub release `Niko1221/Strata` 对应版本的 `strata-gl
 - 按文件名在本机 `models/LLM/<family>/` 下重新匹配 `--model / --draft / --mmproj`（含镜像字段 `glimmer_mmproj / glimmer_draft`）；
 - 失效的 `cwd` 清回 `.`，日志固定写到插件根；指向旧盘 / 旧目录的失效 `tokenizer` 字段清空；
 - 写盘前先留 `.bak_before_heal` 备份，仅在确有改动时落盘。
+- 引擎相关字段（`exe` / 引擎 `lib_dirs` / `vision.exe`）与显存参数由启动自愈 `bsai_env_bootstrap.py` 负责纠偏，改前留 `.bak_before_bootstrap`，同样只在确有改动时落盘。
 
 ### Step 8 — Brand logo / 品牌图标
 
