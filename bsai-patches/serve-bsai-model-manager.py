@@ -214,6 +214,43 @@ def repair_engine_bind():
             print(f"[BSAI Manager]   · {line}")
 
 
+def _env_bootstrap_for(model_name) -> None:
+    """任意启动入口（五个 .bat / ComfyUI 节点）都零操作换机：起服务前先按本机硬件摆对文件。
+
+    入口与档位的对应：IQ* / Q*_* → 主引擎；qwen4s → q4_lite 形状引擎；glimmer → glimmer 形状引擎；
+    deepseek / basalt / flint 不吃 Strata 引擎（或另有自己的引擎目录），这里跳过。
+
+    做的事就是 bsai_env_bootstrap.ensure_for：探测本机平台/厂商/算力/驱动，缺引擎按正确变体补装，
+    并把 run config 里失效的 exe / 引擎 lib_dirs / 超显存的参数 / 被占端口改回来。
+    只碰插件自己目录里的文件；不改启动器、不写环境变量、不动 ComfyUI 主程序。
+    """
+    low = str(model_name or "").strip().lower()
+    if low.startswith("qwen4s") or low.startswith("q4"):
+        shape = "q4_lite"
+    elif low.startswith("glimmer"):
+        shape = "glimmer"
+    elif low.startswith("deepseek"):
+        shape = "dsv41"                   # 引擎在 Strata\engine-dsv41 下，按 dsv41 包补
+    elif low.startswith(("iq", "q2", "q3", "q4_0", "q5", "q6", "q8", "auto", "q2_0", "q3_")):
+        shape = "main"                    # 主档量化标签：IQ2_XS / IQ3_S / Q2_0 …
+    else:
+        shape = None                      # basalt / flint：不吃 Strata 引擎，只保证 control 在
+    try:
+        import importlib.util as _ilu
+        import pathlib as _pl
+
+        _p = _pl.Path(__file__).resolve().parent.parent / "bsai_env_bootstrap.py"
+        if not _p.is_file():
+            return
+        _spec = _ilu.spec_from_file_location("bsai_env_bootstrap", _p)
+        _mod = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(_mod)
+        _ok, _msg = _mod.ensure_entry(shape)
+        print(f"[BSAI Manager] 环境自愈[{shape or 'control'}] {'ok' if _ok else '缺件'}：{_msg}")
+    except Exception as _e:               # noqa: BLE001
+        print(f"[BSAI Manager] 环境自愈跳过：{_e}")
+
+
 def best_ver_str(v):
     return ".".join(str(x) for x in v)
 
@@ -2569,6 +2606,8 @@ def main():
     # Get initial model from command line
     initial_model = sys.argv[1] if len(sys.argv) > 1 else "IQ3_XXS"
 
+    # 五个 .bat 与 ComfyUI 节点都从这里进：先按本机显卡把引擎/配置摆对，再谈启动
+    _env_bootstrap_for(initial_model)
     restore_ui_patches()
     # 引擎包放对位置后就不用再手工 bind：配置里指向不存在引擎的 exe 在开机时自愈
     repair_engine_bind()

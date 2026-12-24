@@ -42,6 +42,7 @@ import json
 import os
 import platform as _platform
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -321,7 +322,18 @@ def choose_package(feed: dict, section: str, shape: str | None, env: dict) -> tu
 
 # ------------------------------------------------------------------------------------- 安装
 def engine_root(shape: str) -> Path:
-    return ROOT / "engines" / "engine" if shape == "main" else ROOT / "engines" / "shapes" / shape / "engine"
+    if shape == "main":
+        return ROOT / "engines" / "engine"
+    if shape == "dsv41":                  # DeepSeek 引擎按上游约定跟 control 放一起
+        return ROOT / "Strata" / "engine-dsv41"
+    return ROOT / "engines" / "shapes" / shape / "engine"
+
+
+SECTION_OF = {"main": "engine", "dsv41": "dsv41"}
+
+
+def section_for(shape: str) -> str:
+    return SECTION_OF.get(shape, "shape_engines")
 
 
 def engine_dir_for(pkg: dict, shape: str) -> Path:
@@ -368,11 +380,11 @@ def ensure_engine(shape: str, feed: dict, env: dict, allow_download: bool,
         tag = f"{shape} 引擎 {newest['version']}（{newest['path'].name}）"
         if not upgrade:
             return {"shape": shape, "action": "ok", "detail": tag, "path": str(newest["path"])}
-        pkg, why = choose_package(feed, "engine" if shape == "main" else "shape_engines", None if shape == "main" else shape, env)
+        pkg, why = choose_package(feed, section_for(shape), None if shape in ("main", "dsv41") else shape, env)
         if pkg and _ver(pkg.get("version")) <= _ver(newest.get("version")):
             return {"shape": shape, "action": "ok", "detail": tag + " 已是 feed 最新", "path": str(newest["path"])}
-    pkg, why = choose_package(feed, "engine" if shape == "main" else "shape_engines",
-                              None if shape == "main" else shape, env)
+    pkg, why = choose_package(feed, section_for(shape),
+                              None if shape in ("main", "dsv41") else shape, env)
     if not pkg:
         return {"shape": shape, "action": "no-package", "detail": f"{shape}: {why}"}
     dest = engine_dir_for(pkg, shape)
@@ -741,6 +753,7 @@ def plan(allow_download: bool = True, upgrade: bool = False, shapes: list[str] |
     env = probe()
     sync = _sync()
     items: list[dict] = []
+    items.append({"kind": "manager", **ensure_manager()})
     try:
         feed = sync.fetch_feed()
         offline = ""
@@ -902,6 +915,56 @@ def ensure_for(shape: str, allow_download: bool | None = None) -> tuple[bool, st
     except Exception as e:                # noqa: BLE001
         return False, f"{shape} 自动补装失败：{e}"
     return bool(rep.get("ready", {}).get(shape)), f"{shape}: {rep.get('ready', {}).get(shape) or '仍缺失'}"
+
+
+def ensure_manager() -> dict:
+    """让「直接双击服务启动器」在全新机器上也有入口：`Strata\\bsai_model_manager.py` 缺失就从补丁本还原。
+
+    启动器只会找 `Strata\\bsai_model_manager.py`；全新克隆的机器上 `Strata\\`（被 .gitignore）可能整目录都在
+    包里，缺了管理器时 .bat 只会喊 Manager not found。补丁本是跟踪文件，直接还原即可，内容与仓库一致。
+    """
+    dst = ROOT / "Strata" / "bsai_model_manager.py"
+    if dst.is_file():
+        return {"action": "ok", "detail": "管理器在位", "path": str(dst)}
+    src = ROOT / "bsai-patches" / "serve-bsai-model-manager.py"
+    if not src.is_file():
+        return {"action": "no-package", "detail": "管理器缺失，且没有可还原的补丁本"}
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+        return {"action": "install", "detail": "已从补丁本还原 Strata/bsai_model_manager.py", "path": str(dst)}
+    except Exception as e:                # noqa: BLE001
+        return {"action": "no-package", "detail": f"还原管理器失败：{e}"}
+
+
+def ensure_entry(shape: str | None = None, allow_download: bool | None = None) -> tuple[bool, str]:
+    """外部启动入口（五个 .bat 服务启动器）用：control 是所有档共用的，必补；给了 shape 再连带补该档引擎。
+
+    本机已经有 → 只读本地、不联网，毫秒级返回；缺件才联网补装。shape=None 表示只管 control
+    （Basalt / Flint 这类不吃 Strata 引擎的档，只要有 control 提供 API 就能起来）。
+    """
+    env = probe()
+    sync = _sync()
+    ensure_manager()                     # 全新机器上先保证启动器能找到入口文件
+    ctrls = sync.controls()
+    have_ctrl = any(c.get("usable") for c in ctrls) or any(
+        (Path(c["path"]) / "serve" / "server.py").is_file() for c in ctrls)
+    have_shape = True if not shape else any(_engine_fits(e, env)[0] for e in _installed(shape, sync))
+    if have_ctrl and have_shape:
+        ctrl_best = max(ctrls, key=lambda c: c["key"])["dir"] if ctrls else "control"
+        tail = f" + {shape} 引擎" if shape else ""
+        return True, f"control {ctrl_best}{tail} 已就绪"
+    if allow_download is None:
+        allow_download = os.environ.get(ENV_DL, "1").strip().lower() not in ("0", "off", "false", "no")
+    try:
+        rep = ensure(shapes=[shape] if shape else [])
+    except Exception as e:                # noqa: BLE001
+        return False, f"自动补装失败：{e}"
+    ready = rep.get("ready", {})
+    good = bool(ready) and (not shape or ready.get(shape)) and (
+        not rep.get("items") or all(i.get("action") != "install" for i in rep["items"]) or bool(ready))
+    tail = f"，{shape}={ready.get(shape) or '仍缺失'}" if shape else ""
+    return good, ("已补齐" if good else "仍缺件") + tail
 
 
 def main(argv=None) -> int:
