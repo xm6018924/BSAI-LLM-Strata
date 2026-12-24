@@ -850,8 +850,25 @@ def cmd_verify(args) -> int:
     checks.append(("主引擎文件存在", any((e["path"] / "strata.exe").is_file() for e in eng if e["id"] == "strata-engine"),
                    "engines/engine 下"))
 
-    # 5) 主档 run config 的 exe 必须真的指到存在的引擎（相对 Strata\ 解析）
+    # 5) 主档 run config 的 exe 必须真的指到存在的引擎（相对 Strata\ 解析）。
+    #    `component:<id>` 是上游的组件引用（Control 自己解析），这里按本机 engines\ 下
+    #    <id>.exe 核一遍：glimmer/nemochonk 这类形状引擎只装在 engines\shapes\<shape>\engine\，
+    #    不能拿它当普通相对路径去 Strata\ 里找，否则形状档会被误报“缺失”。
     manager_dir = ROOT / "Strata"
+    eng_root = ROOT / "engines"
+
+    def _dir_ver(name):
+        head = str(name).split("-")[0]
+        nums = [int(x) for x in head.split(".") if x.isdigit()]
+        return tuple(nums)
+
+    def _component_exe(tok):
+        name = str(tok).split(":", 1)[1].strip()
+        if not name or not eng_root.is_dir():
+            return None
+        hits = [p for p in eng_root.rglob(name + ".exe") if p.is_file()]
+        return max(hits, key=lambda p: _dir_ver(p.parent.name)) if hits else None
+
     missing = []
     for cfg_path in sorted(manager_dir.glob("strata-*.json")):
         if "deepseek" in cfg_path.name.lower() or ".bak" in cfg_path.name:
@@ -860,8 +877,16 @@ def cmd_verify(args) -> int:
             exe = (json.loads(cfg_path.read_text(encoding="utf-8-sig")) or {}).get("exe")
         except Exception:                 # noqa: BLE001
             continue
-        if exe and not (manager_dir / str(exe)).is_file():
-            missing.append(f"{cfg_path.name}→{exe}")
+        if not exe:
+            continue
+        exe_s = str(exe)
+        if exe_s.startswith("component:"):
+            if _component_exe(exe_s) is None:
+                missing.append(f"{cfg_path.name}→{exe_s}（engines 下没有 "
+                               f"{exe_s.split(':', 1)[1].strip()}.exe）")
+            continue
+        if not (manager_dir / exe_s).is_file():
+            missing.append(f"{cfg_path.name}→{exe_s}")
     checks.append(("主档引擎 exe 可解析", not missing, "全部存在" if not missing else "缺失: " + "；".join(missing)))
 
     # 6) main 与 q4s 必须同一个 control 版本（“所有工作台同步”的硬条件）；deepseek 允许因 retired 落后
