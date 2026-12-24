@@ -8,27 +8,6 @@
 
 ## Latest release / 最新版本
 
-### 1017 档下线，DeepSeek 只留 1214 四档（2026-12-24）/ the 1017 build retired, 1214 only
-
-**中文**：`1017` 档已整体下线，**8081 面板现在只列 1214 四档**（普通 / dspark / 4 专家 / 4 专家+流式），四档全部 ready、功能不变。删除清单：
-
-| 已删 | 大小 | 说明 |
-|---|---|---|
-| `DeepSeek/deepseek-v4.1-flash-IST-DAS-2.00bpw/` | 130.0 GB / 14 文件 | 1017 主权重 |
-| `DeepSeek/deepseek-v4.1-flash-shared/` | 110.4 GB / 4 文件 | 1017 的 engram + dspark（1214 不共用：1214 engram 与它文件大小不同、File ID 不同、非硬链接） |
-| `packs/deepseek-v4.1-flash-ist-das-2.00bpw/` | 9.3 MB | 1017 的 pack |
-| `DeepSeek/mmproj-BF16.gguf`（根目录散装副本） | 0.91 GB | 早期冗余，现有四份 run json 都走各自权重目录内的 mmproj |
-| `Strata/strata-deepseek-v4.1-flash-ist-das-2.00bpw.json` + 备份 + 日志 | — | 1017 的 run json |
-| `bsai-patches/run-json/strata-deepseek-v4.1-flash-ist-das-2.00bpw.json` | — | 同上（入库模板） |
-
-删除前已核对：两份 1214 pack 的 `tensors.txt` 对 `shared` / `flash-IST-DAS` 路径引用 **0 处**，唯一引用者就是 1017 自己的 pack。删除后 1214 权重完整性复核通过。体积从 **506.6 GB 降到 265.3 GB**（省 241.3 GB），pack 从 3 份降到 2 份。
-
-**升级影响（已装五档的机器）**：`git pull` 后 1017 档直接从面板消失，无需手工操作；旧的 `deepseek-v4.1-flash-IST-DAS-2.00bpw/`、`deepseek-v4.1-flash-shared/`、对应 pack 与 run json 可以删掉回收空间。**1214 四档不受影响**，无需重新下载任何文件。
-
-文档同步：安装目录树改为 `models/LLM/DeepSeek/dsv41-1214/` 单目录；权重清单 A 章改为「A-1 必需 + A-2 已下线」；B 表去掉 1017 pack 行；D 体积预算改为 265.3 GB；旧的「mmproj 硬链接」疑难解答标注过时。
-
-**English**: the `1017` build is retired — the 8081 workbench now lists **only the four 1214 builds** (plain / dspark / 4-experts / 4-experts&stream), all reporting ready. Removed: `DeepSeek/deepseek-v4.1-flash-IST-DAS-2.00bpw/` (130.0 GB), `DeepSeek/deepseek-v4.1-flash-shared/` (110.4 GB — its engram differs from the 1214 one in size and file ID and is not a hard link, so 1214 has zero dependency on it), `packs/deepseek-v4.1-flash-ist-das-2.00bpw/`, the loose `DeepSeek/mmproj-BF16.gguf`, and the 1017 run json (both the live one and the shipped template). Verified before deleting: **zero** references to those two directories in either 1214 pack's `tensors.txt`. Footprint drops from **506.6 GB to 265.3 GB**. On upgrade nothing manual is needed: after `git pull` the 1017 entry simply disappears, and the old folders can be deleted for space; the four 1214 builds keep working with no re-download. Docs updated accordingly (install tree is now the single `dsv41-1214/` folder, weights chapter is A-1 required + A-2 retired, budget is 265.3 GB, the old mmproj-hardlink workaround is marked obsolete).
-
 ### Strata 0.2.41 全组件升级（2026-12-24）/ control 0.1.93 + main engine 0.1.93 + q4_lite 0.1.93
 
 **中文**：上游 v0.2.41（2026-12-23 20:07 UTC 发布）把 control、主引擎、q4_lite 三条线一起刷到 **0.1.93**，本机已三件全换，8080 主档 / 8086 q4s / 8083 DeepSeek 三个工作台统一跑 control `Strata-0.1.93`；DeepSeek 专用引擎 `strata-dsv41` 仍留 **0.1.59**（上游未更新）。
@@ -50,9 +29,9 @@
 
 **NVIDIA 侧没有 Qwen4 专属 tok/s 数字**：本次头条提速在 Intel Arc Pro B70 的 Qwen4 与 Muse-Glimmer 1.5 30B 上，本机 4090/5090 的 Qwen4 是纯机制修复 + 版本齐平，不是提速版。另：0.2.41 修掉了此前把 Qwen4 钉在 0.1.89 的 feed bug，所以这次 q4_lite 才第一次真正跟上主引擎版本号。
 
-**验收**：三包 SHA256/大小与 feed 一致；`tools/upstream_sync.py verify` 19 项全绿（三角色 control、引擎对齐、架构覆盖含 sm_120、驱动版本、主档 exe 可解析、管理器与补丁一致）；三档 `node --check app.js`、`py_compile server.py/webfiles.py` 通过；新引擎对主档 16 个参数、8086 的 13 个参数复核，仅 `--vram-reserve-mib`/`--resident-budget-gib` 是隐藏参数（历史一直在用）。**未启动任何服务，等实跑验收。**
+**验收**：三包 SHA256/大小与 feed 一致；`tools/upstream_sync.py verify` **20 项全绿**（三角色 control、引擎对齐、q4_lite 对齐、架构覆盖含 sm_120、驱动版本、主档 exe 可解析、管理器与补丁一致）；`py_compile serve/server.py`、`serve/webfiles.py` 通过；新引擎二进制里逐条命中主档 16 个参数与 8086 的 13 个参数（含 `--vram-reserve-mib`/`--resident-budget-gib` 两个隐藏参数），无缺项。落盘侧的改绑：主档 4 份 config（`Strata\strata-q2_0/iq2_xs/iq3_xxs/iq3_s.json`）由 `apply` 自动重绑 0.1.93；`strata-q4-run-8086.json` 的 `exe`/`lib_dirs`/`vision.exe` 从 0.1.89 改到 0.1.93（备份 `.bak_before_0193`）。升级全程 8086/8087/8088 无监听、无 strata 进程在跑，**没有启动也没有重启任何服务，等实跑验收。**
 
-**其他机器怎么同步**：`git pull` 只拿到代码、run-json 模板和补丁，control 目录、引擎、run config 都在 `.gitignore` 里，**必须再跑一次** `python tools/upstream_sync.py apply --targets control engine shapes`（DeepSeek 档另加 `--dsv41`）才会真正落地。
+**其他机器怎么同步**：`git pull` 只拿到代码、run-json 模板和补丁，control 目录、引擎、run config 都在 `.gitignore` 里，**必须再跑一次** `python tools/upstream_sync.py apply --targets control engine shapes`（DeepSeek 档另加 `--dsv41`）才会真正落地。落地后主档 4 份 config 会被 `apply` 自动绑到新引擎；**8086 的 `strata-q4-run-8086.json` 故意不在自动绑定范围内**（它跑 `engines\shapes\q4_lite`，不能被主引擎覆盖），换机时在工作台把该档重新生成一次，或把它的 `exe`/`lib_dirs`/`vision.exe` 三处直接指到 `engines\shapes\q4_lite\engine\0.1.93-windows-x86_64-cuda-cuda13`。
 
 **English**: upstream v0.2.41 (published 2026-12-23 20:07 UTC) moved **control, the main engine and q4_lite all to 0.1.93** in one go. This machine now runs control `Strata-0.1.93` for all three workbenches (8080 main / 8086 q4s / 8083 DeepSeek); the DeepSeek-only `strata-dsv41` engine stays at **0.1.59** (upstream did not bump it).
 
@@ -69,9 +48,30 @@ Both engines share build `887a6b2f5343+cuda13.0`, CUDA 13.0, archs 75/86/89/120,
 
 **No Qwen4-specific tok/s number on NVIDIA**: this release's headline gains are Intel Arc Pro B70 Qwen4 and Muse-Glimmer 1.5 30B; on 4090/5090 Qwen4 gets mechanism fixes only. Note v0.2.41 also fixed the feed bug that had pinned Qwen4 to 0.1.89 — which is why q4_lite finally tracks the main engine version here.
 
-**Verified**: package sizes/SHA256 match the feed; `tools/upstream_sync.py verify` passes all 19 checks (role controls, engine alignment, sm_120 coverage, driver floor, main exe resolution, manager/patch consistency); `node --check app.js` on all three controls and `py_compile server.py/webfiles.py` pass; the new engine accepts all 16 main-config flags and all 13 q4s flags except the two hidden ones (`--vram-reserve-mib`, `--resident-budget-gib`). **No service was started — runtime acceptance is yours.**
+**Verified**: package sizes/SHA256 match the feed; `tools/upstream_sync.py verify` passes **all 20 checks** (role controls, engine + q4_lite alignment, sm_120 coverage, driver floor, main exe resolution, manager/patch consistency); `py_compile serve/server.py` and `serve/webfiles.py` pass; every one of the 16 main-config flags and the 13 q4s flags — including the two hidden ones (`--vram-reserve-mib`, `--resident-budget-gib`) — is present in the new binaries. On disk: `apply` rebound the four main configs to 0.1.93, and `strata-q4-run-8086.json` had its `exe` / `lib_dirs` / `vision.exe` moved from 0.1.89 to 0.1.93 (backup `.bak_before_0193`). Nothing listened on 8086/8087/8088 and no strata process ran throughout — **no service was started or restarted; runtime acceptance is yours.**
 
-**On another PC**: `git pull` only brings code, run-json templates and patches — control dirs, engines and run configs are git-ignored, so you **must** run `python tools/upstream_sync.py apply --targets control engine shapes` (add `--dsv41` for the DeepSeek tier) before anything actually changes on disk.
+**On another PC**: `git pull` only brings code, run-json templates and patches — control dirs, engines and run configs are git-ignored, so you **must** run `python tools/upstream_sync.py apply --targets control engine shapes` (add `--dsv41` for the DeepSeek tier) before anything actually changes on disk. `apply` then rebinds the four main configs automatically, but **`strata-q4-run-8086.json` is deliberately left out of that auto-bind** (it targets `engines\shapes\q4_lite`, which must not be overwritten by the main engine): regenerate that tier once in the workbench, or point its `exe` / `lib_dirs` / `vision.exe` at `engines\shapes\q4_lite\engine\0.1.93-windows-x86_64-cuda-cuda13`.
+
+### 1017 档下线，DeepSeek 只留 1214 四档（2026-12-24）/ the 1017 build retired, 1214 only
+
+**中文**：`1017` 档已整体下线，**8081 面板现在只列 1214 四档**（普通 / dspark / 4 专家 / 4 专家+流式），四档全部 ready、功能不变。删除清单：
+
+| 已删 | 大小 | 说明 |
+|---|---|---|
+| `DeepSeek/deepseek-v4.1-flash-IST-DAS-2.00bpw/` | 130.0 GB / 14 文件 | 1017 主权重 |
+| `DeepSeek/deepseek-v4.1-flash-shared/` | 110.4 GB / 4 文件 | 1017 的 engram + dspark（1214 不共用：1214 engram 与它文件大小不同、File ID 不同、非硬链接） |
+| `packs/deepseek-v4.1-flash-ist-das-2.00bpw/` | 9.3 MB | 1017 的 pack |
+| `DeepSeek/mmproj-BF16.gguf`（根目录散装副本） | 0.91 GB | 早期冗余，现有四份 run json 都走各自权重目录内的 mmproj |
+| `Strata/strata-deepseek-v4.1-flash-ist-das-2.00bpw.json` + 备份 + 日志 | — | 1017 的 run json |
+| `bsai-patches/run-json/strata-deepseek-v4.1-flash-ist-das-2.00bpw.json` | — | 同上（入库模板） |
+
+删除前已核对：两份 1214 pack 的 `tensors.txt` 对 `shared` / `flash-IST-DAS` 路径引用 **0 处**，唯一引用者就是 1017 自己的 pack。删除后 1214 权重完整性复核通过。体积从 **506.6 GB 降到 265.3 GB**（省 241.3 GB），pack 从 3 份降到 2 份。
+
+**升级影响（已装五档的机器）**：`git pull` 后 1017 档直接从面板消失，无需手工操作；旧的 `deepseek-v4.1-flash-IST-DAS-2.00bpw/`、`deepseek-v4.1-flash-shared/`、对应 pack 与 run json 可以删掉回收空间。**1214 四档不受影响**，无需重新下载任何文件。
+
+文档同步：安装目录树改为 `models/LLM/DeepSeek/dsv41-1214/` 单目录；权重清单 A 章改为「A-1 必需 + A-2 已下线」；B 表去掉 1017 pack 行；D 体积预算改为 265.3 GB；旧的「mmproj 硬链接」疑难解答标注过时。
+
+**English**: the `1017` build is retired — the 8081 workbench now lists **only the four 1214 builds** (plain / dspark / 4-experts / 4-experts&stream), all reporting ready. Removed: `DeepSeek/deepseek-v4.1-flash-IST-DAS-2.00bpw/` (130.0 GB), `DeepSeek/deepseek-v4.1-flash-shared/` (110.4 GB — its engram differs from the 1214 one in size and file ID and is not a hard link, so 1214 has zero dependency on it), `packs/deepseek-v4.1-flash-ist-das-2.00bpw/`, the loose `DeepSeek/mmproj-BF16.gguf`, and the 1017 run json (both the live one and the shipped template). Verified before deleting: **zero** references to those two directories in either 1214 pack's `tensors.txt`. Footprint drops from **506.6 GB to 265.3 GB**. On upgrade nothing manual is needed: after `git pull` the 1017 entry simply disappears, and the old folders can be deleted for space; the four 1214 builds keep working with no re-download. Docs updated accordingly (install tree is now the single `dsv41-1214/` folder, weights chapter is A-1 required + A-2 retired, budget is 265.3 GB, the old mmproj-hardlink workaround is marked obsolete).
 
 ### DeepSeek 看图/视频 NaN 根治（2026-12-20）/ the router-NaN on pictures and video, fixed
 
@@ -443,7 +443,7 @@ python tools/upstream_sync.py apply --targets dsv41                  # 需要时
 python tools/upstream_sync.py verify                                 # 全项校验
 ```
 
-`apply` 会自动：解包到版本化目录（旧版本保留可回退）、把 `bsai-patches/` 的皮肤与 `server.py` 视觉上报补丁回写到**所有** control、按 `_control_dir_for(role)` 重绑 main/q4s/deepseek、把主档 run json 与 `strata-q4-run-8086.json` 的 exe/lib_dirs 指到新引擎、写入 `tools/upstream_state.json`。上游大包走 gh-proxy 单连接只有 ~50 KB/s，几百 MB 的包请用多线程下载后丢进 `tools/.cache/downloads/`，`apply` 命中缓存会直接复用。
+`apply` 会自动：解包到版本化目录（旧版本保留可回退）、把 `bsai-patches/` 的皮肤与 `server.py` 视觉上报补丁回写到**所有** control、按 `_control_dir_for(role)` 重绑 main/q4s/deepseek、把**主档 4 份** run json（`Strata/strata-q2_0/iq2_xs/iq3_xxs/iq3_s.json`）的 exe 指到新主引擎、写入 `tools/upstream_state.json`。**`strata-q4-run-8086.json` 不在 `apply` 的改写范围**（该档跑 `engines/shapes/q4_lite`，被 `_main_run_configs()` 专门排除以免误绑主引擎）——升级后要么在工作台把 8086 档重新生成一次，要么手改它的 `exe`/`lib_dirs`/`vision.exe` 三处。上游大包走 gh-proxy 单连接只有 ~50 KB/s，几百 MB 的包请用多线程下载后丢进 `tools/.cache/downloads/`，`apply` 命中缓存会直接复用。
 
 **Download / 下载**（官方源，国内建议加 `https://gh-proxy.com/` 前缀）:
 `https://github.com/Niko1221/Strata/releases/download/v0.2.41/strata-engine-0.1.93-windows-x86_64-cuda-cuda13.tar.gz`（548,309,151 B / SHA256 `70609adf8dbb81448cfdeb48ff57824f46d87023a262f27f010dd0a6c7e16318`）
@@ -1146,15 +1146,18 @@ Roles are resolved by capability, never by directory name:
 
 | role | meaning | current control |
 | --- | --- | --- |
-| `main` | newest control (8080) | `Strata-0.1.82` |
-| `q4s` | newest control that ships `serve/qwen4_kind.py` (8086) | `Strata-0.1.82` |
-| `deepseek` | newest control that still runs dsv41 (8083) | `Strata` (0.2.9) |
+| `main` | newest control (8080) | `Strata-0.1.93` |
+| `q4s` | newest control that ships `serve/qwen4_kind.py` (8086) | `Strata-0.1.93` |
+| `deepseek` | newest control that still runs dsv41 (8083) | `Strata-0.1.93` |
 
-Strata 0.2.13+ retired DeepSeek (`strata_control/retired.py`, exit code 2), so the
-8083 tier is pinned to the last control that still loads `strata-dsv41`. Upgrading
-that tier to 0.1.82 would simply refuse to start. Everything else moves to the
-newest control (0.1.82) plus the unified main engine (0.1.81); `q4_lite` shares
-the same 0.1.81 build.
+Strata 0.2.13–0.2.40 retired DeepSeek (`strata_control/retired.py`, exit code 2),
+which is why the 8083 tier stayed on the `Strata` source checkout for a while.
+**0.1.92 cancelled that retirement** (`dsv41_family.py` / `dsv41_fit.py` came back
+and `FAMILY="deepseek41"` is gone from `retired.py`), so all three roles now share
+the newest control `Strata-0.1.93`, with the main engine and `q4_lite` both on the
+same `0.1.93` build (`887a6b2f5343+cuda13.0`). The DeepSeek *engine* stays at
+`strata-dsv41` 0.1.59 (upstream has not bumped it since v0.2.13), so `--dsv41`
+is currently a no-op.
 
 Automation: the Windows task `BSAI Strata Upstream Sync` calls the launcher every
 6 hours; the launcher itself skips unless the last successful run is older than
