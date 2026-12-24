@@ -36,6 +36,48 @@
 
 **Scope**: plugin-owned files only (`engines/`, `Strata-*/`, `Strata\*.json`, root `strata-*-run-*.json`); no launcher scripts, no environment variables, no changes to ComfyUI itself, no weight downloads, no service start/stop.
 
+### 换机到底能自动到哪一步：git 带什么、还得补什么（2026-12-24 实测）/ How far does a `git pull` actually get you? (measured)
+
+**中文** —— 一句话：**代码靠 git，二进制靠自愈下载，权重靠人落位。** 三者分开看，才不会出现“拉完还是跑不起来”。
+
+| 前置条件 | 怎么查 | 不满足会怎样 |
+|---|---|---|
+| 目标机的插件目录**本身**是 git 仓库 | `Test-Path .git` | `git pull` 不生效——git 会落到上层 `ComfyUI\.git`，把主程序仓库动脏，而插件一个字没更新 |
+| 首次能联网（GitHub / gh-proxy / ghfast） | `python tools\upstream_sync.py check` | 自愈无法补 control 与引擎（约 1.7 GB）；离线机器只能把 `engines\` 与 `Strata-0.1.9x\` 整目录拷过去 |
+| 权重已在 `ComfyUI\models\LLM\<家族>\` | 看目录里是否有 `.strata` / pack | 自愈**不会**下权重（有意为之：体积大且不进 C 盘）；缺权重时只如实报缺，不会假装能跑 |
+| 显卡驱动 ≥ 所选变体的 `min_driver` | `nvidia-smi` | 选变体阶段就被**明确拒绝**并写明原因（如 `驱动 535.00 < 要求 580.65`），不会硬装错包 |
+| 整合包 `python\python.exe` 与五个 `.bat` 在包根 | 看包根 | 自愈代码没有宿主可跑；这属于整合包缺失，不是插件能补的 |
+
+**目标机目录如果不是 git 仓库**（常见于“整目录拷贝”过来的旧机器），先原地 git 化再谈拉取——`Strata\`、`engines\` 都在 `.gitignore` 里，不会被覆盖：
+
+```powershell
+cd ComfyUI\custom_nodes\BSAI-LLM-Strata
+git init; git remote add origin git@github.com:xm6018924/BSAI-LLM-Strata.git
+git fetch origin main; git checkout -f -B main origin/main
+```
+
+**实测案例（4090 机 `DESKTOP-MD09MC6`，2026-12-24）**：插件目录 49 项、**没有 `.git`**、没有 `tools\`（连 `upstream_sync.py` 都没有）、没有 `engines\`、没有任何 `Strata-0.1.x`；`Strata\bsai_model_manager.py`（旧版）与五个 `.bat` 在、整合包 python 在、驱动 621.40（≥580.65 ✅）、权重 `Qwen4-35B-A3B-Strata`（Compact 11.5 G / Balanced 22.6 G / MTP / PLE-Q4）加 glimmer、DeepSeek、Basalt 全在。结论：**它缺的恰好是“git 身份 + control/引擎”，权重反而齐**——git 化 + 启动一次，之后就是双击即跑。
+
+**English** — One line: **code comes from git, binaries come from the heal, weights come from you.** Treating them separately is what keeps “pulled everything, still won't run” from happening.
+
+| Prerequisite | How to check | If it is missing |
+|---|---|---|
+| The target plugin directory is **itself** a git repo | `Test-Path .git` | `git pull` does nothing useful — git resolves to the parent `ComfyUI\.git`, dirtying the ComfyUI repo while the plugin stays untouched |
+| First run can reach the network (GitHub / gh-proxy / ghfast) | `python tools\upstream_sync.py check` | The heal cannot fetch control + engines (~1.7 GB); an offline machine must receive `engines\` and `Strata-0.1.9x\` as a folder copy |
+| Weights already under `ComfyUI\models\LLM\<family>\` | look for `.strata` / packs | The heal **never** downloads weights (by design: huge, and never onto C:); it reports the gap honestly instead of pretending to run |
+| Driver ≥ `min_driver` of the chosen variant | `nvidia-smi` | Rejected at variant-selection with the exact reason (e.g. `driver 535.00 < required 580.65`) — no wrong build is installed |
+| The bundle's `python\python.exe` and the five `.bat` launchers sit at the package root | check package root | The heal has no host to run in; that is a bundle problem, not something the plugin can fix |
+
+**If that directory is not a git repo** (typical for a machine that received a folder copy), make it one first — `Strata\` and `engines\` are gitignored and survive:
+
+```powershell
+cd ComfyUI\custom_nodes\BSAI-LLM-Strata
+git init; git remote add origin git@github.com:xm6018924/BSAI-LLM-Strata.git
+git fetch origin main; git checkout -f -B main origin/main
+```
+
+**Measured case (RTX 4090 machine `DESKTOP-MD09MC6`, 2026-12-24)**: 49 entries, **no `.git`**, no `tools\` (not even `upstream_sync.py`), no `engines\`, no `Strata-0.1.x` at all; a stock `Strata\bsai_model_manager.py` and the five `.bat`s are present, the bundle python is present, driver 621.40 (≥580.65 ✅), and the weights are all there (`Qwen4-35B-A3B-Strata` Compact 11.5 GB / Balanced 22.6 GB / MTP / PLE-Q4, plus glimmer, DeepSeek, Basalt). So what it lacks is exactly “git identity + control/engines”; after git-init and one startup it is double-click-ready.
+
 ### 流式与 DSpark：参数已确认真正生效，但本机收益受 USB 盘限制（2026-12-24）/ DS4_STREAM + DSpark are now genuinely live — but the gain is capped by the external drive
 
 **中文**：两处“参数写了但没生效”已修好，并用引擎日志逐条证实。但**推翻上一版 README 的“5.3 倍”说法**——那个数字来自短请求 + prompt 缓存复用，不可稳定复现；用同一批 prompt 做严格 A/B 后，本机真实情况是：参数生效了，收益却很小，个别组合明确负收益。
@@ -545,8 +587,9 @@ Qwen-only users are unaffected: the DeepSeek files are optional, and port 8080 /
 | 类别 | 是否进 git | 说明 |
 |---|---|---|
 | 插件代码、run-json 模板、UI 补丁、本 README | 是 | clone / pull 即得 |
-| control 运行时包（`Strata/`） | 否（`.gitignore`） | 换机后由启动自愈自动落地（`bsai_env_bootstrap.py`），也可手动 `upstream_sync.py bootstrap` |
-| 主引擎 / q4_lite / Glimmer 引擎二进制（`engines/`） | 否（`.gitignore`） | 启动时按本机显卡算力/驱动自动选变体并落地，不随代码分发 |
+| 自愈模块 `bsai_env_bootstrap.py` + 管理器正本 `bsai-patches/serve-bsai-model-manager.py` | 是 | clone / pull 即得；全新机器连 `Strata\` 都没有时，自愈用它还原启动器入口 |
+| control 运行时包（`Strata-<ver>/`，如 `Strata-0.1.93/`） | 否（`.gitignore`） | 换机后由启动自愈按本机显卡自动落地（`bsai_env_bootstrap.py`）；手动等效入口是 `upstream_sync.py bootstrap` |
+| 主引擎 / q4_lite / Glimmer / dsv41 引擎二进制（`engines/`、`Strata/engine-dsv41/`） | 否（`.gitignore`） | 启动时按本机显卡算力/驱动自动选唯一可跑变体并落地，不随代码分发 |
 | 模型权重、pack、tokenizer | 否 | 放到本机 `ComfyUI/models/LLM/` 下对应目录（见下文） |
 
 ### Step 1 — Check prerequisites / 核对环境
@@ -554,6 +597,8 @@ Qwen-only users are unaffected: the DeepSeek files are optional, and port 8080 /
 - Windows 10/11 x64；NVIDIA GPU（≥16 GB 显存，24 GB+ 推荐；DeepSeek 档需 24 GB 显存 + ≥64 GB 内存）。
 - 嵌入式/便携 Python 3.10–3.14；磁盘预留权重 + 运行时体积。
 - 本包内置 CUDA 构建，Windows + NVIDIA 是主路径；换机自愈会对 AMD / Intel Arc / macOS 自动挑上游对应的 `hip` / `sycl` / `metal` 变体，但能不能出片仍取决于该厂商的驱动与权重是否齐备（Arc 另需独立 XPU 构建）。
+- **插件目录本身要是 git 仓库**（`Test-Path .git`）；不是就先按下面 Step 2 的“原地 git 化”命令处理——否则 `git pull` 会落到上层 `ComfyUI\.git`，插件反而更新不到。
+- 首次启动能联网（GitHub 或 gh-proxy / ghfast）：control 与引擎约 1.7 GB 由自愈按本机显卡下载；纯离线机器请整目录拷贝 `engines\` 与 `Strata-0.1.9x\`。权重不在此列，自愈永不下权重（见上方「换机到底能自动到哪一步」）。
 
 ### Step 2 — Install the plugin / 安装插件
 
@@ -563,6 +608,16 @@ Qwen-only users are unaffected: the DeepSeek files are optional, and port 8080 /
 cd ComfyUI/custom_nodes
 git clone https://github.com/xm6018924/BSAI-LLM-Strata.git
 ```
+
+**目录已经在、但没有 `.git`（整目录拷贝过来的机器）**：原地 git 化即可，`Strata\`、`engines\` 被 `.gitignore` 保护，不会丢：
+
+```powershell
+cd ComfyUI\custom_nodes\BSAI-LLM-Strata
+git init; git remote add origin git@github.com:xm6018924/BSAI-LLM-Strata.git
+git fetch origin main; git checkout -f -B main origin/main
+```
+
+**English**: if the directory already exists but has no `.git` (a folder copy), git-init it in place — `Strata\` and `engines\` are gitignored and survive: same three commands as above (`git init` / `git remote add` / `git fetch` + `git checkout -f -B main origin/main`).
 
 ### Step 3 — Place the weights / 摆放权重
 
@@ -577,7 +632,7 @@ git clone https://github.com/xm6018924/BSAI-LLM-Strata.git
 
 ### Step 4 — Restart ComfyUI: control + engines land themselves / 重启即自动落地 control 与引擎
 
-**中文** —— control 与引擎二进制在 `.gitignore` 内，但**不需要人再执行任何命令**：ComfyUI 启动 8 秒后，`bsai_env_bootstrap.py` 会在后台探测本机显卡、选出唯一装得上的变体、把缺的 control / 主引擎 / q4_lite / glimmer 下载并校验、修好 run config 的引擎绑定与显存参数。首次换机大约要拉 1.6 GB（control 66 MB + 主引擎 548 MB + q4_lite 562 MB + glimmer 580 MB，只拉本机 config 里用到的档）。
+**中文** —— control 与引擎二进制在 `.gitignore` 内，但**不需要人再执行任何命令**：ComfyUI 启动 8 秒后，`bsai_env_bootstrap.py` 会在后台探测本机显卡、选出唯一装得上的变体、把缺的 control / 主引擎 / q4_lite / glimmer 下载并校验、修好 run config 的引擎绑定与显存参数。首次换机大约要拉 1.7 GB（control 66 MB + 主引擎 548 MB + q4_lite 562 MB + glimmer 580 MB，只拉本机 config 里用到的档）。
 
 想先看它要做什么、不下载：
 
@@ -587,7 +642,7 @@ python bsai_env_bootstrap.py apply           # 立刻执行（与开机自动跑
 python tools/upstream_sync.py bootstrap      # 同上，走同步工具入口
 ```
 
-**English** — Control and engine binaries are gitignored, but **nobody has to run anything**: eight seconds after ComfyUI starts, `bsai_env_bootstrap.py` probes the GPU, picks the only variant that fits, downloads and sha256-verifies the missing control / main engine / q4_lite / glimmer, then repairs the run configs. A fresh machine pulls roughly 1.6 GB (control 66 MB + main engine 548 MB + q4_lite 562 MB + glimmer 580 MB — only the tiers its own configs reference).
+**English** — Control and engine binaries are gitignored, but **nobody has to run anything**: eight seconds after ComfyUI starts, `bsai_env_bootstrap.py` probes the GPU, picks the only variant that fits, downloads and sha256-verifies the missing control / main engine / q4_lite / glimmer, then repairs the run configs. A fresh machine pulls roughly 1.7 GB (control 66 MB + main engine 548 MB + q4_lite 562 MB + glimmer 580 MB — only the tiers its own configs reference).
 
 To inspect the plan first, without downloading: `python bsai_env_bootstrap.py plan`, then `apply` (same code path as the startup run) or `python tools/upstream_sync.py bootstrap`.
 
@@ -651,7 +706,7 @@ python tools/upstream_sync.py verify                                 # 全项校
 
 **Measured / 实测**：V3 之前的提速基线见 `UPSTREAM-WATCH.md` 的追踪表（每次升级的提速判定、feed 复核、参数差异都记在那里）。0.1.93 对 NVIDIA Qwen4 **无 tok/s 变化**，属机制修复 + 版本齐平；q4s 若要真提速需配套 v3 模型档（本机仍是 v2 三档）。
 
-`Strata-0.1.9x/`、`engines/`、`Strata/engine-dsv41/` 都在 `.gitignore` 内，二进制不进 git —— 换机时靠 `apply` 重新拉取。
+`Strata-0.1.9x/`、`engines/`、`Strata/engine-dsv41/` 都在 `.gitignore` 内，二进制不进 git —— 换机后由启动自愈按本机显卡自动落地（`bsai_env_bootstrap.py`，ComfyUI 启动 8 秒后跑，双击五个服务启动器也会跑）；`python tools/upstream_sync.py apply` 只是同一件事的手动入口。
 `Strata-0.1.9x/`, `engines/` and `Strata/engine-dsv41/` are git-ignored, so no binary ever ships in git — a new machine re-fetches them through `apply`.
 
 ---
@@ -956,7 +1011,11 @@ Console output looks like:
 
 ## Launchers & Portability / 启动器与可移植性
 
-启动器一律以 `%~dp0` 为锚点，不认识盘符：`BSAI_Strata服务.bat`、`BSAI_Qwen4-Strata服务.bat`、`BSAI_Basalt服务.bat`、`BSAI_DeepSeek服务.bat`、`BSAI-Python…-8181/8182/8183.bat`、`_run8181_debug.bat`、`BSAI-models链接一键修复.bat` 都是「本目录 + 相对子路径」。所以整包搬到 `D:\`、改目录名、复制给另一台机器都不影响启动逻辑。
+启动器一律以 `%~dp0` 为锚点，不认识盘符：`BSAI_Strata服务.bat`、`BSAI_Qwen4-Strata服务.bat`、`BSAI_Basalt服务.bat`、`BSAI_DeepSeek服务.bat`、`BSAI_glimmer服务.bat`、`BSAI-Python…-8181/8182/8183.bat`、`_run8181_debug.bat`、`BSAI-models链接一键修复.bat` 都是「本目录 + 相对子路径」。所以整包搬到 `D:\`、改目录名、复制给另一台机器都不影响启动逻辑。
+
+**五个服务启动器还是自愈入口（2026-12-24 起）**：它们实际都执行 `"%PY%" "bsai_model_manager.py" "<档位>"`（`IQ2_XS` / `qwen4s` / `glimmer` / `deepseek` / `basalt`），所以自愈接在插件侧的 `Strata\bsai_model_manager.py::main()`，**启动器文件一个字不改**。映射与耗时：`IQ*`→主引擎、`qwen4s`→`q4_lite`、`glimmer`→`glimmer`、`deepseek`→`Strata\engine-dsv41`、`basalt`/`flint`→只补共用的 control；本机已齐时 0.05–0.4 秒只读返回，缺件才联网。
+
+**English**: The five service launchers are also self-heal entry points (since 2026-12-24). They all run `"%PY%" "bsai_model_manager.py" "<tier>"`, so the hook lives in the plugin-side `Strata\bsai_model_manager.py::main()` and **the .bat files are untouched**. Mapping and cost: `IQ*`→main engine, `qwen4s`→`q4_lite`, `glimmer`→`glimmer`, `deepseek`→`Strata\engine-dsv41`, `basalt`/`flint`→shared control only; a machine that already fits returns read-only in 0.05–0.4 s, and only missing pieces are fetched.
 
 版本号相关有三处已经做成动态解析，不需要跟着改脚本：
 
@@ -1213,6 +1272,8 @@ python tools/upstream_sync.py apply --targets engine    # 主引擎，体积大�
 
 **已内置的自愈 / Built into v3.2+ (no manual step needed after a restart):**
 
+- **换机自愈（2026-12-24 新增，最新）**：`bsai_env_bootstrap.py` 按本机平台/厂商/算力/驱动/显存/内存选唯一可跑变体、缺件补装、修 run config 的引擎绑定与显存参数/端口；ComfyUI 启动 8 秒后后台跑一次，**五个服务启动器双击也跑同一套**（接线在 `Strata\bsai_model_manager.py`，`.bat` 不改）。全新机器连 `Strata\` 都没有时，`ensure_manager()` 从 `bsai-patches/serve-bsai-model-manager.py` 还原入口。详见上方「Latest release」与「换机到底能自动到哪一步」。
+- **English**: cross-machine heal added 2026-12-24 — `bsai_env_bootstrap.py` picks the only variant that fits the local platform/vendor/compute/driver/VRAM/RAM, installs what is missing, and repairs engine bindings, VRAM arguments and ports; it runs 8 s after ComfyUI starts and also runs behind all five service launchers (hook in `Strata\bsai_model_manager.py`, `.bat` files untouched), with `ensure_manager()` restoring the entry point from the tracked patch copy when `Strata\` is absent.
 - 运行期选 control 先判可用性（必须有 `serve/server.py`），映射指到空壳时**改用最新的完整
   control**，不再静默回落老源码；
 - 补丁器区分「在用 control」（必须报警，列出未匹配锚点 + 下一步命令）与「历史副本」（一句
@@ -1220,16 +1281,16 @@ python tools/upstream_sync.py apply --targets engine    # 主引擎，体积大�
 - **主引擎 exe 绑定开机自愈**：run config 里的 `exe` **指向不存在的路径，或指向的引擎比现成的
   最新引擎更旧**时（上一台机的绝对路径、已被淘汰的旧 `engine\strata.exe`），管理器启动时自动
   改成最新引擎的相对路径 `..\engines\engine\<ver>-windows-x86_64-cuda-cuda13\strata.exe`，
-  原文件留 `.bak_before_engine_bind` 备份。所以**把 `0.1.91-windows-x86_64-cuda-cuda13` 整个
+  原文件留 `.bak_before_engine_bind` 备份。所以**把 `0.1.93-windows-x86_64-cuda-cuda13` 整个
   目录拷进 `custom_nodes/BSAI-LLM-Strata/engines/engine/`，然后双击启动脚本就够了**：启动横幅会
-  打印 `引擎绑定已自愈（统一到最新引擎 0.1.91）`，不用再跑 bind。每次切换模型前也会再自愈一次
+  打印 `引擎绑定已自愈（统一到最新引擎 0.1.93）`，不用再跑 bind。每次切换模型前也会再自愈一次
   （引擎包是启动后才拷进来的同样生效）；版本号从 `BUILD.json` / `engine-component.json` 读，
   读不到再退回目录名。
 - `check` 会直接点名空壳目录，`prune` 顺手清 `Strata-<版本>` 空壳（严格排除 `Strata-data`、
   `*_backup`）。
 
 **Only the engine folder is ported? / 只搬引擎目录也行：** copy the whole
-`engines/engine/0.1.91-windows-x86_64-cuda-cuda13/` folder (790 MB, 8 files: `strata.exe`,
+`engines/engine/0.1.93-windows-x86_64-cuda-cuda13/` folder (548 MB, 8 files: `strata.exe`,
 `strata-vision.exe`, `cublas64_13.dll`, `cublasLt64_13.dll`, `BUILD.json`,
 `engine-component.json`, `licenses/`) into `custom_nodes/BSAI-LLM-Strata/engines/engine/`, then
 just start the launcher — the manager rebinds every stale `exe` automatically and prints
@@ -1237,10 +1298,23 @@ just start the launcher — the manager rebinds every stale `exe` automatically 
 (the run configs and `verify` resolve the engine by that name).
 
 
-**换机搬迁时最省事的顺序 / Cleanest order when moving to a new machine:** 先装 Python 与
-插件 → `apply --targets control`（必要时加 `engine shapes`）→ `verify` 全绿 → 才启动管理
-器。跳过这一步就会出现 4/8 告警：`Strata-*` 目录被 `.gitignore` 排除，`git clone` 只带回
+**换机搬迁时最省事的顺序 / Cleanest order when moving to a new machine:** 装上整合包 Python 与
+插件 → 启动一次 ComfyUI（或 `python bsai_env_bootstrap.py apply`），让它按本机显卡把 control 与引擎
+自动落地 → `verify` 全绿 → 再启动管理器。手动等效命令是 `apply --targets control`（必要时加
+`engine shapes`）。跳过这一步就会出现 4/8 告警：`Strata-*` 目录被 `.gitignore` 排除，`git clone` 只带回
 代码，control bundle 必须由同步器下载。
+
+### 双击启动器报 `Manager not found` / `git pull` 之后插件没变化
+
+**中文**：
+
+- `Manager not found` = 这台机器上连 `Strata\bsai_model_manager.py` 都没有（`Strata\` 在 `.gitignore` 里，clone 不带来）。先让 ComfyUI 启动一次（或 `python bsai_env_bootstrap.py apply`），`ensure_manager()` 会从跟踪的 `bsai-patches/serve-bsai-model-manager.py` 还原入口，之后五个 `.bat` 就能各自双击。
+- `git pull` 显示 up-to-date、插件却还是旧版 = 这个目录**不是 git 仓库**，git 落到了上层 `ComfyUI\.git`。`Test-Path .git` 一查便知；按「换机全流程 Step 2」的三行命令原地 git 化后再拉。
+
+**English**:
+
+- `Manager not found` means the machine lacks even `Strata\bsai_model_manager.py` (the folder is gitignored, so a clone does not bring it). Start ComfyUI once (or run `python bsai_env_bootstrap.py apply`); `ensure_manager()` restores the entry point from the tracked `bsai-patches/serve-bsai-model-manager.py`, and the five `.bat`s work standalone afterwards.
+- `git pull` reports up-to-date while the plugin stays old means the directory is **not** a git repo and git resolved to the parent `ComfyUI\.git`. Check with `Test-Path .git`; git-init in place per “Cross-machine setup Step 2”, then pull.
 
 ### "Model directory not found"
 
