@@ -467,7 +467,7 @@ Qwen-only users are unaffected: the DeepSeek files are optional, and port 8080 /
 | Disk | ~30 GB free for model + runtime files |
 | ComfyUI | Portable/embedded Python build recommended (Python 3.10 – 3.14) |
 
-> **Note / 注意**: This uses CUDA. AMD / Intel Arc / CPU-only setups are not supported by the Strata engine itself.
+> **Note / 注意**: The bundled engine is the CUDA build for NVIDIA GPUs. AMD / Intel Arc / CPU-only setups use upstream's separate backends (Arc via the independent XPU build) and are not served directly by this packaged CUDA engine.
 >
 > **DeepSeek-V4.1-Flash / DeepSeek 模型**: 需要 24 GB 可用显存、≥ 64 GB 内存、约 257 GB 磁盘（2.00bpw），
 > 详见上文的「Latest release / 最新版本」章节。Qwen 的最低配置不变。
@@ -493,7 +493,7 @@ Qwen-only users are unaffected: the DeepSeek files are optional, and port 8080 /
 
 - Windows 10/11 x64；NVIDIA GPU（≥16 GB 显存，24 GB+ 推荐；DeepSeek 档需 24 GB 显存 + ≥64 GB 内存）。
 - 嵌入式/便携 Python 3.10–3.14；磁盘预留权重 + 运行时体积。
-- AMD / Intel Arc / 纯 CPU 机型不在 Strata 引擎支持范围内。
+- 本包内置 CUDA 构建，面向 NVIDIA GPU；AMD / Intel Arc / 纯 CPU 需走上游对应后端（Arc 走独立 XPU 构建），不由本包 CUDA 引擎直接承载。
 
 ### Step 2 — Install the plugin / 安装插件
 
