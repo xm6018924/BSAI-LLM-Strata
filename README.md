@@ -29,6 +29,50 @@
 
 **English**: the `1017` build is retired — the 8081 workbench now lists **only the four 1214 builds** (plain / dspark / 4-experts / 4-experts&stream), all reporting ready. Removed: `DeepSeek/deepseek-v4.1-flash-IST-DAS-2.00bpw/` (130.0 GB), `DeepSeek/deepseek-v4.1-flash-shared/` (110.4 GB — its engram differs from the 1214 one in size and file ID and is not a hard link, so 1214 has zero dependency on it), `packs/deepseek-v4.1-flash-ist-das-2.00bpw/`, the loose `DeepSeek/mmproj-BF16.gguf`, and the 1017 run json (both the live one and the shipped template). Verified before deleting: **zero** references to those two directories in either 1214 pack's `tensors.txt`. Footprint drops from **506.6 GB to 265.3 GB**. On upgrade nothing manual is needed: after `git pull` the 1017 entry simply disappears, and the old folders can be deleted for space; the four 1214 builds keep working with no re-download. Docs updated accordingly (install tree is now the single `dsv41-1214/` folder, weights chapter is A-1 required + A-2 retired, budget is 265.3 GB, the old mmproj-hardlink workaround is marked obsolete).
 
+### Strata 0.2.41 全组件升级（2026-12-24）/ control 0.1.93 + main engine 0.1.93 + q4_lite 0.1.93
+
+**中文**：上游 v0.2.41（2026-12-23 20:07 UTC 发布）把 control、主引擎、q4_lite 三条线一起刷到 **0.1.93**，本机已三件全换，8080 主档 / 8086 q4s / 8083 DeepSeek 三个工作台统一跑 control `Strata-0.1.93`；DeepSeek 专用引擎 `strata-dsv41` 仍留 **0.1.59**（上游未更新）。
+
+| 组件 | 升级前 | 升级后 | 包 / 校验 |
+|---|---|---|---|
+| control | 0.1.92 | **0.1.93** | `strata-control-0.1.93-windows-x86_64.zip` 65,514,340 B / sha256 `837af644…` |
+| 主引擎（8080） | 0.1.91 | **0.1.93** | `strata-engine-0.1.93-windows-x86_64-cuda-cuda13.tar.gz` 548,309,151 B / sha256 `70609adf…` |
+| q4_lite（8086） | 0.1.89 | **0.1.93** | `strata-q4-lite-0.1.93-windows-x86_64-cuda-cuda13.tar.gz` 561,878,176 B / sha256 `ddba8fc4…` |
+| dsv41（8083） | 0.1.59 | 0.1.59（不变） | — |
+
+两个引擎同 build `887a6b2f5343+cuda13.0`，CUDA 13.0，架构 75/86/89/120，`kqp_fix=1`，vision 走 gpu-cuda13，最低驱动 580.65（本机 621.24）。
+
+**0.1.93 相对 0.1.92 的实际内容**（排除构建机 `__pycache__`，control 只多 3 个文件）：
+
+- `serve/server_parts/opencc_filter.py` —— 流式**繁简转换**（`s2t`/`s2tw`/`s2twp`/`s2hk`），**默认关闭、按需开**；走系统 `libopencc`（ctypes），退化到 Python `opencc` 包，两者都没有时照常跑、只不做转换；工具调用负载不翻译，只转白名单里的展示字段。
+- `serve/web/share.js` + `share.css` —— 工作台**监控快照分享**，只从白名单字段取数画图，不序列化整页、不碰 metrics 响应。
+- 引擎侧：6–16 GB 卡预填崩溃修复（本机 24 GB 不命中）、Apple Silicon 草稿/多槽修复、AMD RX 6000/9000 提速、日文 UI；笔记本 NVIDIA 混合 CPU+GPU decode +6~12%（走 CPU 专家外溢路径，Compact 全驻留档吃不到）。
+
+**NVIDIA 侧没有 Qwen4 专属 tok/s 数字**：本次头条提速在 Intel Arc Pro B70 的 Qwen4 与 Muse-Glimmer 1.5 30B 上，本机 4090/5090 的 Qwen4 是纯机制修复 + 版本齐平，不是提速版。另：0.2.41 修掉了此前把 Qwen4 钉在 0.1.89 的 feed bug，所以这次 q4_lite 才第一次真正跟上主引擎版本号。
+
+**验收**：三包 SHA256/大小与 feed 一致；`tools/upstream_sync.py verify` 19 项全绿（三角色 control、引擎对齐、架构覆盖含 sm_120、驱动版本、主档 exe 可解析、管理器与补丁一致）；三档 `node --check app.js`、`py_compile server.py/webfiles.py` 通过；新引擎对主档 16 个参数、8086 的 13 个参数复核，仅 `--vram-reserve-mib`/`--resident-budget-gib` 是隐藏参数（历史一直在用）。**未启动任何服务，等实跑验收。**
+
+**其他机器怎么同步**：`git pull` 只拿到代码、run-json 模板和补丁，control 目录、引擎、run config 都在 `.gitignore` 里，**必须再跑一次** `python tools/upstream_sync.py apply --targets control engine shapes`（DeepSeek 档另加 `--dsv41`）才会真正落地。
+
+**English**: upstream v0.2.41 (published 2026-12-23 20:07 UTC) moved **control, the main engine and q4_lite all to 0.1.93** in one go. This machine now runs control `Strata-0.1.93` for all three workbenches (8080 main / 8086 q4s / 8083 DeepSeek); the DeepSeek-only `strata-dsv41` engine stays at **0.1.59** (upstream did not bump it).
+
+| Component | Before | After | Package / checksum |
+|---|---|---|---|
+| control | 0.1.92 | **0.1.93** | `strata-control-0.1.93-windows-x86_64.zip` 65,514,340 B / sha256 `837af644…` |
+| main engine (8080) | 0.1.91 | **0.1.93** | `strata-engine-0.1.93-windows-x86_64-cuda-cuda13.tar.gz` 548,309,151 B / sha256 `70609adf…` |
+| q4_lite (8086) | 0.1.89 | **0.1.93** | `strata-q4-lite-0.1.93-windows-x86_64-cuda-cuda13.tar.gz` 561,878,176 B / sha256 `ddba8fc4…` |
+| dsv41 (8083) | 0.1.59 | 0.1.59 (unchanged) | — |
+
+Both engines share build `887a6b2f5343+cuda13.0`, CUDA 13.0, archs 75/86/89/120, `kqp_fix=1`, GPU vision, min driver 580.65 (this box: 621.24).
+
+**What 0.1.93 actually contains** (ignoring the build machine's `__pycache__`, control only gains three files): `serve/server_parts/opencc_filter.py` — opt-in **streaming Simplified↔Traditional conversion** (`s2t`/`s2tw`/`s2twp`/`s2hk`); it uses the system `libopencc` via ctypes, falls back to the Python `opencc` package, and simply does nothing when neither is installed. Tool-call payloads are left untouched except an allowlist of display fields. `serve/web/share.js` + `share.css` — a **monitor-snapshot share** sheet that paints from an allowlist and never serializes the page or the metrics response. Engine side: prefill crash fixes for 6–16 GB cards (not hit on 24 GB here), Apple Silicon draft/multi-slot fixes, AMD RX 6000/9000 speedups, Japanese UI, plus +6–12% laptop NVIDIA hybrid CPU+GPU decode (CPU-expert-spill path; a fully resident Compact build won't see it).
+
+**No Qwen4-specific tok/s number on NVIDIA**: this release's headline gains are Intel Arc Pro B70 Qwen4 and Muse-Glimmer 1.5 30B; on 4090/5090 Qwen4 gets mechanism fixes only. Note v0.2.41 also fixed the feed bug that had pinned Qwen4 to 0.1.89 — which is why q4_lite finally tracks the main engine version here.
+
+**Verified**: package sizes/SHA256 match the feed; `tools/upstream_sync.py verify` passes all 19 checks (role controls, engine alignment, sm_120 coverage, driver floor, main exe resolution, manager/patch consistency); `node --check app.js` on all three controls and `py_compile server.py/webfiles.py` pass; the new engine accepts all 16 main-config flags and all 13 q4s flags except the two hidden ones (`--vram-reserve-mib`, `--resident-budget-gib`). **No service was started — runtime acceptance is yours.**
+
+**On another PC**: `git pull` only brings code, run-json templates and patches — control dirs, engines and run configs are git-ignored, so you **must** run `python tools/upstream_sync.py apply --targets control engine shapes` (add `--dsv41` for the DeepSeek tier) before anything actually changes on disk.
+
 ### DeepSeek 看图/视频 NaN 根治（2026-12-20）/ the router-NaN on pictures and video, fixed
 
 **中文**：工作台在 `4 专家 + 流式` 档分析视频时红字 `the model's numbers went non-finite (NaN reached the router)`、对话被丢弃。三层原因叠在一起，全部已修。
@@ -244,7 +288,7 @@
 
 **What's new / 更新内容**
 
-- **Dedicated engine / 独立引擎**：`strata-dsv41` **0.1.55**（Windows x64 + CUDA 13），与 Qwen 使用的 `strata` 0.1.54 并列存放于 `Strata/engine-dsv41/`。
+- **Dedicated engine / 独立引擎**：`strata-dsv41` **0.1.59**（Windows x64 + CUDA 13），与 Qwen 使用的主引擎 0.1.93 并列存放于 `Strata/engine-dsv41/`。
 - **Vision on / 视觉通道默认开启**：生成的配置写入 `--vision on` 并加载 `mmproj-BF16.gguf`，图片理解能力与 Qwen 一致。
 - **One-click launcher / 一键启动**：`BSAI_DeepSeek服务.bat`。若模型管理器（8081）已在运行，脚本只调用 `/api/switch` 切模型，不再开第二个管理器实例。
 - **Web UI model switch / 网页一键切换**：工作台底部下拉菜单可在 Qwen（Q2_0 / IQ2_XS / IQ3_XXS / IQ3_S）与 DeepSeek 之间切换。
@@ -283,7 +327,7 @@ ComfyUI/models/LLM/DeepSeek/
                                            + config-1214.json + manifest.json
 ```
 
-2. Put the engine in `Strata/engine-dsv41/0.1.55-windows-x86_64-cuda-cuda13/` (`strata-dsv41.exe` + its DLLs). If your model package already ships it, just keep it there.
+2. Put the engine in `Strata/engine-dsv41/0.1.59-windows-x86_64-cuda-cuda13/` (`strata-dsv41.exe` + its DLLs). If your model package already ships it, just keep it there.
 3. Update this plugin (`git pull`, or ComfyUI Manager) and restart ComfyUI once, so `bsai-patches/` refreshes `bsai_model_manager.py` and `serve/server.py`.
 4. Double-click `BSAI_DeepSeek服务.bat`. On first launch the manager generates the config if it is missing, then starts `serve/server.py` on port 8083.
 5. When it is ready, the browser opens the manager page at `http://127.0.0.1:8081/`; the OpenAI-compatible API is `http://127.0.0.1:8083/v1`.
@@ -301,7 +345,7 @@ ComfyUI/models/LLM/DeepSeek/
 
 > 旧布局 `deepseek-v4.1-flash-IST-DAS-2.00bpw/`（1017）与 `deepseek-v4.1-flash-shared/` 已于 2026-12-24 下线，不再需要下载；1214 四档完全不依赖它们。
 
-2. 把引擎放到 `Strata/engine-dsv41/0.1.55-windows-x86_64-cuda-cuda13/`（`strata-dsv41.exe` 及其 DLL）。网盘包已带的就直接保留原位置。
+2. 把引擎放到 `Strata/engine-dsv41/0.1.59-windows-x86_64-cuda-cuda13/`（`strata-dsv41.exe` 及其 DLL）。网盘包已带的就直接保留原位置。
 3. 更新本插件（`git pull` 或 ComfyUI Manager），并重启一次 ComfyUI，让 `bsai-patches/` 覆盖 `bsai_model_manager.py` 与 `serve/server.py`。
 4. 双击 `BSAI_DeepSeek服务.bat`。首次启动时管理器会在配置缺失时自动生成，然后拉起 8083 端口的 `serve/server.py`。
 5. 就绪后浏览器自动打开管理器页面 `http://127.0.0.1:8081/`；OpenAI 兼容 API 为 `http://127.0.0.1:8083/v1`。
@@ -318,21 +362,21 @@ ComfyUI/models/LLM/DeepSeek/
 
 1. Back up `Strata/` (at least `engine-dsv41/` and any `strata-deepseek-*.json`): rename them with a `-bak-<date>` suffix.
 2. `git pull` this repo (or update through ComfyUI Manager). `bsai-patches/` is re-applied to `Strata/` on the next ComfyUI start.
-3. Put the new `engine-dsv41/0.1.55-.../` in place.
+3. Put the new `engine-dsv41/0.1.59-.../` in place.
 4. Delete the old `Strata/strata-deepseek-*.json` so it is rebuilt on the next launch — old configs can still carry `--vision no` or paths from a previous drive.
 5. Restart ComfyUI, then double-click `BSAI_DeepSeek服务.bat`. Nothing else to configure: model paths, engine path and port are detected and written automatically.
 
-Qwen-only users are unaffected: the DeepSeek files are optional, and port 8080 / engine 0.1.54 keep working as before.
+Qwen-only users are unaffected: the DeepSeek files are optional, and port 8080 / the main engine 0.1.93 keep working as before.
 
 **中文**
 
 1. 备份 `Strata/`（至少备份 `engine-dsv41/` 和旧的 `strata-deepseek-*.json`），改名加 `-bak-<日期>` 后缀。
 2. 对本仓库执行 `git pull`（或通过 ComfyUI Manager 更新）。下次启动 ComfyUI 时 `bsai-patches/` 会自动覆盖到 `Strata/`。
-3. 放入新的 `engine-dsv41/0.1.55-.../` 引擎目录。
+3. 放入新的 `engine-dsv41/0.1.59-.../` 引擎目录。
 4. 删除旧的 `Strata/strata-deepseek-*.json`，让下次启动重新生成——旧配置可能还残留 `--vision no` 或上一个盘符的路径。
 5. 重启 ComfyUI，再双击 `BSAI_DeepSeek服务.bat`。模型路径、引擎路径、端口都会自动探测并写入，无需手动改配置。
 
-只用 Qwen 的用户不受影响：DeepSeek 相关文件是可选的，8080 端口与 0.1.54 引擎照旧工作。
+只用 Qwen 的用户不受影响：DeepSeek 相关文件是可选的，8080 端口与主引擎 0.1.93 照旧工作。
 
 ---
 
@@ -349,7 +393,7 @@ Qwen-only users are unaffected: the DeepSeek files are optional, and port 8080 /
 - **One-click install**: Download the full model package from the network drive, extract it, install the plugin — everything else is automatic.
 - **Engine auto-copy**: The plugin automatically detects the Strata engine binary in your model directory and copies it to the right place.
 - **OpenAI-compatible endpoint** at `http://127.0.0.1:8080/v1` — any ComfyUI node that speaks OpenAI API can point here directly.
-- **Two local model families / 两套本地模型**: Qwen3.8-Flash-Next on `8080` (Strata 0.1.54) and DeepSeek-V4.1-Flash on `8083` (`strata-dsv41` 0.1.55). Switch between them from the manager UI; only one of the two large models stays in VRAM at a time.
+- **Two local model families / 两套本地模型**: Qwen3.8-Flash-Next on `8080` (control 0.1.93 + engine 0.1.93) and DeepSeek-V4.1-Flash on `8083` (`strata-dsv41` 0.1.59). Switch between them from the manager UI; only one of the two large models stays in VRAM at a time.
 - **Auto-start on demand** — any BSAI node that selects Strata as its backend will probe health first; if Strata isn't running, it automatically launches `run-<quant>.bat` and waits (up to 4 minutes) for the 125B model to load before sending the first request.
 - **Auto-generated config paths** — no more hardcoded `G:\...` paths. On startup, the plugin scans your actual model directory, finds the GGUF files, mmproj, packs, and MTP tensors, and regenerates `strata-<quant>.json` with correct absolute paths for your machine.
 - **One-click model switching in Web UI** — switch between Q2_0 / IQ2_XS / IQ3_XXS / IQ3_S directly from the bottom dropdown menu or About page card, no restart needed. Fullscreen loading overlay, no "connection refused" errors.
@@ -386,19 +430,28 @@ Qwen-only users are unaffected: the DeepSeek files are optional, and port 8080 /
 
 ## Engine version / 引擎版本
 
-**Recommended: strata 0.1.54** (from upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) v0.2.8, Windows x64 + CUDA 13, archs 75/86/89/120).
-推荐使用 **strata 0.1.54**（来自上游 v0.2.8 发布包，Windows x64 + CUDA 13，覆盖 75/86/89/120 架构）。
+**Current on this machine (2026-12-24, upstream v0.2.41) / 本机当前**：control **0.1.93**（`Strata-0.1.93/`，三角色共用）、主引擎 **0.1.93**（`engines/engine/0.1.93-windows-x86_64-cuda-cuda13/`，build `887a6b2f5343`）、q4_lite **0.1.93**（`engines/shapes/q4_lite/engine/0.1.93-…/`）。三者同 build，Windows x64 + CUDA 13.0，archs 75/86/89/120，min driver 580.65。
 
-**DeepSeek engine / DeepSeek 引擎**: **`strata-dsv41` 0.1.55** lives beside it in `Strata/engine-dsv41/0.1.55-windows-x86_64-cuda-cuda13/` (`strata-dsv41.exe`). It is only used by the DeepSeek V4.1 backend on port 8083; Qwen keeps using `Strata/engine/`. 与 Qwen 的 `Strata/engine/` 并列，只在 8083 的 DeepSeek 后端使用，两者互不覆盖。
+**DeepSeek engine / DeepSeek 引擎**: **`strata-dsv41` 0.1.59** lives beside the control in `Strata/engine-dsv41/0.1.59-windows-x86_64-cuda-cuda13/` (`strata-dsv41.exe`, build `712fec6b4297`, archs 86/89/120). It is only used by the DeepSeek V4.1 backend on port 8083; Qwen keeps using `engines/engine/`. 与 Qwen 主引擎并列，只在 8083 的 DeepSeek 后端使用，两者互不覆盖。
 
-**Upgrade / 升级**：下载 `strata-engine-0.1.54-windows-x86_64-cuda-cuda13.tar.gz`，解压后把全部文件覆盖到 `BSAI-LLM-Strata/Strata/engine/`（`strata.exe`、`strata-vision.exe`、`cublas64_13.dll`、`cublasLt64_13.dll`、`strata_kq.dll`、`BUILD.json`），重启服务。旧引擎先改名备份（如 `engine-bak-*`）。
+**Upgrade / 升级**：不要手工解压覆盖，用自带同步工具：
 
-**Download / 下载**: <https://github.com/xm6018924/BSAI-LLM-Strata/releases/tag/v0.1.54-engine> (591.7 MB / 620,425,196 bytes, SHA256 `bacff012e5f7e44ffefd5a08230363e0e527c8a86abf55ef1b31c833be37b8ab`)
+```powershell
+python tools/upstream_sync.py check                                  # 看上游最新 vs 本地
+python tools/upstream_sync.py apply --targets control engine shapes  # 装 control + 主引擎 + q4_lite
+python tools/upstream_sync.py apply --targets dsv41                  # 需要时才装 DeepSeek 引擎
+python tools/upstream_sync.py verify                                 # 全项校验
+```
 
-**Measured / 实测** (RTX 5090 Laptop 24 GB, Qwen3.8-Flash-Next Q2_0, ComfyUI holding VRAM, expert cache hit ~33%): engine 0.1.38 = 1.7 tok/s → engine 0.1.52 = **3.6 tok/s** (~2.1x). 4-bit/更大显存余量下更快；expert cache 命中率是主要变量。0.1.54 为 v0.2.8 同源最新引擎。
+`apply` 会自动：解包到版本化目录（旧版本保留可回退）、把 `bsai-patches/` 的皮肤与 `server.py` 视觉上报补丁回写到**所有** control、按 `_control_dir_for(role)` 重绑 main/q4s/deepseek、把主档 run json 与 `strata-q4-run-8086.json` 的 exe/lib_dirs 指到新引擎、写入 `tools/upstream_state.json`。上游大包走 gh-proxy 单连接只有 ~50 KB/s，几百 MB 的包请用多线程下载后丢进 `tools/.cache/downloads/`，`apply` 命中缓存会直接复用。
 
-`engine/` is git-ignored, so the binary never ships in git — the ready-made package comes from the release above.
-`engine/` 在 .gitignore 内，二进制不进 git，预编译包通过上面的 Release 分发。
+**Download / 下载**（官方源，国内建议加 `https://gh-proxy.com/` 前缀）:
+`https://github.com/Niko1221/Strata/releases/download/v0.2.41/strata-engine-0.1.93-windows-x86_64-cuda-cuda13.tar.gz`（548,309,151 B / SHA256 `70609adf8dbb81448cfdeb48ff57824f46d87023a262f27f010dd0a6c7e16318`）
+
+**Measured / 实测**：V3 之前的提速基线见 `UPSTREAM-WATCH.md` 的追踪表（每次升级的提速判定、feed 复核、参数差异都记在那里）。0.1.93 对 NVIDIA Qwen4 **无 tok/s 变化**，属机制修复 + 版本齐平；q4s 若要真提速需配套 v3 模型档（本机仍是 v2 三档）。
+
+`Strata-0.1.9x/`、`engines/`、`Strata/engine-dsv41/` 都在 `.gitignore` 内，二进制不进 git —— 换机时靠 `apply` 重新拉取。
+`Strata-0.1.9x/`, `engines/` and `Strata/engine-dsv41/` are git-ignored, so no binary ever ships in git — a new machine re-fetches them through `apply`.
 
 ---
 
