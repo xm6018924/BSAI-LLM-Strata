@@ -55,6 +55,8 @@ Strata 升级或重装会把现网文件覆盖回官方版，覆盖后跑一次 
 
 来源：引擎包 GitHub release `Niko1221/Strata` v0.2.41 `strata-glimmer-0.1.93-windows-x86_64-cuda-cuda13.tar.gz`；权重 hf-mirror `ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF`（pinned revision `50d3ef7c9a9df569ab7ada95cb9bd816bb9279e1`）。`engines/` 与权重均在 `.gitignore`，换机需重新落地。
 
+**换机落地**：`git pull` 只到代码/模板/补丁。引擎由 `python tools/upstream_sync.py apply --targets control engine shapes --shapes q4_lite glimmer` 落地——`--shapes` 默认只补 q4_lite，不显式写 `glimmer` 会跳过 Glimmer 形状引擎；三份 GGUF 权重不由仓库或 `apply` 提供，需单独下到 `ComfyUI/models/LLM/glimmer/`。全家桶：`BSAI-MiniMAX-H3-Prompt` 登记在独立仓库单独拉；`BSAI-ComfyUI-Magi-2` 预设落在被根 `.gitignore` 忽略目录，无跟踪改动，新机手动补。
+
 ## 2026-12-19 模型切换「看着切不过去」——前端对账 + 实时进度
 
 症状：点「DeepSeek V4.1 · 1214」后标题仍是「dspark 短输出加速」；两档同时像选中；等待页只写
