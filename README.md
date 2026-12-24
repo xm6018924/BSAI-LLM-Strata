@@ -1167,6 +1167,6 @@ Reports land in `_logs/upstream_daily_last.json` and `_logs/upstream_daily.log`.
 Mirrors: `gh-proxy.com` works, `ghfast.top` returns 403 for the feed, direct
 `github.com` is unreachable here - the tool tries them in that order.
 
-`--dsv41` opts into moving the pinned DeepSeek engine from 0.1.56 to 0.1.59; it is
-off by default because that combination has not been smoke tested with the 1214
-model pack.
+`--dsv41` opts into syncing the DeepSeek engine as well. It is **currently a
+no-op**: the feed still pins `strata-dsv41` at 0.1.59, which is exactly what the
+8083 tier already runs (0.1.56 is only kept around as a rollback copy).
