@@ -24,6 +24,7 @@ DEEPSEEK_PORT = 8083 # DeepSeek V4.1 独立 strata-dsv41 引擎（与 Strata 并
 QWEN4_PORT = 8084    # Qwen4-35B-A3B GGUF，llama.cpp（llama-server）
 QWEN4S_PORT = 8086   # Qwen4-35B-A3B .strata，strata-q4-lite 引擎（Strata Control 拉起）
 BASALT_PORT = 8087   # Basalt 0.7.x（Blackwell 专属），读自有 .basalt 包
+GLIMMER_PORT = 8089  # Meta Muse-Glimmer 1.5 30B（strata-glimmer 引擎，GGUF + mmproj + DFlash-2）；8085 已归 Nemotron
 INSTALL_DIR = Path(__file__).parent
 PYTHON_EXE = sys.executable
 # 上游组件的角色映射（tools/upstream_sync.py 写）：哪个 control 目录服务哪一档。
@@ -205,11 +206,46 @@ MODELS = {
     "qwen4": {"json": None, "desc": "Qwen4-35B-A3B GGUF（llama.cpp 8084）"},
     "qwen4s": {"json": None, "desc": "Qwen4-35B-A3B .strata（strata-q4-lite 8086）"},
     "basalt": {"json": None, "desc": "Basalt（.basalt 包 · Blackwell 8087）"},
+    "glimmer": {"json": None, "desc": "Meta Muse-Glimmer 1.5 30B（strata-glimmer 8089）"},
 }
+
+# ------------------------------------------------------------------
+# Meta Muse-Glimmer 1.5 30B 权重目录（strata-glimmer 引擎）
+# 规格对齐上游 strata_control/glimmer_family.py：30B dense 多模态，Apache-2.0，
+# 默认 128K 上下文（最大 1M），ViT-G/14 mmproj 视觉侧车 + DFlash-2 投机解码侧车。
+# 权重只放 models/LLM/glimmer（不进 C 盘）；主模型为 GGUF，侧车文件名以 dflash-/mmproj- 开头。
+GLIMMER_FAMILY = "glimmer"
+GLIMMER_MODEL_DIR = "glimmer"
+GLIMMER_DEFAULT_BUILD = "GSQ-RCO-IQ3_S"
+GLIMMER_DEFAULT_CONTEXT = 131_072
+GLIMMER_MAX_CONTEXT = 1_048_576
+#: 主模型 GGUF：build -> 文件名（与上游 glimmer_family 保持一致）。
+GLIMMER_BUILD_FILES = {
+    "GSQ-RCO-IQ2_XS": "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS.gguf",
+    "GSQ-RCO-IQ2_S":  "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S.gguf",
+    "GSQ-RCO-IQ3_XXS": "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf",
+    "GSQ-RCO-IQ3_S":  "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf",
+    "NVFP4":          "Muse-Glimmer-1.5-30B-NVFP4.gguf",
+    "UD-Q4_K_XL":     "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+    "UD-IQ4_XS":      "Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf",
+    "UD-Q5_K_XL":     "Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf",
+    "UD-Q6_K_XL":     "Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf",
+    "Q8_0":           "Muse-Glimmer-1.5-30B-Q8_0.gguf",
+    "BF16":           "Muse-Glimmer-1.5-30B-BF16.gguf",
+    "INT4-Q4_K":      "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+}
+#: 各构建的主模型体积（GiB，上游 glimmer_family.FILE_BYTES / 1024**3），仅用于工作台展示。
+GLIMMER_BUILD_GIB = {
+    "GSQ-RCO-IQ2_XS": 10.23, "GSQ-RCO-IQ2_S": 10.99, "GSQ-RCO-IQ3_XXS": 11.76,
+    "GSQ-RCO-IQ3_S": 12.52, "NVFP4": 15.24, "UD-Q4_K_XL": 14.61, "UD-IQ4_XS": 14.60,
+    "UD-Q5_K_XL": 20.28, "UD-Q6_K_XL": 24.44, "Q8_0": 27.58, "BF16": 51.90, "INT4-Q4_K": 14.61,
+}
+GLIMMER_SIDECAR_PREFIXES = ("dflash-", "mmproj-")
+GLIMMER_ENGINE_EXES = ("strata-glimmer.exe", "strata-glimmer")
 
 # 这一份管理器该有的能力（旧版只有四个 Strata 量化档）。补丁没回写、上游重装退回旧文件时，
 # 靠这个清单在启动横幅和 Unknown model 报错里直接说出来，而不是留一句看不懂的异常。
-MANAGER_CAPABILITIES = ("basalt", "qwen4s", "qwen4", "deepseek", "switch-lock", "orphan-reap")
+MANAGER_CAPABILITIES = ("basalt", "qwen4s", "qwen4", "deepseek", "glimmer", "switch-lock", "orphan-reap")
 
 
 def _manager_fingerprint() -> str:
@@ -246,6 +282,8 @@ def _missing_capabilities() -> list:
         missing.append("orphan-reap")
     if "qwen4s" not in text:
         missing.append("qwen4s")
+    if "glimmer" not in text:
+        missing.append("glimmer")
     if "dspark" not in text:
         missing.append("deepseek")
     return missing
@@ -844,6 +882,83 @@ def deepseek_variants(force=False):
     return out
 
 
+# ------------------------------------------------------------------ Glimmer 权重扫描
+_GLIMMER_CACHE = {"at": 0.0, "item": None}
+_GLIMMER_TTL = 30.0
+
+
+def _glimmer_dir():
+    return _find_models_base() / "LLM" / GLIMMER_MODEL_DIR
+
+
+def _glimmer_sidecar_present(folder, prefix):
+    """目录里是否存在指定前缀的侧车文件（mmproj- / dflash-）。"""
+    if not folder.is_dir():
+        return False
+    for f in folder.iterdir():
+        if f.is_file() and f.name.lower().startswith(prefix):
+            return True
+    return False
+
+
+def glimmer_model():
+    """扫 models/LLM/glimmer 下的 Muse-Glimmer 1.5 主模型 GGUF（忽略 mmproj-/dflash- 侧车）。
+
+    只有主 GGUF 落地才算 ready；mmproj（视觉）与 DFlash-2（投机解码）作为侧车单独上报，
+    工作台据此提示缺哪些附件。缓存 30s，与 deepseek 变体一致。
+    """
+    now = time.time()
+    if _GLIMMER_CACHE["item"] is not None and now - _GLIMMER_CACHE["at"] < _GLIMMER_TTL:
+        return _GLIMMER_CACHE["item"]
+
+    folder = _glimmer_dir()
+    found = {}
+    sidecars = {"mmproj": False, "dflash": False}
+    if folder.is_dir():
+        for f in folder.iterdir():
+            if not f.is_file():
+                continue
+            low = f.name.lower()
+            if low.startswith(GLIMMER_SIDECAR_PREFIXES):
+                if low.startswith("mmproj-"):
+                    sidecars["mmproj"] = True
+                else:
+                    sidecars["dflash"] = True
+                continue
+            if not low.endswith(".gguf"):
+                continue
+            for build, fname in GLIMMER_BUILD_FILES.items():
+                if f.name.lower() == fname.lower():
+                    found[build] = f
+                    break
+
+    ready_build = None
+    # 默认档优先；否则取目录里出现的第一个主模型。
+    if GLIMMER_DEFAULT_BUILD in found:
+        ready_build = GLIMMER_DEFAULT_BUILD
+    elif found:
+        ready_build = sorted(found, key=lambda b: GLIMMER_BUILD_GIB.get(b, 99))[0]
+
+    model_file = found.get(ready_build) if ready_build else None
+    size_gb = GLIMMER_BUILD_GIB.get(ready_build) if ready_build else None
+    item = {
+        "label": "Meta Muse-Glimmer 1.5 30B",
+        "desc": f"Meta Muse-Glimmer 1.5 30B · {ready_build or '未下载权重'} · strata-glimmer · {GLIMMER_PORT}",
+        "hint": ("多模态编码 + 投机解码：主模型 GGUF + mmproj 视觉侧车 + DFlash-2 草稿模型；"
+                 "默认 128K 上下文（最大 1M），Apache-2.0"),
+        "ready": model_file is not None,
+        "build": ready_build,
+        "model_dir": str(folder) if folder.is_dir() else None,
+        "model_file": str(model_file) if model_file else None,
+        "size_gb": size_gb,
+        "has_mmproj": sidecars["mmproj"],
+        "has_dflash": sidecars["dflash"],
+        "available_builds": sorted(found.keys()),
+    }
+    _GLIMMER_CACHE.update({"at": now, "item": item})
+    return item
+
+
 def all_models():
     """MODELS + 动态发现的 DeepSeek 变体，结构保持一致，前端直接渲染。"""
     models = {k: dict(v) for k, v in MODELS.items()}
@@ -862,6 +977,19 @@ def all_models():
             models["deepseek"] = base
         else:
             models[v["key"]] = entry
+
+    # Glimmer 单档：权重目录扫到主 GGUF 才 ready，附件侧车单独上报。
+    try:
+        g = glimmer_model()
+        models["glimmer"].update({
+            "label": g["label"], "desc": g["desc"], "hint": g["hint"],
+            "ready": g["ready"], "model_dir": g["model_dir"],
+            "size_gb": g["size_gb"], "model_file": g["model_file"],
+            "build": g["build"], "has_mmproj": g["has_mmproj"],
+            "has_dflash": g["has_dflash"], "available_builds": g["available_builds"],
+        })
+    except Exception as e:
+        print(f"[BSAI Manager] Glimmer 权重扫描失败, 退回固定档: {e}")
     return models
 
 
@@ -884,13 +1012,22 @@ def _find_venv_python():
     return sys.executable  # fallback
 
 
-def _ensure_setup_json(model_name, json_file):
+def _ensure_setup_json(model_name, json_file, role="main"):
     """若 strata-*.json 缺失, 自动调 setup.py 生成。成功返回 True, 失败抛异常。"""
     if json_file.exists():
         return True
 
     venv_py = _find_venv_python()
-    setup_py = INSTALL_DIR / "setup.py"
+    # glimmer 等新家族的安装器只在 control bundle 里；源码态 INSTALL_DIR 下的旧
+    # setup.py 不认识这些家族，会报 `--family: invalid choice`。新档位走对应角色
+    # 的 bundle setup.py；老档位（deepseek / 主档）维持源码 setup.py 不变。
+    if model_name == "glimmer":
+        control_dir = _control_dir_for(role)
+        setup_py = control_dir / "setup.py"
+        if not setup_py.exists():
+            setup_py = INSTALL_DIR / "setup.py"
+    else:
+        setup_py = INSTALL_DIR / "setup.py"
     if not setup_py.exists():
         raise FileNotFoundError(
             f"Config file not found: {json_file}\n"
@@ -899,7 +1036,22 @@ def _ensure_setup_json(model_name, json_file):
     models_base = _find_models_base()
     log_path = INSTALL_DIR / f"setup-autogen-{model_name}.log"
 
-    if model_name.startswith("deepseek"):
+    if model_name == "glimmer":
+        entry = all_models().get("glimmer") or {}
+        target = entry.get("build") or GLIMMER_DEFAULT_BUILD
+        gguf_dir = str(models_base / "LLM" / GLIMMER_MODEL_DIR)
+        flags = [
+            "--family", GLIMMER_FAMILY,
+            "--model", target,
+            "--gguf-dir", gguf_dir,
+            "--models-dir", str(models_base),
+            "--port", str(GLIMMER_PORT),
+            "--no-browser",
+            "--no-start", "--yes",
+        ]
+        use_bootstrap = True
+        print(f"[BSAI Manager] json 缺失, 自动调 setup.py 生成 Glimmer 配置 (build={target}) ...")
+    elif model_name.startswith("deepseek"):
         # 多变体：优先用注册表里这个变体自己的目标 label，再退回自动探测
         entry = all_models().get(model_name) or {}
         target = entry.get("deepseek_label") or _detect_deepseek_target()
@@ -909,8 +1061,7 @@ def _ensure_setup_json(model_name, json_file):
                 f"且在 {models_base / 'LLM' / 'DeepSeek'} 下未探测到任何 DeepSeek GGUF 分片, "
                 f"setup.py 无法自动生成。请先下载模型。")
         gguf_dir = str(models_base / "LLM" / "DeepSeek")
-        args = [
-            venv_py, str(setup_py),
+        flags = [
             "--family", "deepseek41",
             "--model", target,
             "--gguf-dir", gguf_dir,
@@ -918,25 +1069,53 @@ def _ensure_setup_json(model_name, json_file):
             "--no-browser",
             "--no-start", "--yes",
         ]
+        use_bootstrap = False
         print(f"[BSAI Manager] json 缺失, 自动调 setup.py 生成 DeepSeek 配置 (target={target}) ...")
     else:
         # 普通 Strata 模型: Q2_0 / IQ2_XS / IQ3_XXS / IQ3_S
         gguf_dir = str(models_base / "LLM" / "Qwen3.8-Flash-Next")
-        args = [
-            venv_py, str(setup_py),
+        flags = [
             "--yes", "--no-start",
             "--model", model_name,
             "--gguf-dir", gguf_dir,
             "--models-dir", str(models_base),
         ]
+        use_bootstrap = False
         print(f"[BSAI Manager] json 缺失, 自动调 setup.py 生成 Strata 配置 (model={model_name}) ...")
 
-    print(f"[BSAI Manager] setup.py: {' '.join(args)}")
+    if use_bootstrap:
+        # 这台内嵌 Python 是隔离 ._pth 布局：脚本目录与 PYTHONPATH 都不进 sys.path，
+        # 而 bundle setup.py 又不像源码那样自插 ROOT，import strata_control 会直接
+        # 失败。用 runpy 引导先把 bundle ROOT 塞进 sys.path，再执行 setup.py。
+        _root = str(setup_py.parent)
+        _sp = str(setup_py)
+        bootstrap = (
+            "import sys,runpy; "
+            f"sys.path.insert(0, r'{_root}'); "
+            f"sys.argv=[r'{_sp}']+sys.argv[1:]; "
+            f"runpy.run_path(r'{_sp}', run_name='__main__')"
+        )
+        cmd = [venv_py, "-c", bootstrap, _sp] + flags
+    else:
+        cmd = [venv_py, str(setup_py)] + flags
+
+    print(f"[BSAI Manager] setup.py: {' '.join(cmd)}")
+    # bundle setup.py 的 home() 默认取其自身目录；CONTROL 模式下才认 STRATA_INSTALL_DIR，
+    # 让生成的 strata-*.json 与 tokenizer 目录落到管理器 INSTALL_DIR，而不是 bundle 内。
+    # STRATA_COMPONENTS_DIR 指到 BSAI 自带 engines 根，安装器才能找到已下载的
+    # strata-glimmer 形状引擎，而不是去 feed 重新拉取。
+    env = os.environ.copy()
+    env["STRATA_INSTALL_DIR"] = str(INSTALL_DIR)
+    _eng = _engines_dir()
+    if _eng is not None:
+        env.setdefault("STRATA_COMPONENTS_DIR", str(_eng))
+    if use_bootstrap:
+        env["STRATA_CONTROL_INSTALL"] = "1"
     with open(str(log_path), "a", encoding="utf-8", errors="replace") as lf:
         lf.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} autogen model={model_name} ---\n")
         try:
             proc = subprocess.Popen(
-                args, cwd=str(INSTALL_DIR),
+                cmd, cwd=str(INSTALL_DIR), env=env,
                 stdout=lf, stderr=subprocess.STDOUT,
             )
             proc.wait(timeout=300)
@@ -1058,6 +1237,7 @@ def bing_search(query, count=6):
 strata_process = None   # 跑在 8080 的 Strata 引擎
 flint_process = None     # 跑在 8082 的 Flint llama.cpp 引擎（独立进程）
 deepseek_process = None  # 跑在 8083 的 DeepSeek strata-dsv41 引擎（独立进程）
+glimmer_process = None  # 跑在 8089 的 Muse-Glimmer strata-glimmer 引擎（独立进程）
 current_model = None
 lock = threading.Lock()
 
@@ -1084,6 +1264,7 @@ def _finish_switch(model_name, port):
         "flint": ("llama-server.exe",),
         "qwen4": ("strata.exe", "strata-q4-lite.exe", "llama-server.exe"),
         "qwen4s": ("strata.exe", "strata-q4-lite.exe"),
+        "glimmer": ("strata-glimmer.exe", "strata-glimmer"),
     }.get(str(model_name).split(":")[0], ())
     current_model = model_name
     try:
@@ -1212,6 +1393,7 @@ _ENGINE_PORTS = {
     "qwen4": (QWEN4_PORT,),
     "qwen4s": (QWEN4S_PORT,),
     "basalt": (BASALT_PORT, BASALT_PORT + 1),   # 8087 工作台代理 + 8088 引擎
+    "glimmer": (GLIMMER_PORT,),
 }
 # 目标引擎自己的镜像名：兜底清理时不能把马上要启动/正在启动的自家引擎一起清掉。
 _TARGET_ENGINE_EXES = {
@@ -1221,6 +1403,7 @@ _TARGET_ENGINE_EXES = {
     "qwen4": ("llama-server.exe",),
     "qwen4s": ("strata-q4-lite.exe", "strata-vision.exe"),
     "basalt": ("basalt.exe", "basalt-vision.exe"),
+    "glimmer": ("strata-glimmer.exe", "strata-glimmer"),
 }
 
 
@@ -1443,7 +1626,7 @@ def _patch_one_serve_server(server_py, is_live=True):
 
 def start_strata(model_name):
     """Start engine. Strata 固定占用 8080；Flint 独立占用 8082；DeepSeek 独立占用 8083。"""
-    global strata_process, flint_process, deepseek_process, current_model
+    global strata_process, flint_process, deepseek_process, glimmer_process, current_model
 
     model_name = _resolve_model_name(model_name)
     live_models = all_models()
@@ -1609,6 +1792,60 @@ def start_strata(model_name):
         if not wait_for_engine(port, timeout=1800):
             raise RuntimeError(f"{model_name} 引擎在 {port} 上 30 分钟没应答，切换中止")
         _finish_switch(model_name, port)
+        return
+
+    # --- Glimmer 1.5 30B：8089 strata-glimmer（GGUF + mmproj 视觉 + DFlash-2 投机解码）---
+    if model_name == "glimmer":
+        g = glimmer_model()
+        if not g["ready"]:
+            raise FileNotFoundError(
+                f"未检测到 Muse-Glimmer 1.5 30B 主模型 GGUF：{_glimmer_dir()}。\n"
+                f"请先把主模型 GGUF、mmproj-* 视觉侧车、dflash-* 投机解码侧车放到该目录，再切档。")
+        build = g["build"] or GLIMMER_DEFAULT_BUILD
+        # 30B 级独占显存：先停掉 8084/8086/8087 常驻，再收掉 8080/8083/8082 旧进程。
+        _stop_qwen4_engines()
+        with lock:
+            for proc_attr in ("strata_process", "deepseek_process", "flint_process"):
+                proc = globals().get(proc_attr)
+                if proc:
+                    try:
+                        subprocess.run(["taskkill", "/f", "/t", "/pid", str(proc.pid)],
+                                       capture_output=True)
+                        proc.wait(timeout=5)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                    globals()[proc_attr] = None
+            try:
+                subprocess.run(["taskkill", "/f", "/im", "strata.exe"], capture_output=True)
+            except Exception:
+                pass
+            time.sleep(3)
+
+        free_port(GLIMMER_PORT)
+        json_file = INSTALL_DIR / f"strata-glimmer-{build.lower()}.json"
+        _ensure_setup_json(model_name, json_file, role="main")
+        server_py = _control_dir_for("main") / "serve" / "server.py"
+        _vp = _find_venv_python()
+        # 配置 exe 是 component:strata-glimmer，服务端要靠 STRATA_COMPONENTS_DIR
+        # 指到 BSAI 自带 engines 根，才能在 shapes/glimmer 下解析到已下载引擎。
+        _glm_env = os.environ.copy()
+        _eng = _engines_dir()
+        if _eng is not None:
+            _glm_env.setdefault("STRATA_COMPONENTS_DIR", str(_eng))
+        glimmer_process = subprocess.Popen(
+            [_vp, str(server_py), "--engine", "strata", "--config", str(json_file),
+             "--port", str(GLIMMER_PORT)],
+            cwd=str(INSTALL_DIR), env=_glm_env,
+            creationflags=subprocess.CREATE_NEW_CONSOLE,
+        )
+        print(f"[BSAI Manager] Started Muse-Glimmer 1.5 on port {GLIMMER_PORT} (build={build})")
+        if not wait_for_engine(GLIMMER_PORT, timeout=1800):
+            raise RuntimeError(
+                f"Glimmer 引擎在 {GLIMMER_PORT} 上 30 分钟没应答，切换中止（查 strata-glimmer-*.log）")
+        _finish_switch(model_name, GLIMMER_PORT)
         return
 
     # --- Basalt（Blackwell 专属，8087）：独立引擎，自己一套 .basalt 包 ---
@@ -1953,6 +2190,8 @@ class ManagerHandler(http.server.BaseHTTPRequestHandler):
             wait_port = QWEN4S_PORT
         elif _tier == "basalt":
             wait_port = BASALT_PORT
+        elif _tier == "glimmer":
+            wait_port = GLIMMER_PORT
         else:
             wait_port = STRATA_PORT
         if parsed.path == "/" or parsed.path == "/wait":
@@ -2072,8 +2311,8 @@ class ManagerHandler(http.server.BaseHTTPRequestHandler):
             # 停留在 8081 工作台的页面也要拿到当前引擎的视觉能力，避免 /health 404
             # 回退成 images:false 而被误判为纯文本模型。
             _port = {"flint": FLINT_PORT, "deepseek": DEEPSEEK_PORT, "qwen4": QWEN4_PORT,
-                     "qwen4s": QWEN4S_PORT,
-                     "basalt": BASALT_PORT}.get(str(current_model or "").split(":")[0], STRATA_PORT)
+                     "qwen4s": QWEN4S_PORT, "basalt": BASALT_PORT,
+                     "glimmer": GLIMMER_PORT}.get(str(current_model or "").split(":")[0], STRATA_PORT)
             self._proxy_engine_get(_port, "/health")
         elif parsed.path == "/api/websearch":
             q = (qs.get("q", [""])[0] or "").strip()

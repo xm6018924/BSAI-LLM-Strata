@@ -19,6 +19,42 @@ Strata 升级或重装会把现网文件覆盖回官方版，覆盖后跑一次 
 | `serve-web-bsai-logo.png` | `Strata\serve\web\bsai-logo.png` |
 | `Strata-setup.py` / `Strata-requirements.txt` / `Strata-tools-ddg_websearch_mcp.py` | `Strata\` 下同名文件 |
 
+## 2026-12-24 Muse-Glimmer 1.5 30B 新档接入（端口 8089）
+
+按上游 `glimmer_family.py` 口径接入 Meta Muse-Glimmer 1.5 30B。档位键 `glimmer`，家族 `glimmer`，架构 `muse-glimmer`，引擎 `strata-glimmer` **0.1.93**（Windows x64 / CUDA13，架构 sm_75/80/86/89/90/120/compute_120，最低驱动 580.65），OpenAI 兼容 API `http://127.0.0.1:8089/v1`。**8085 已归 Nemotron，glimmer 用 8089**。
+
+### 改动落点（6 个补丁/正本文件）
+
+| 文件 | 改动 |
+| --- | --- |
+| `serve-bsai-model-manager.py` | glimmer 常量（端口/家族/目录/默认构建/12 构建文件名与体积/侧车前缀/引擎 exe）、权重扫描器 `glimmer_model()`（主 GGUF 才 ready，mmproj / dflash 单独上报）、`MODELS` 注册、`MANAGER_CAPABILITIES` 补 `glimmer`、启动分支 `strata-glimmer-<build>.json` + control `serve/server.py --engine strata --config … --port 8089`、`_ENGINE_PORTS` / 引擎镜像名 / 孤儿白名单 / health 与等待页端口映射。配置生成走 main control bundle 的 `setup.py`（源码旧 setup.py 不认 glimmer 家族）：隔离 `.pth` 下用 `runpy` 引导把 bundle ROOT 注入 `sys.path`，并带 `STRATA_CONTROL_INSTALL=1` / `STRATA_INSTALL_DIR` / `STRATA_COMPONENTS_DIR` 环境变量；服务进程同样带 `STRATA_COMPONENTS_DIR` 解析 `component:strata-glimmer` |
+| `serve-web-app.js` | `MODEL_PORTS` 补 `glimmer: 8089`；档位标签表补 `✨ Muse Glimmer 1.5 · 30B` |
+| `serve-web-index.html` | 工作台快捷按钮 + About 模型卡片（`data-model="glimmer"`，mmproj + DFlash-2 标注） |
+| `strata_manager.py` | 孤儿进程白名单补 `strata-glimmer.exe`；`BSAI_LLM_PORTS` 补 8089 |
+| `plugin-strata_manager.py` | `strata_manager.py` 的 liveIsSource 镜像回存 |
+| `apply-patches.ps1` | 管理器能力自检正则补 `"glimmer"` |
+
+### 权重（`ComfyUI/models/LLM/glimmer/`，Apache-2.0）
+
+| 文件 | 大小 | SHA256 | 角色 |
+| --- | --- | --- | --- |
+| `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf` | 13,442,362,880 B（12.52 GiB） | `646f88d3fc5837a5d1c2a5e698c26669c800ca3a693ad069301708849ea984a5` | 主模型（默认构建） |
+| `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` | 2,055,298,080 B | `8934867026bc5c3a34ae42a2fc56b122c30c4e3e8c6724c3ec5ab598371dc107` | 视觉投影 |
+| `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf` | 1,645,665,280 B | `c3e5501f312c505bd77debe4094e45a192aa7b06ec0d7e3a7a3ce0492b15d076` | DFlash-2 草稿 |
+
+识别 12 个主模型构建：IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S / NVFP4 / UD-Q4_K_XL / UD-IQ4_XS / UD-Q5_K_XL / UD-Q6_K_XL / Q8_0 / BF16 / INT4-Q4_K；默认 `GSQ-RCO-IQ3_S`，缺侧车单独上报 `has_mmproj` / `has_dflash`。默认上下文 131,072，最大 1,048,576。
+
+### 全家桶同步
+
+- `BSAI-MiniMAX-H3-Prompt`：`glimmer` 目录登记为引擎专属，llama.cpp 误选该目录 GGUF 会被引导回 Strata 管理器切档。
+- `BSAI-ComfyUI-Magi-2`：LLM 预设新增 `Muse-Glimmer (8089)` → `http://127.0.0.1:8089/v1`。
+
+### 自检与口径
+
+`py_compile` / `node --check` / `apply-patches.ps1 -Check` 无漂移。静态核验：三文件大小与 SHA256 与上游钉值一致；`strata-glimmer.exe --version` 退出码 0，输出 `strata-glimmer 0.1.93 (muse-glimmer)`；管理器 `glimmer_model()` 返回 `ready=true / has_mmproj=true / has_dflash=true`；控制侧 `shape_engine.find("glimmer")` 解析到已安装引擎目录；三个 GGUF 头部 magic 均为 `GGUF`。补测：缺配置时 bundle `setup.py` 经引导自动生成 `strata-glimmer-gsq-rco-iq3_s.json`，tokenizer 四件套落盘 G 盘，`component:strata-glimmer` 离线解析到本机引擎 exe。**8089 引擎尚未实跑，运行时验收待补。**
+
+来源：引擎包 GitHub release `Niko1221/Strata` v0.2.41 `strata-glimmer-0.1.93-windows-x86_64-cuda-cuda13.tar.gz`；权重 hf-mirror `ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF`（pinned revision `50d3ef7c9a9df569ab7ada95cb9bd816bb9279e1`）。`engines/` 与权重均在 `.gitignore`，换机需重新落地。
+
 ## 2026-12-19 模型切换「看着切不过去」——前端对账 + 实时进度
 
 症状：点「DeepSeek V4.1 · 1214」后标题仍是「dspark 短输出加速」；两档同时像选中；等待页只写
@@ -130,6 +166,7 @@ Basalt 冷启动 3 分钟以上也能等到。Basalt 探测端口用 8088（8087
 | 8086 | Qwen4-35B-A3B `.strata`（strata-q4-lite） |
 | 8087 | Basalt 的 BSAI 工作台代理（静态页 + `/v1` 反代） |
 | 8088 | Basalt 引擎本体（内部） |
+| 8089 | Muse-Glimmer 1.5 30B（strata-glimmer，GGUF + mmproj 视觉 + DFlash-2 草稿） |
 
 ## 注意
 

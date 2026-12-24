@@ -1,12 +1,50 @@
 # BSAI-LLM-Strata
 
-> Local **Qwen3.8-Flash-Next (125B MoE)** and **DeepSeek-V4.1-Flash** inference for ComfyUI, served via [Strata](https://github.com/Niko1221/Strata) and exposed as an OpenAI-compatible HTTP API.
+> Local **Qwen3.8-Flash-Next (125B MoE)**, **DeepSeek-V4.1-Flash** and **Meta Muse-Glimmer 1.5 30B** inference for ComfyUI, served via [Strata](https://github.com/Niko1221/Strata) and exposed as an OpenAI-compatible HTTP API.
 >
-> 本地 **Qwen3.8-Flash-Next (125B MoE)** 与 **DeepSeek-V4.1-Flash** 大模型推理插件，通过 [Strata](https://github.com/Niko1221/Strata) 引擎在本地运行，以 OpenAI 兼容 API 形式供 ComfyUI 全家桶调用。
+> 本地 **Qwen3.8-Flash-Next (125B MoE)**、**DeepSeek-V4.1-Flash** 与 **Meta Muse-Glimmer 1.5 30B** 大模型推理插件，通过 [Strata](https://github.com/Niko1221/Strata) 引擎在本地运行，以 OpenAI 兼容 API 形式供 ComfyUI 全家桶调用。
 
 ---
 
 ## Latest release / 最新版本
+
+### Muse-Glimmer 1.5 30B 新档接入（2026-12-24）/ Meta Muse-Glimmer 1.5 30B tier wired in — port 8089
+
+**中文**：按上游 `glimmer_family.py` 的口径，把 **Meta Muse-Glimmer 1.5 30B** 作为新一档接入管理器、工作台与全家桶插件，档位键 `glimmer`，家族 `glimmer`，架构 `muse-glimmer`，引擎 `strata-glimmer` **0.1.93**（Windows x64 / CUDA13，架构 sm_75/80/86/89/90/120/compute_120，最低驱动 580.65），OpenAI 兼容 API 在 `http://127.0.0.1:8089/v1`。端口避让：8085 已归 Nemotron，故 glimmer 分配 **8089**。
+
+**权重**（`ComfyUI/models/LLM/glimmer/`，Apache-2.0；主模型 GGUF + mmproj 视觉侧车 + DFlash-2 投机解码草稿侧车三件套）：
+
+| 文件 | 大小 | SHA256 |
+|---|---|---|
+| `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf`（默认档，12.52 GiB） | 13,442,362,880 B | `646f88d3fc5837a5d1c2a5e698c26669c800ca3a693ad069301708849ea984a5` |
+| `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf`（视觉投影） | 2,055,298,080 B | `8934867026bc5c3a34ae42a2fc56b122c30c4e3e8c6724c3ec5ab598371dc107` |
+| `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf`（DFlash-2 草稿） | 1,645,665,280 B | `c3e5501f312c505bd77debe4094e45a192aa7b06ec0d7e3a7a3ce0492b15d076` |
+
+管理器识别 12 个主模型构建（IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S / NVFP4 / UD-Q4_K_XL / UD-IQ4_XS / UD-Q5_K_XL / UD-Q6_K_XL / Q8_0 / BF16 / INT4-Q4_K），默认 `GSQ-RCO-IQ3_S`；缺侧车时工作台单独上报 `has_mmproj` / `has_dflash`。默认上下文 131,072，最大 1,048,576。
+
+**改动落点**：管理器后端（glimmer 常量 / 目录扫描 / `MODELS` 注册 / 能力指纹 / 启动分支 / health 与等待页端口映射）、工作台快捷按钮 + About 模型卡片、`strata_manager.py` 孤儿白名单补 `strata-glimmer.exe` 与端口 8089、`apply-patches.ps1` 能力自检正则补 glimmer。全家桶两处：`BSAI-MiniMAX-H3-Prompt` 把 `glimmer` 目录登记为引擎专属（llama.cpp 误选会被引导切档）；`BSAI-ComfyUI-Magi-2` LLM 预设新增 `Muse-Glimmer (8089)` → `http://127.0.0.1:8089/v1`。
+
+**验收（本机静态核验 + 配置生成离线通过，未起服务）**：三文件大小 / SHA256 与上游钉值一致；`strata-glimmer.exe --version` 退出码 0，输出 `strata-glimmer 0.1.93 (muse-glimmer)`；管理器 `glimmer_model()` 返回 `ready=true`、`has_mmproj=true`、`has_dflash=true`；控制侧 `shape_engine.find("glimmer")` 正确解析到已安装引擎目录；三个 GGUF 头部 magic 均为 `GGUF`。补测：缺失配置时由 bundle `setup.py` 自动生成 `strata-glimmer-gsq-rco-iq3_s.json` 成功，tokenizer 四件套落盘 G 盘，`component:strata-glimmer` 离线解析到本机引擎 exe。**8089 引擎尚未实际启动跑片，运行时验收待补。**
+
+**来源**：引擎包来自 GitHub release `Niko1221/Strata` v0.2.41 的 `strata-glimmer-0.1.93-windows-x86_64-cuda-cuda13.tar.gz`；权重来自 hf-mirror 镜像 `ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF`（pinned revision `50d3ef7c9a9df569ab7ada95cb9bd816bb9279e1`）。
+
+**English**: the **Meta Muse-Glimmer 1.5 30B** model is wired in as a new tier (`glimmer`, family `glimmer`, arch `muse-glimmer`) following upstream `glimmer_family.py`, served by the `strata-glimmer` **0.1.93** engine (Windows x64 / CUDA13, archs sm_75/80/86/89/90/120/compute_120, min driver 580.65) at `http://127.0.0.1:8089/v1`. Port 8085 is already taken by Nemotron, so glimmer gets **8089**.
+
+**Weights** (`ComfyUI/models/LLM/glimmer/`, Apache-2.0: main GGUF + mmproj vision sidecar + DFlash-2 draft sidecar):
+
+| File | Size | SHA256 |
+|---|---|---|
+| `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf` (default, 12.52 GiB) | 13,442,362,880 B | `646f88d3fc5837a5d1c2a5e698c26669c800ca3a693ad069301708849ea984a5` |
+| `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` (vision projector) | 2,055,298,080 B | `8934867026bc5c3a34ae42a2fc56b122c30c4e3e8c6724c3ec5ab598371dc107` |
+| `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf` (DFlash-2 draft) | 1,645,665,280 B | `c3e5501f312c505bd77debe4094e45a192aa7b06ec0d7e3a7a3ce0492b15d076` |
+
+The manager recognizes 12 main builds (IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S / NVFP4 / UD-Q4_K_XL / UD-IQ4_XS / UD-Q5_K_XL / UD-Q6_K_XL / Q8_0 / BF16 / INT4-Q4_K), default `GSQ-RCO-IQ3_S`; missing sidecars are reported separately via `has_mmproj` / `has_dflash`. Default context 131,072, max 1,048,576.
+
+**Wiring**: manager backend (constants / dir scan / `MODELS` registration / capability fingerprint / start branch / health and wait-page port map), workbench quick button + About card, `strata_manager.py` orphan whitelist adds `strata-glimmer.exe` and port 8089, `apply-patches.ps1` self-check regex adds glimmer. Two consumer plugins: `BSAI-MiniMAX-H3-Prompt` registers the `glimmer` dir as engine-owned (a llama.cpp mis-pick is routed to switch tiers); `BSAI-ComfyUI-Magi-2` adds the LLM preset `Muse-Glimmer (8089)` → `http://127.0.0.1:8089/v1`.
+
+**Verified (static + offline config-generation pass, no service started yet)**: file sizes / SHA256 match the upstream pins; `strata-glimmer.exe --version` exits 0 with `strata-glimmer 0.1.93 (muse-glimmer)`; the manager's `glimmer_model()` returns `ready=true`, `has_mmproj=true`, `has_dflash=true`; the control-side `shape_engine.find("glimmer")` resolves to the installed engine dir; all three GGUFs carry the `GGUF` magic. Additional offline check: when the config is missing the bundle `setup.py` auto-generates `strata-glimmer-gsq-rco-iq3_s.json`, the tokenizer quartet lands on the G drive, and `component:strata-glimmer` resolves offline to the local engine exe. **The 8089 engine has not been started for a real run yet; runtime acceptance is pending.**
+
+**Sources**: engine package from GitHub release `Niko1221/Strata` v0.2.41 (`strata-glimmer-0.1.93-windows-x86_64-cuda-cuda13.tar.gz`); weights from the hf-mirror `ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF` (pinned revision `50d3ef7c9a9df569ab7ada95cb9bd816bb9279e1`).
 
 ### Strata 0.2.41 全组件升级（2026-12-24）/ control 0.1.93 + main engine 0.1.93 + q4_lite 0.1.93
 
@@ -150,7 +188,7 @@ Both engines share build `887a6b2f5343+cuda13.0`, CUDA 13.0, archs 75/86/89/120,
 **一、切换硬规则**：不管从哪一档切到哪一档（含同档重切、DeepSeek 变体互切），都必须先 kill 旧引擎与驻留，再起新档。`start_strata()` 一进来就调 `_unload_other_models(target)`，四步按序做，缺一不可：
 
 1. 有进程句柄的 `taskkill /f /t`（连带子进程）；
-2. 按 `_ENGINE_PORTS` 把 8080/8082/8083/8084/8086/8087/8088 逐个 `free_port`——**目标档自己的端口也清**（以前对同档直接 `continue`，现在统一清，避免新加分支漏清端口）；
+2. 按 `_ENGINE_PORTS` 把 8080/8082/8083/8084/8086/8087/8088/8089 逐个 `free_port`——**目标档自己的端口也清**（以前对同档直接 `continue`，现在统一清，避免新加分支漏清端口）；
 3. `clear_orphan_engines()` 按镜像名兜底，排除目标档自家镜像；
 4. 等显存回到 7000 MiB 以上（Basalt 等 RAM 6 GB 以上）再起新档。
 
@@ -168,7 +206,7 @@ Both engines share build `887a6b2f5343+cuda13.0`, CUDA 13.0, archs 75/86/89/120,
 
 **English**
 
-**1. Switch-first rule**: whichever build you switch to (including re-picking the same build or hopping between DeepSeek variants), the old engine and its residency must be killed first. `start_strata()` calls `_unload_other_models(target)` first and does four things in order: handle-level `taskkill /f /t`; `free_port` on every port in `_ENGINE_PORTS` (8080/8082/8083/8084/8086/8087/8088) — **including the target's own port**, no more `continue` for the same tier; `clear_orphan_engines()` by image name with the target excluded; wait for VRAM ≥ 7000 MiB (RAM ≥ 6 GB for Basalt) before starting the new one. Measured: during exp4 → dspark, `127.0.0.1:8083` refuses connections and the new engine binds the port without conflict.
+**1. Switch-first rule**: whichever build you switch to (including re-picking the same build or hopping between DeepSeek variants), the old engine and its residency must be killed first. `start_strata()` calls `_unload_other_models(target)` first and does four things in order: handle-level `taskkill /f /t`; `free_port` on every port in `_ENGINE_PORTS` (8080/8082/8083/8084/8086/8087/8088/8089) — **including the target's own port**, no more `continue` for the same tier; `clear_orphan_engines()` by image name with the target excluded; wait for VRAM ≥ 7000 MiB (RAM ≥ 6 GB for Basalt) before starting the new one. Measured: during exp4 → dspark, `127.0.0.1:8083` refuses connections and the new engine binds the port without conflict.
 
 **2. Multimodal on every build**: all five DeepSeek run jsons moved from `--vision off` to `--vision on --reserve-mib 1536`; all five reach `ready` and advertise `input_modalities: [text, image]`. Images go through the engine's own vision tower (no separate mmproj process; logo test 226.6 s, correct description). Videos fall back to browser canvas keyframes when `caps.video=false`, sent as several images. Audio always goes through the manager's `/api/transcribe` (FunASR paraformer-zh on CPU, whisper fallback) and reaches the model as text. The `--reserve-mib 1536` leaves ~874 MiB for the vision tower, which costs ~100 expert slots (13.62 → 12.64 GB, dspark 12.82 → 11.84 GB) with no noticeable slowdown.
 
@@ -397,7 +435,7 @@ Qwen-only users are unaffected: the DeepSeek files are optional, and port 8080 /
 - **Auto-start on demand** — any BSAI node that selects Strata as its backend will probe health first; if Strata isn't running, it automatically launches `run-<quant>.bat` and waits (up to 4 minutes) for the 125B model to load before sending the first request.
 - **Auto-generated config paths** — no more hardcoded `G:\...` paths. On startup, the plugin scans your actual model directory, finds the GGUF files, mmproj, packs, and MTP tensors, and regenerates `strata-<quant>.json` with correct absolute paths for your machine.
 - **One-click model switching in Web UI** — switch between Q2_0 / IQ2_XS / IQ3_XXS / IQ3_S directly from the bottom dropdown menu or About page card, no restart needed. Fullscreen loading overlay, no "connection refused" errors.
-- **Unload before switch / 切档先卸载**: picking a tier in the "Current model" list (Q2_0 … Qwen4-35B Strata, Basalt) now unloads the engine that was resident **before** the new one starts — tracked `taskkill /t`, then every other tier's fixed port (8080/8082/8083/8084/8086/8087/8088), then an image-level sweep that spares only the target engine. It then waits for VRAM (and, for Basalt, free RAM) to come back before launching, so the new engine never computes its KV pool / expert cache against a card the old one still holds. 在"Current model"里切任何一档，都先杀掉正在驻留的旧引擎（句柄 → 固定端口 → 镜像兜底，只保目标档），等显存/内存真正回收后才启动新引擎。
+- **Unload before switch / 切档先卸载**: picking a tier in the "Current model" list (Q2_0 … Qwen4-35B Strata, Basalt) now unloads the engine that was resident **before** the new one starts — tracked `taskkill /t`, then every other tier's fixed port (8080/8082/8083/8084/8086/8087/8088/8089), then an image-level sweep that spares only the target engine. It then waits for VRAM (and, for Basalt, free RAM) to come back before launching, so the new engine never computes its KV pool / expert cache against a card the old one still holds. 在"Current model"里切任何一档，都先杀掉正在驻留的旧引擎（句柄 → 固定端口 → 镜像兜底，只保目标档），等显存/内存真正回收后才启动新引擎。
 - **Multimodal reverse prompting**:
   - **Image reverse prompting**: upload images, get detailed descriptions
   - **Video reverse prompting**: upload videos, auto-extract keyframes, analyze content
@@ -509,6 +547,19 @@ python tools/upstream_sync.py verify                                 # 全项校
 | **合计（1214 四档全开）** | **约 265.3 GB** |
 
 权重**不要放 C 盘**（`…\ComfyUI\models\LLM` 若是 junction 指到 G/D 盘则按真实盘算）。
+
+### E. Muse-Glimmer 1.5 30B → `ComfyUI/models/LLM/glimmer/`
+
+**English / 中文**：三件套（主模型 GGUF + mmproj 视觉 + DFlash-2 草稿），Apache-2.0，默认构建 `GSQ-RCO-IQ3_S`：
+
+| 文件 | 大小 | SHA256 | 角色 |
+|---|---|---|---|
+| `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf` | 13,442,362,880 B（12.52 GiB） | `646f88d3fc5837a5d1c2a5e698c26669c800ca3a693ad069301708849ea984a5` | 主模型 |
+| `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` | 2,055,298,080 B | `8934867026bc5c3a34ae42a2fc56b122c30c4e3e8c6724c3ec5ab598371dc107` | 视觉投影（mmproj） |
+| `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf` | 1,645,665,280 B | `c3e5501f312c505bd77debe4094e45a192aa7b06ec0d7e3a7a3ce0492b15d076` | DFlash-2 投机解码草稿 |
+
+- **来源 / Source**：hf-mirror 镜像 `ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF`，pinned revision `50d3ef7c9a9df569ab7ada95cb9bd816bb9279e1`。
+- **引擎包 / Engine package**：GitHub release `Niko1221/Strata` v0.2.41 的 `strata-glimmer-0.1.93-windows-x86_64-cuda-cuda13.tar.gz`；`engines/` 与模型权重均在 `.gitignore` 内，不进版本库，换机需重新落地。
 
 **Download / 下载**：权重与 pack 打包上传中，链接发布后补在此处。
 `Weights & packs archive — link to be added once uploaded.`
@@ -853,6 +904,41 @@ OpenAI 兼容 API，与 Strata / NInfer 并列，供所有 BSAI 插件选择。
 ### 手动启动（可选）
 
 双击项目根目录 `启动BSAI_Nemotron服务.bat`，或由节点自动启动。
+
+---
+
+## Muse-Glimmer 1.5 Engine / Muse-Glimmer 1.5 引擎（新增）
+
+管理器新增 **Glimmer** 档位：以 `strata-glimmer` 引擎在 `127.0.0.1:8089` 提供 OpenAI 兼容 API，与 Strata / NInfer / Nemotron / Basalt 并列，供所有 BSAI 插件选择。
+
+- **引擎**: `strata-glimmer` **0.1.93**（Windows x64 / CUDA13，架构 sm_75/80/86/89/90/120/compute_120，最低驱动 580.65；随插件落在 `engines\shapes\glimmer\engine\0.1.93-windows-x86_64-cuda-cuda13\`）
+- **模型**: 放到 `ComfyUI/models/LLM/glimmer/`，三件套（主模型 GGUF + mmproj 视觉侧车 + DFlash-2 草稿侧车）：
+
+| 文件 | 大小 / 体积 | 说明 |
+|---|---|---|
+| `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf` | 13,442,362,880 B / 12.52 GiB | 默认主模型构建 |
+| `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` | 2,055,298,080 B | 视觉投影（mmproj） |
+| `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf` | 1,645,665,280 B | DFlash-2 投机解码草稿 |
+
+- **端口**: `8089`（8085 已归 Nemotron；其余避让见端口布局表）
+- **构建**: 识别 12 个主模型构建（IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S / NVFP4 / UD-Q4_K_XL / UD-IQ4_XS / UD-Q5_K_XL / UD-Q6_K_XL / Q8_0 / BF16 / INT4-Q4_K），默认 `GSQ-RCO-IQ3_S`；缺侧车时工作台单独上报 `has_mmproj` / `has_dflash`
+- **上下文**: 默认 131,072，最大 1,048,576；Apache-2.0
+- **自动启动**: 工作台在「Current model」切到 `glimmer`（`/api/switch` 键 `glimmer`）时，先停掉其它常驻引擎，缺失则由 `setup.py --family glimmer` 生成 `strata-glimmer-<build>.json`，再经 control `serve/server.py --engine strata --config … --port 8089` 拉起，最长等待 30 分钟就绪。
+
+**English**: the manager adds a **Glimmer** tier served by the `strata-glimmer` engine at `127.0.0.1:8089` (OpenAI-compatible), alongside Strata / NInfer / Nemotron / Basalt.
+
+- **Engine**: `strata-glimmer` **0.1.93** (Windows x64 / CUDA13, archs sm_75/80/86/89/90/120/compute_120, min driver 580.65; shipped under `engines\shapes\glimmer\engine\0.1.93-windows-x86_64-cuda-cuda13\`)
+- **Model**: drop into `ComfyUI/models/LLM/glimmer/` — main GGUF + mmproj vision sidecar + DFlash-2 draft sidecar (see table above).
+- **Port**: `8089` (8085 is Nemotron).
+- **Builds**: 12 recognized main builds, default `GSQ-RCO-IQ3_S`; missing sidecars are reported separately via `has_mmproj` / `has_dflash`. Default context 131,072, max 1,048,576; Apache-2.0.
+- **Auto-start**: switching to `glimmer` in the workbench (`/api/switch` key `glimmer`) stops resident engines, generates/rebinds `strata-glimmer-<build>.json` via `setup.py --family glimmer` if missing, then launches through control `serve/server.py --engine strata --config … --port 8089`, waiting up to 30 minutes for readiness.
+
+### 已同步 Glimmer 引擎选项的 BSAI 插件
+
+| Plugin / 插件 | 选项 / 登记 |
+|---|---|
+| **BSAI-MiniMAX-H3-Prompt** | `glimmer` 目录登记为引擎专属：本地 llama.cpp 误选该目录下的 GGUF 会被引导回 Strata 管理器切档（不走 C++ 层直载） |
+| **BSAI-ComfyUI-Magi-2** | LLM 预设新增 `Muse-Glimmer (8089)` → `http://127.0.0.1:8089/v1` |
 
 ---
 

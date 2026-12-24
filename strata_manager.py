@@ -5045,10 +5045,12 @@ _BASALT_FAMILIES = (
 BSAI_ENGINE_EXES = (
     "strata.exe", "strata-vision.exe", "strata-q4-lite.exe", "strata-dsv41.exe",
     "llama-server.exe", "ninfer-serve.exe", "basalt.exe", "basalt-vision.exe",
+    "strata-glimmer.exe",
 )
 # BSAI 本地 LLM 占用端口：8080 Strata GGUF / 8082 Flint / 8083 DeepSeek /
-# 8084 Qwen4 GGUF / 8085 Nemotron / 8086 Qwen4 .strata / 8087 Basalt 代理 / 8088 Basalt 引擎。
-BSAI_LLM_PORTS = (8080, 8082, 8083, 8084, 8085, 8086, 8087, 8088)
+# 8084 Qwen4 GGUF / 8085 Nemotron / 8086 Qwen4 .strata / 8087 Basalt 代理 / 8088 Basalt 引擎 /
+# 8089 Muse-Glimmer strata-glimmer。
+BSAI_LLM_PORTS = (8080, 8082, 8083, 8084, 8085, 8086, 8087, 8088, 8089)
 
 
 def _ourside_exe(exe):
