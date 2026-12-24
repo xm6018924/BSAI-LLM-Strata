@@ -8,6 +8,27 @@
 
 ## Latest release / 最新版本
 
+### 1017 档下线，DeepSeek 只留 1214 四档（2026-12-24）/ the 1017 build retired, 1214 only
+
+**中文**：`1017` 档已整体下线，**8081 面板现在只列 1214 四档**（普通 / dspark / 4 专家 / 4 专家+流式），四档全部 ready、功能不变。删除清单：
+
+| 已删 | 大小 | 说明 |
+|---|---|---|
+| `DeepSeek/deepseek-v4.1-flash-IST-DAS-2.00bpw/` | 130.0 GB / 14 文件 | 1017 主权重 |
+| `DeepSeek/deepseek-v4.1-flash-shared/` | 110.4 GB / 4 文件 | 1017 的 engram + dspark（1214 不共用：1214 engram 与它文件大小不同、File ID 不同、非硬链接） |
+| `packs/deepseek-v4.1-flash-ist-das-2.00bpw/` | 9.3 MB | 1017 的 pack |
+| `DeepSeek/mmproj-BF16.gguf`（根目录散装副本） | 0.91 GB | 早期冗余，现有四份 run json 都走各自权重目录内的 mmproj |
+| `Strata/strata-deepseek-v4.1-flash-ist-das-2.00bpw.json` + 备份 + 日志 | — | 1017 的 run json |
+| `bsai-patches/run-json/strata-deepseek-v4.1-flash-ist-das-2.00bpw.json` | — | 同上（入库模板） |
+
+删除前已核对：两份 1214 pack 的 `tensors.txt` 对 `shared` / `flash-IST-DAS` 路径引用 **0 处**，唯一引用者就是 1017 自己的 pack。删除后 1214 权重完整性复核通过。体积从 **506.6 GB 降到 265.3 GB**（省 241.3 GB），pack 从 3 份降到 2 份。
+
+**升级影响（已装五档的机器）**：`git pull` 后 1017 档直接从面板消失，无需手工操作；旧的 `deepseek-v4.1-flash-IST-DAS-2.00bpw/`、`deepseek-v4.1-flash-shared/`、对应 pack 与 run json 可以删掉回收空间。**1214 四档不受影响**，无需重新下载任何文件。
+
+文档同步：安装目录树改为 `models/LLM/DeepSeek/dsv41-1214/` 单目录；权重清单 A 章改为「A-1 必需 + A-2 已下线」；B 表去掉 1017 pack 行；D 体积预算改为 265.3 GB；旧的「mmproj 硬链接」疑难解答标注过时。
+
+**English**: the `1017` build is retired — the 8081 workbench now lists **only the four 1214 builds** (plain / dspark / 4-experts / 4-experts&stream), all reporting ready. Removed: `DeepSeek/deepseek-v4.1-flash-IST-DAS-2.00bpw/` (130.0 GB), `DeepSeek/deepseek-v4.1-flash-shared/` (110.4 GB — its engram differs from the 1214 one in size and file ID and is not a hard link, so 1214 has zero dependency on it), `packs/deepseek-v4.1-flash-ist-das-2.00bpw/`, the loose `DeepSeek/mmproj-BF16.gguf`, and the 1017 run json (both the live one and the shipped template). Verified before deleting: **zero** references to those two directories in either 1214 pack's `tensors.txt`. Footprint drops from **506.6 GB to 265.3 GB**. On upgrade nothing manual is needed: after `git pull` the 1017 entry simply disappears, and the old folders can be deleted for space; the four 1214 builds keep working with no re-download. Docs updated accordingly (install tree is now the single `dsv41-1214/` folder, weights chapter is A-1 required + A-2 retired, budget is 265.3 GB, the old mmproj-hardlink workaround is marked obsolete).
+
 ### DeepSeek 看图/视频 NaN 根治（2026-12-20）/ the router-NaN on pictures and video, fixed
 
 **中文**：工作台在 `4 专家 + 流式` 档分析视频时红字 `the model's numbers went non-finite (NaN reached the router)`、对话被丢弃。三层原因叠在一起，全部已修。
