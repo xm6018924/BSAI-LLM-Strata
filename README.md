@@ -31,7 +31,7 @@
 
 **English**: three failures stacked. (1) `--reserve-mib 1536` left only ~800 MiB free with ComfyUI holding 2.3 GB, and *every* request — 624-token text, 529-token single picture — went NaN; all five builds now use **3072** (~1.9 GB free), and `apply_bsai_patches()` raises any lower value automatically (`.bak_reserve` keeps the original). (2) With room to spare, **two or more pictures in one request still went NaN**; `serve/ds_pictures.py` now stacks them into one contact sheet (`BSAI_DS_NO_MERGE=1` opts out). (3) A single picture filling the pack's 1024-token budget also went NaN; the cap is now **512** (`BSAI_DS_MAX_IMAGE_TOKENS`). Measured after the fix: text 624 tok → 200; one picture 529 tok → 200; three pictures → one 521-token picture → 200 in 124.9 s.
 
-> ⚠️ **Weights are not in Git / 权重不在 Git 里**：拉代码只得到插件、run json 模板与 UI 补丁。DeepSeek V4.1 五档还需要 3 个权重目录（506.6 GB）与 3 份 pack（28 MB）单独下载 → 见 [Model weights & packs — download separately](#model-weights--packs--download-separately--权重与-pack--必须单独下载)。
+> ⚠️ **Weights are not in Git / 权重不在 Git 里**：拉代码只得到插件、run json 模板与 UI 补丁。DeepSeek V4.1 **1214 四档**还需要 1 个权重目录 `dsv41-1214`（265.3 GB）与 2 份 pack（18.6 MB）单独下载；1017 档已于 2026-12-24 下线（原五档需 3 目录 506.6 GB）→ 见 [Model weights & packs — download separately](#model-weights--packs--download-separately--权重与-pack--必须单独下载)。
 
 ### DeepSeek V4.1 · 1214 四档：普通 / dspark / 4 专家 / 4 专家+流式（2026-12-19）/ 1214 four builds: plain + dspark + 4-experts + 4-experts&stream
 
@@ -91,7 +91,7 @@
 
 实测证据：exp4 → dspark 切换窗口内 `127.0.0.1:8083` 必定拒绝连接，dspark 起来后 `started … on port 8083` 无端口冲突。
 
-**二、全档多模态**：5 个 DeepSeek 档（1214 / 1214-dspark / 1214-exp4 / 1214-exp4-stream / 1017）的 run json 全部从 `--vision off` 改成 `--vision on --reserve-mib 1536`，实测 5 档都能 ready 且 `/v1/models` 报 `input_modalities: [text, image]`：
+**二、全档多模态**：当时 5 个 DeepSeek 档（1214 / 1214-dspark / 1214-exp4 / 1214-exp4-stream / 1017）的 run json 全部从 `--vision off` 改成 `--vision on`（后续 `--reserve-mib` 已从 1536 提到 3072，见顶部 NaN 根治一节）。**1017 档已于 2026-12-24 下线**（权重、pack、run json 全部移除），现在只剩 1214 四档。实测各档都能 ready 且 `/v1/models` 报 `input_modalities: [text, image]`：
 
 | 模态 | 通路 | 实测/说明 |
 |---|---|---|
@@ -238,13 +238,13 @@
 | Qwen3.8-Flash-Next 一体化包 | <https://pan.quark.cn/s/f6d2bbdaaa18> |
 | Engine binary / 引擎二进制 | 网盘模型包内，或由 Strata `setup.py` 生成（`Strata/engine/`、`Strata/engine-dsv41/` 不进 git） |
 
-**Hardware / 硬件要求（DeepSeek-V4.1-Flash IST-DAS-2.00bpw）**
+**Hardware / 硬件要求（DeepSeek-V4.1-Flash · 1214 · IST-DAS 2.00 bpw）**
 
 | Component | Spec / 要求 |
 |---|---|
 | VRAM | 24 GB 可用（RTX 5090 Laptop 实测：15,360 个专家中约 2,326 个常驻显存，其余按需从内存/SSD 读取） |
 | RAM | ≥ 64 GB |
-| Disk | 约 257 GB（模型分片 + n-gram 表 + drafter），建议 NVMe |
+| Disk | 约 265 GB（`dsv41-1214`：5 分片 + engram + dspark + mmproj），建议 NVMe |
 | Speed / 速度 | 约 **4.7 tok/s**（12 GB 显卡 + 64 GB 内存实测）；显存与内存越大越快 |
 
 ---
@@ -257,8 +257,9 @@
 
 ```
 ComfyUI/models/LLM/DeepSeek/
-├── deepseek-v4.1-flash-IST-DAS-2.00bpw/   5 split GGUFs + mmproj-BF16.gguf (vision)
-└── deepseek-v4.1-flash-shared/            Engram, dspark drafter, tokenizer and other shared files
+└── dsv41-1214/                            UD-IQ2_XXS/ (5 split GGUFs) + engram/ + dspark-…-1214-Q8_0.gguf
+                                           + mmproj-BF16.gguf (vision) + chat_template-1214.jinja
+                                           + config-1214.json + manifest.json
 ```
 
 2. Put the engine in `Strata/engine-dsv41/0.1.55-windows-x86_64-cuda-cuda13/` (`strata-dsv41.exe` + its DLLs). If your model package already ships it, just keep it there.
@@ -272,9 +273,12 @@ ComfyUI/models/LLM/DeepSeek/
 
 ```
 ComfyUI/models/LLM/DeepSeek/
-├── deepseek-v4.1-flash-IST-DAS-2.00bpw/   5 个 GGUF 分片 + mmproj-BF16.gguf（视觉）
-└── deepseek-v4.1-flash-shared/            Engram、dspark 投机层、分词器等共享文件
+└── dsv41-1214/                            UD-IQ2_XXS/（5 个分片）+ engram/ + dspark-…-1214-Q8_0.gguf
+                                           + mmproj-BF16.gguf（视觉）+ chat_template-1214.jinja
+                                           + config-1214.json + manifest.json
 ```
+
+> 旧布局 `deepseek-v4.1-flash-IST-DAS-2.00bpw/`（1017）与 `deepseek-v4.1-flash-shared/` 已于 2026-12-24 下线，不再需要下载；1214 四档完全不依赖它们。
 
 2. 把引擎放到 `Strata/engine-dsv41/0.1.55-windows-x86_64-cuda-cuda13/`（`strata-dsv41.exe` 及其 DLL）。网盘包已带的就直接保留原位置。
 3. 更新本插件（`git pull` 或 ComfyUI Manager），并重启一次 ComfyUI，让 `bsai-patches/` 覆盖 `bsai_model_manager.py` 与 `serve/server.py`。
@@ -379,9 +383,9 @@ Qwen-only users are unaffected: the DeepSeek files are optional, and port 8080 /
 
 ## Model weights & packs — download separately / 权重与 pack —— 必须单独下载
 
-**English**: Git carries the plugin code, the run-json templates and the UI patches, but **never the weights**. A fresh clone on another PC gets identical behaviour only after you drop these files in place. Three weight directories (**506.6 GB** total) plus three pack directories (**28 MB** total) are required by the DeepSeek V4.1 builds (1214 ×4 builds + 1017). Nothing here is optional except the two items marked *(optional)*.
+**English**: Git carries the plugin code, the run-json templates and the UI patches, but **never the weights**. A fresh clone on another PC gets identical behaviour only after you drop these files in place. As of **2026-12-24** only the **1214** build family ships: one weight directory (**265.3 GB**) plus two pack directories (**18.6 MB**). The 1017 build (its `deepseek-v4.1-flash-IST-DAS-2.00bpw/` + `deepseek-v4.1-flash-shared/` weights, its pack and its run json) has been **retired** and no longer needs to be downloaded.
 
-**中文**：Git 只带插件代码、run json 模板和 UI 补丁，**永远不带权重**。别的电脑 `git clone` 之后，必须把下面这些文件放到位，行为才和本机完全一致。DeepSeek V4.1 各档（1214 四档 + 1017）共需要 **3 个权重目录（合计 506.6 GB）** 与 **3 个 pack 目录（合计 28 MB）**；除标注 *(可选)* 的两项外都不可缺。
+**中文**：Git 只带插件代码、run json 模板和 UI 补丁，**永远不带权重**。别的电脑 `git clone` 之后，必须把下面这些文件放到位，行为才和本机完全一致。**2026-12-24 起只发 1214 一族**：**1 个权重目录（265.3 GB）** + **2 个 pack 目录（18.6 MB）**。1017 档（`deepseek-v4.1-flash-IST-DAS-2.00bpw/` + `deepseek-v4.1-flash-shared/` 权重、它的 pack 和 run json）**已下线**，无需再下载。
 
 ### A. Weights → `ComfyUI/models/LLM/DeepSeek/` / 权重目录
 
@@ -399,28 +403,11 @@ Qwen-only users are unaffected: the DeepSeek files are optional, and port 8080 /
 | `mmproj-BF16.gguf` | 0.91 GB | 是（file 7，视觉塔） |
 | `chat_template-1214.jinja` / `config-1214.json` / `manifest.json` | < 1 MB | 是 |
 
-**A-2. `deepseek-v4.1-flash-IST-DAS-2.00bpw/` — 130.0 GB, 14 files — used by the 1017 build / 1017 档主权重**
+**A-2. ~~1017 weights~~ — retired / 已下线（2026-12-24）**
 
-| 相对路径 | 大小 | 必需 |
-|---|---|---|
-| `DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf` | 0.01 GB | 是（file 0） |
-| `…-00002-of-00006.gguf` | 36.94 GB | 是 |
-| `…-00003-of-00006.gguf` | 37.11 GB | 是 |
-| `…-00004-of-00006.gguf` | 36.43 GB | 是 |
-| `…-00005-of-00006.gguf` | 18.58 GB | 是（本档只用 5 片，`00006` 不存在） |
-| `mmproj-BF16.gguf` | 0.91 GB | 是（file 7） |
-| `chat_template.jinja` / `config*.json` / `engram-sha256.txt` / `exp_probs_b_vl.f32` / `.rco-allocation.txt` | < 1 MB | 是 |
-| `*.done`、`convert_ds41_upstream.py`、`README.md` | — | 否（下载/转换标记，可删） |
+原先 1017 档需要 `deepseek-v4.1-flash-IST-DAS-2.00bpw/`（130.0 GB，14 文件）与 `deepseek-v4.1-flash-shared/`（110.4 GB，4 文件：Engram 103.00 GB + `dspark-…-1017-Q8_0.gguf` 7.43 GB）两个目录；1214 对它们零引用（两份 1214 pack 的 `tensors.txt` 对这两个路径引用 0 处，1214 的 engram 与 shared 的 engram 大小不同、File ID 不同、非硬链接），所以已整目录删除。旧的根目录散装 `DeepSeek/mmproj-BF16.gguf`（0.91 GB，早期冗余副本）也一并删除——五份现有 run json 都走各自权重目录内的 mmproj。
 
-**A-3. `deepseek-v4.1-flash-shared/` — 110.4 GB, 4 files — 1017 档的 engram + dspark（与 1214 不共用）**
-
-| 相对路径 | 大小 | 必需 |
-|---|---|---|
-| `DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf` | 103.00 GB | 是（1017 pack 的 file 5） |
-| `dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf` | 7.43 GB | 是（file 6） |
-| `*.done` | — | 否 |
-
-**A-4. `DeepSeek/mmproj-BF16.gguf`（0.91 GB）** — *(optional)* 早期版本留在根目录的散副本，现网五份 run json 都通过 pack 内的 `../mmproj-BF16.gguf` 指向各自目录，不再引用它。
+> 若你从旧备份拷回了这两个目录或散装 mmproj，可以直接删，不影响 1214 四档任何功能。
 
 ### B. Packs → `ComfyUI/models/LLM/Qwen3.8-Flash-Next/Strata-data/packs/` / 运行时 pack
 
@@ -428,26 +415,26 @@ Qwen-only users are unaffected: the DeepSeek files are optional, and port 8080 /
 |---|---|---|
 | `deepseek-v4.1-flash-1214-ist-das-2.00bpw/` | 9.3 MB（5 文件 + `tokenizer/` 5 文件） | 1214 普通、4 专家、4 专家+流式（三档共用这一份） |
 | `deepseek-v4.1-flash-1214-dspark-ist-das-2.00bpw/` | 9.3 MB | 1214 dspark（`expert-profile.bin` 为 dspark 专用 66,048 B） |
-| `deepseek-v4.1-flash-ist-das-2.00bpw/` | 9.3 MB | 1017 |
+
+（`deepseek-v4.1-flash-ist-das-2.00bpw/` 是 1017 的 pack，随该档一起下线。）
 
 每个 pack 都必须带 `ds4.txt`、`tensors.txt`、`engram.bin`、`expert-profile.bin` 与 `tokenizer/`（`tokenizer.json`、`vocab.json`、`merges.txt`、`token_type.json`、`chat_template.jinja`）；`lane-times.txt` 只有 1214 那份有。缺 `tokenizer/` 引擎起不来（run json 的 `tokenizer` 字段直接指到这里）。
 
 ### C. The one absolute path inside a pack / pack 里唯一的绝对路径
 
-**English**: `ds4.txt` ends with `model_dir <absolute path>` pointing at the weight folder of that build (1214 packs → `…\DeepSeek\dsv41-1214\UD-IQ2_XXS`, 1017 pack → `…\DeepSeek\deepseek-v4.1-flash-IST-DAS-2.00bpw`). Everything in `tensors.txt` is relative to it, so a different drive letter breaks the whole pack. **The manager self-heals this**: before starting a DeepSeek build it checks that `model_dir` exists, and if not it locates the real folder by the `file 0` filename under `models/LLM/DeepSeek/`, rewrites that one line and saves the original as `ds4.txt.bak_modeldir`. No manual editing needed after extraction.
+**English**: `ds4.txt` ends with `model_dir <absolute path>` pointing at the weight folder of that build (both 1214 packs → `…\DeepSeek\dsv41-1214\UD-IQ2_XXS`). Everything in `tensors.txt` is relative to it, so a different drive letter breaks the whole pack. **The manager self-heals this**: before starting a DeepSeek build it checks that `model_dir` exists, and if not it locates the real folder by the `file 0` filename under `models/LLM/DeepSeek/`, rewrites that one line and saves the original as `ds4.txt.bak_modeldir`. No manual editing needed after extraction.
 
-**中文**：`ds4.txt` 最后一行是 `model_dir <绝对路径>`，指向该档的权重目录（两份 1214 pack → `…\DeepSeek\dsv41-1214\UD-IQ2_XXS`，1017 pack → `…\DeepSeek\deepseek-v4.1-flash-IST-DAS-2.00bpw`）。`tensors.txt` 里所有路径都相对它解析，所以盘符不同整包就废。**插件已自愈**：启动 DeepSeek 档前先检查 `model_dir` 是否存在，不存在就按 `tensors.txt` 的 `file 0` 文件名在 `models/LLM/DeepSeek/` 下递归找出真实目录，只改这一行，原件留 `ds4.txt.bak_modeldir`。解压后无需手改。
+**中文**：`ds4.txt` 最后一行是 `model_dir <绝对路径>`，指向该档的权重目录（两份 1214 pack → `…\DeepSeek\dsv41-1214\UD-IQ2_XXS`）。`tensors.txt` 里所有路径都相对它解析，所以盘符不同整包就废。**插件已自愈**：启动 DeepSeek 档前先检查 `model_dir` 是否存在，不存在就按 `tensors.txt` 的 `file 0` 文件名在 `models/LLM/DeepSeek/` 下递归找出真实目录，只改这一行，原件留 `ds4.txt.bak_modeldir`。解压后无需手改。
 
 ### D. Disk budget / 体积预算
 
 | 项 | 大小 |
 |---|---|
 | 1214 权重（`dsv41-1214`） | 265.3 GB |
-| 1017 权重（`IST-DAS` + `shared`） | 240.4 GB |
-| 3 份 pack | 28 MB |
-| **合计（五档全开）** | **约 506.6 GB** |
+| 2 份 pack | 18.6 MB |
+| **合计（1214 四档全开）** | **约 265.3 GB** |
 
-只跑 1214 四档：265.3 GB + 2 份 pack（18.6 MB）。只跑 1017：240.4 GB + 1 份 pack。权重**不要放 C 盘**。
+权重**不要放 C 盘**（`…\ComfyUI\models\LLM` 若是 junction 指到 G/D 盘则按真实盘算）。
 
 **Download / 下载**：权重与 pack 打包上传中，链接发布后补在此处。
 `Weights & packs archive — link to be added once uploaded.`
@@ -1061,8 +1048,7 @@ This plugin code is MIT. The bundled [Strata](https://github.com/Niko1221/Strata
 
 `strata-dsv41` 支持 `--vision on|off`，视觉塔是 pack 上一级目录的 `mmproj-BF16.gguf`：
 
-- 引擎在 `models\LLM\DeepSeek\mmproj-BF16.gguf` 找塔，而 2.00bpw pack 把它放在 `...\DeepSeek\deepseek-v4.1-flash-IST-DAS-2.00bpw\mmproj-BF16.gguf`。
-  用同盘硬链接即可零占用解决：`mklink /H "...\DeepSeek\mmproj-BF16.gguf" "...\DeepSeek\deepseek-v4.1-flash-IST-DAS-2.00bpw\mmproj-BF16.gguf"`。
+- ~~引擎在 `models\LLM\DeepSeek\mmproj-BF16.gguf` 找塔，而 2.00bpw pack 把它放在 `...\DeepSeek\deepseek-v4.1-flash-IST-DAS-2.00bpw\mmproj-BF16.gguf`，用同盘硬链接解决~~ —— **已过时**：这条只适用旧的 1017 布局。现在 1214 的 `mmproj-BF16.gguf` 就在 `dsv41-1214\` 目录内，pack 用 `../mmproj-BF16.gguf` 指向它，根目录不再需要散装 mmproj。
 - 视频：该引擎不认 `video_url`（`input_modalities` 只报 `text/image`），前端按抽帧走（25/50/75% 三帧 + 文字标注时间点），实测三帧提问回答正确。
 - 音频：与模型无关，走管理器 `POST /api/transcribe`（FunASR），文本进对话、波形图作为图片附件。
 
