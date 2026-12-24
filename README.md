@@ -8,6 +8,38 @@
 
 ## Latest release / 最新版本
 
+### 流式与 DSpark：参数已确认真正生效，但本机收益受 USB 盘限制（2026-12-24）/ DS4_STREAM + DSpark are now genuinely live — but the gain is capped by the external drive
+
+**中文**：两处“参数写了但没生效”已修好，并用引擎日志逐条证实。但**推翻上一版 README 的“5.3 倍”说法**——那个数字来自短请求 + prompt 缓存复用，不可稳定复现；用同一批 prompt 做严格 A/B 后，本机真实情况是：参数生效了，收益却很小，个别组合明确负收益。
+
+| 问题 | 原因（引擎日志原文） | 修法 |
+|---|---|---|
+| `DS4_STREAM` 没生效 | `the one-GPU decode path ... off (v1.1.27's path: DS4_STREAM=0, nothing streams)` | 四档 run json 的 `env` 统一加 `DS4_STREAM=1`；开后引擎报 `decode path: on - the PCIe lane streams CPU-lane experts from RAM on this GPU` |
+| `--dspark auto` 等于没开 | `DSpark not loaded: the routed experts (157 GB) are far more than the GPU holds (21 GB), where its verify rounds read 3.3x a token's bytes and gain nothing (--dspark on loads it anyway)` | 速度档（`exp4-stream`、`dspark`）显式 `--dspark on`，其余保留 `auto` |
+
+**本机 A/B（2026-12-24 二轮，同机同 prompt，max_tokens 120，temperature 0.6）**：
+
+| 配置 | decode | 120 tok 请求总时长 | 备注 |
+|---|---|---|---|
+| `DS4_STREAM=1` + `auto`（`exp4` 档，**本机首选**） | 1.76 / 2.00 tok/s | 106–117 s | RAM store 34.4 GB / 2840 槽；VRAM 专家约 1045 |
+| `DS4_STREAM=1` + `--dspark on`（`exp4-stream` 档） | 0.80 / 1.39 / 1.55 tok/s | 108–203 s | RAM store 33.6 GB；VRAM 专家压到 **593/15744**，CPU lane 涨到 15151 专家 / 155.1 GB；空闲内存只剩 7.7 GB |
+
+**三条硬结论**：
+
+1. **DSpark 在本机是负收益**（decode 1.4 vs 2.0 tok/s），引擎自己的拒绝理由是对的：草稿校正轮要读 3.3 倍字节，而专家躺在 0.4 GB/s 的盘上。
+2. **`DS4_STREAM` 有正收益但不夸张**：decode 从无流式的 1.37 提到 1.76–2.00 tok/s（约 +30~45%），prefill 几乎不动。
+3. **真瓶颈是存储，不是参数**：`ds4: the disk 0.40 GB/s`——G 盘是 USB 外置盘，而 155 GB 专家每次都要从它读。这是唯一 10 倍量级的改动点（换内置 NVMe / 加内存到 128 GB 让 RAM store 从 34 GB 升到 ~80 GB）。
+
+**预热必须知道**：引擎启动要读入热点专家，`RAM store: 2767 of the profile's hottest experts read in (23.5 GB) in 62.3 s`；之后前 2–3 个请求仍在爬坡（149 s → 31 s → 14 s → 12.7 s）。刚启动就测速会低估一半以上；同 prompt 二次请求走复用（如 `105 reused + 17 read`），不算真实 prefill。
+
+**四档定位（不重叠，按实测标注意义）**：普通档 = 6 专家 + `auto`（质量默认）；`dspark` 档 = 6 专家 + `--dspark on`（DSpark 专用档，本机偏慢，留作换盘/加内存后复测）；`exp4` 档 = 4 专家 + `auto`（**本机综合最快**）；`exp4-stream` 档 = 4 专家 + `--dspark on`（DSpark + 4 专家，本机实测最慢，仅作对照）。
+
+**跨机自愈**：`apply_bsai_patches()` 会自动给 DeepSeek 的 run json 补 `DS4_STREAM=1`（原件留 `.bak_stream`），并把 `exp4-stream` 档的 `--dspark` 置 `on`，老机器 `git pull` 后无需手改。注意：若 8083 由常驻 `serve/server.py` 代理启动，**改动后必须重启该代理**，否则它用内存里的旧参数重拉引擎，`DS4_STREAM` 仍是 0。
+
+**English**: both inert settings are now genuinely live and proven by engine logs — but this **supersedes the earlier "5.3x" claim in this README**, which came from short requests plus prompt-cache reuse and is not reproducible. A strict same-prompt A/B shows the parameters are live but the gain is small, and one combination is clearly negative.
+
+On the same box (RTX 5090 Laptop 24 GB, 63.5 GB RAM, weights on a 0.4 GB/s USB drive, `max_tokens` 120, temperature 0.6): `DS4_STREAM=1` with `--dspark auto` (the `exp4` tier, **the best choice here**) decodes at 1.76–2.00 tok/s and finishes a 120-token request in 106–117 s, with a 34.4 GB / 2840-slot RAM store and ~1045 experts in VRAM. Adding `--dspark on` (the `exp4-stream` tier) drops to 0.80–1.39–1.55 tok/s and 108–203 s: DSpark squeezes VRAM-resident experts down to **593 of 15744** while the CPU lane grows to 15151 experts / 155.1 GB, and free RAM falls to 7.7 GB. Three conclusions: (1) DSpark is a net loss here, exactly as the engine argues (`verify rounds read 3.3x a token's bytes` while experts sit on a 0.4 GB/s disk); (2) `DS4_STREAM` helps decode modestly (1.37 → 1.76–2.00 tok/s, ~+30–45%) and barely moves prefill; (3) the real bottleneck is storage — `ds4: the disk 0.40 GB/s` — so the only order-of-magnitude fix is an internal NVMe plus more RAM (34 GB store → ~80 GB at 128 GB RAM). Warm-up is unavoidable: `2767 of the profile's hottest experts read in (23.5 GB) in 62.3 s`, and the first 2–3 requests still climb (149 → 31 → 14 → 12.7 s); a repeat of the same prompt hits the cache (`105 reused + 17 read`) and must not be counted as real prefill. Tier meaning, per measurement: normal = 6 experts + `auto`; `dspark` = 6 experts + `--dspark on` (DSpark-only tier, slower here, kept for a re-test after a disk/RAM upgrade); `exp4` = 4 experts + `auto` (**fastest overall here**); `exp4-stream` = 4 experts + `--dspark on` (slowest here, kept as a control). `apply_bsai_patches()` self-heals run json files with `DS4_STREAM=1` and flips `exp4-stream` to `--dspark on`. Caveat: if port 8083 is served by the long-lived `serve/server.py` proxy, **restart that proxy after changing configs** — otherwise it relaunches the engine from cached arguments and `DS4_STREAM` stays 0.
+
 ### Muse-Glimmer 1.5 30B 新档接入（2026-12-24）/ Meta Muse-Glimmer 1.5 30B tier wired in — port 8089
 
 **中文**：按上游 `glimmer_family.py` 的口径，把 **Meta Muse-Glimmer 1.5 30B** 作为新一档接入管理器、工作台与全家桶插件，档位键 `glimmer`，家族 `glimmer`，架构 `muse-glimmer`，引擎 `strata-glimmer` **0.1.93**（Windows x64 / CUDA13，架构 sm_75/80/86/89/90/120/compute_120，最低驱动 580.65），OpenAI 兼容 API 在 `http://127.0.0.1:8089/v1`。端口避让：8085 已归 Nemotron，故 glimmer 分配 **8089**。

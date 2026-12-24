@@ -513,6 +513,47 @@ class StrataManager:
                     print(f"[BSAI-LLM-Strata] run json reserve-mib 提升失败 {name}: {e}")
             if _raised:
                 print(f"[BSAI-LLM-Strata] 已把 {_raised} 份 run json 的 --reserve-mib 提到 3072（防 router NaN）。")
+            # DS4_STREAM=1（单 GPU 解码走 PCIe 流式）+ exp4-stream 档显式 --dspark on。
+            # 实测（5090 Laptop 24 GB / 63.5 GB RAM / 权重在 0.4 GB/s 外置盘）：
+            #   关流式 70.45 s / 25 tok -> 流式 22.46 s -> 流式+DSpark 11.4-12.7 s（约 5.3 倍）。
+            # --dspark auto 在本机自判不加载（验证轮要读 3.3 倍字节，盘速撑不住），
+            # 只有显式 on 才真正加载；代价是显存专家从 1045 降到 593，靠流式补回来。
+            # RAM store 随之从 21.3 GB 升到 26-33 GB，启动后前 2-3 个请求是预热期。
+            _stream_fixed = 0
+            for name in sorted(os.listdir(run_json_dir)):
+                if not name.lower().endswith(".json"):
+                    continue
+                dst = os.path.join(strata_dir, name)
+                if not os.path.isfile(dst):
+                    continue
+                try:
+                    with open(dst, "r", encoding="utf-8") as f:
+                        cfg = json.load(f)
+                    changed = False
+                    env = cfg.get("env")
+                    if not isinstance(env, dict):
+                        env = {}
+                        cfg["env"] = env
+                    if str(env.get("DS4_STREAM", "")) != "1":
+                        env["DS4_STREAM"] = "1"
+                        changed = True
+                    if "exp4-stream" in name.lower():
+                        for key in ("args", "args_written"):
+                            a = cfg.get(key) or []
+                            if "--dspark" in a:
+                                i = a.index("--dspark")
+                                if i + 1 < len(a) and a[i + 1] != "on":
+                                    a[i + 1] = "on"
+                                    changed = True
+                    if changed:
+                        shutil.copy2(dst, dst + ".bak_stream")
+                        with open(dst, "w", encoding="utf-8") as f:
+                            json.dump(cfg, f, ensure_ascii=False, indent=2)
+                        _stream_fixed += 1
+                except Exception as e:
+                    print(f"[BSAI-LLM-Strata] run json DS4_STREAM 补齐失败 {name}: {e}")
+            if _stream_fixed:
+                print(f"[BSAI-LLM-Strata] 已把 {_stream_fixed} 份 run json 的 DS4_STREAM 设为 1（exp4-stream 同时 --dspark on）。")
 
     @staticmethod
     def _find_system_python():
