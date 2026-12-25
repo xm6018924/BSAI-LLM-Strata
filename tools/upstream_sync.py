@@ -463,11 +463,18 @@ def bind_main_engine(engine_dir: Path) -> list[str]:
     rel = os.path.relpath(exe, manager_dir)
     changed = []
     for cfg_path in sorted(manager_dir.glob("strata-*.json")):
-        if "deepseek" in cfg_path.name.lower() or ".bak" in cfg_path.name:
+        low = cfg_path.name.lower()
+        if "deepseek" in low or ".bak" in low:
+            continue
+        # 形状档（glimmer / nemochonk 这类自带独立 exe 的）不归主引擎管，
+        # 它们的 exe 由 bsai_env_bootstrap 绑成 component:<id>，这里绝不能覆盖。
+        if low.startswith(("strata-glimmer", "strata-nemochonk")):
             continue
         try:
             cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
         except Exception:                 # noqa: BLE001
+            continue
+        if str(cfg.get("exe") or "").startswith("component:"):
             continue
         if str(cfg.get("exe") or "") == rel:
             continue

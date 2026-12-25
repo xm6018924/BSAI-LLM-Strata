@@ -652,6 +652,19 @@ def repair_config(path: Path, env: dict, sync, allow_download: bool) -> list[str
         p = Path(val.replace("/", os.sep))
         return p if p.is_absolute() else (base / p)
 
+    # 0) 有独立 exe 的形状档（glimmer / nemochonk）：必须绑回自己的组件，不能被主引擎顶掉。
+    #    upstream_sync 的“主档引擎绑定”会把所有 non-deepseek 配置统一指到主引擎，形状档要在这里纠正回来。
+    own_exe = SHAPE_EXE.get(shape, "strata.exe")
+    if own_exe != "strata.exe" and shape in SHAPE_IDS:
+        want = f"component:{SHAPE_IDS[shape]}"
+        cur0 = str(cfg.get("exe") or "")
+        if own_engines := [e for e in _installed(shape, sync) if _engine_fits(e, env)[0]]:
+            if not cur0.startswith("component:"):
+                rp0 = _resolve(cur0)
+                if rp0 is None or not rp0.is_file() or shape not in str(rp0).replace("\\", "/").lower():
+                    cfg["exe"] = want
+                    notes.append(f"exe → {want}（{shape} 档要用自己的引擎，主引擎不算）")
+
     cur_exe = str(cfg.get("exe") or "")
     if cur_exe.startswith("component:"):
         comp_id = cur_exe.split(":", 1)[1].strip()
@@ -725,6 +738,30 @@ def repair_config(path: Path, env: dict, sync, allow_download: bool) -> list[str
             cfg["gpu"] = 0
             notes.append(f"gpu {gpu} → 0（本机只有 {len(env['gpus'])} 张卡）")
         if args_dirty:
+            cfg["args"] = _join_like(orig_args, argv)
+
+    # 4.5) --model / --mmproj 指向的是别的机器的绝对路径（换机后权重在本机但路径没改）：
+    #      按同名权重落到本机 models\LLM\<家族>\ 并改成相对插件根的路径。
+    if argv:
+        models_root = ROOT.parent.parent / "models" / "LLM"
+        fixed = False
+        for i, a in enumerate(argv[:-1]):
+            if a not in ("--model", "--mmproj"):
+                continue
+            val = str(argv[i + 1])
+            if not (os.path.isabs(val) and not Path(val).is_file()):
+                continue
+            name = Path(val).name
+            if not models_root.is_dir():
+                continue
+            hit = next(iter(sorted(models_root.glob(f"*/{name}"))), None)
+            if hit is not None:
+                argv[i + 1] = _rel(base, hit)
+                notes.append(f"{a} {name} → 本机 models/LLM/{hit.parent.name}")
+                fixed = True
+            else:
+                notes.append(f"{a} {name} 本机 models/LLM 下没有同名权重")
+        if fixed:
             cfg["args"] = _join_like(orig_args, argv)
 
     # 5) 端口：只在本机被“非同族进程”占用时顺延，避免和自家的 8086 打架
