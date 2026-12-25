@@ -14,6 +14,7 @@ import http.client
 import json
 import mimetypes
 import os
+import re
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -143,8 +144,36 @@ def main():
     global WEB_DIR
     if not WEB_DIR:
         here = os.path.dirname(os.path.abspath(__file__))
-        WEB_DIR = os.path.join(here, "..", "..", "Strata", "serve", "web")
-        WEB_DIR = os.path.normpath(WEB_DIR)
+        candidates = []
+        # 最新 control bundle 的完整 BSAI 皮肤（Strata-0.1.9x/serve/web），优先于源码 stock
+        try:
+            bundles = [n for n in os.listdir(here)
+                       if n.startswith("Strata-") and os.path.isdir(os.path.join(here, n))]
+            bundles.sort(key=lambda n: [int(x) for x in re.findall(r"\d+", n)], reverse=True)
+            for b in bundles:
+                candidates.append(os.path.join(here, b, "serve", "web"))
+        except OSError:
+            pass
+        candidates.append(os.path.join(here, "Strata", "serve", "web"))
+        candidates.append(os.path.join(here, "Strata", "terminal", "serve", "web"))
+
+        required = ("index.html", "app.js", "app.css", "components.css", "tokens.css")
+
+        def _complete(d):
+            return os.path.isdir(d) and all(
+                os.path.isfile(os.path.join(d, f)) for f in required)
+
+        WEB_DIR = ""
+        for d in candidates:
+            d = os.path.normpath(d)
+            if _complete(d):
+                WEB_DIR = d
+                break
+        if not WEB_DIR:
+            for d in candidates:
+                if os.path.isdir(d):
+                    WEB_DIR = os.path.normpath(d)
+                    break
     srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     srv.daemon_threads = True
     print(f"[basalt-ui] serving BSAI workbench on http://127.0.0.1:{PORT} "

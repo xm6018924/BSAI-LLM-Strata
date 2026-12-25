@@ -68,9 +68,11 @@ def scan(root: str) -> list[tuple[str, int, str]]:
                     continue
                 if any(p.search(line) for p in ALLOW):
                     continue
-                for m in PATTERN.finditer(line):
+                # 剥离行尾 # 注释：注释里的盘符举例（如 "# Windows: C:\ ..."）不算机器绑定
+                code_part = line.split("#", 1)[0]
+                for m in PATTERN.finditer(code_part):
                     frag = m.group()
-                    if "…" in frag or frag.count("\\") < 2:
+                    if "…" in frag or frag.count("\\") < 1:
                         continue
                     if any(frag.startswith(a) for a in ALLOW_FRAGMENT):
                         continue

@@ -136,11 +136,7 @@ _PINNED_ARTIFACT_SHA256 = {
 # Priority 0: the bundled copy shipped with this plugin (one-stop install).
 _PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 _STRATA_SEARCH_PATHS = [
-    os.path.join(_PLUGIN_DIR, "Strata"),  # bundled runtime
-    r"C:\Strata",
-    r"D:\Strata",
-    r"E:\Strata",
-    r"F:\Strata",
+    os.path.join(_PLUGIN_DIR, "Strata"),  # bundled runtime（随插件走，相对路径）
     # 整合包根下的 Strata（相对定位，随目录整体搬迁仍有效）
     os.path.join(_PLUGIN_DIR, "..", "..", "..", "..", "Strata"),
     os.path.join(_PLUGIN_DIR, "..", "..", "..", "..", "BSAI", "Strata"),
@@ -963,6 +959,44 @@ if errorlevel 1 pause
 
     _PIN_MARKER_NAME = ".bsai-pin"
 
+    @staticmethod
+    def _engine_entrypoint_present(base, entrypoint="strata.exe"):
+        """Return True if `base` holds a readable component manifest + its entrypoint,
+        or a plain entrypoint executable (the legacy layout)."""
+        if not base or not os.path.isdir(base):
+            return False
+        comp = os.path.join(base, "engine-component.json")
+        if os.path.isfile(comp):
+            try:
+                with open(comp, "r", encoding="utf-8") as f:
+                    meta = json.load(f)
+                entry = str(meta.get("entrypoint") or entrypoint)
+                return os.path.isfile(os.path.join(base, entry))
+            except Exception:
+                return False
+        return os.path.isfile(os.path.join(base, entrypoint))
+
+    @classmethod
+    def _fallback_engine_dirs(cls, install):
+        """Candidate engine directories, matching the runtime self-heal layout.
+
+        Runtime never copies engines into `Strata/engine`; the main engine lives in
+        `engines/engine/<ver>-.../` and shape engines in
+        `engines/shapes/<shape>/engine/<ver>-.../`, both resolved by relative path.
+        """
+        plugin = _PLUGIN_DIR
+        yield os.path.join(install, "engine")  # legacy bundled layout
+        main_eng = os.path.join(plugin, "engines", "engine")
+        if os.path.isdir(main_eng):
+            for root, _dirs, files in os.walk(main_eng):
+                if "strata.exe" in files or "engine-component.json" in files:
+                    yield root
+        shapes = os.path.join(plugin, "engines", "shapes")
+        if os.path.isdir(shapes):
+            for root, _dirs, files in os.walk(shapes):
+                if "strata.exe" in files or "engine-component.json" in files:
+                    yield root
+
     @classmethod
     def _verify_engine_artifacts_present(cls, install):
         """Fallback integrity gate for offline / unpinned installs.
@@ -972,7 +1006,12 @@ if errorlevel 1 pause
         the working local copy, require the runtime that StrataManager actually spawns
         to be present: a start script plus a valid engine component manifest pointing
         at an existing entrypoint. Missing one of these fails closed; present them and
-        the copy is treated as usable."""
+        the copy is treated as usable.
+
+        The engine lookup matches the runtime self-heal layout: in addition to the
+        legacy bundled `engine/` next to the install, engines already staged under
+        `engines/engine/` and `engines/shapes/<shape>/engine/` are accepted as the
+        offline fallback, so a copied install does not need its own engine copy."""
         if not install or not os.path.isdir(install):
             return False, "install folder missing"
         has_script = any(
@@ -981,19 +1020,10 @@ if errorlevel 1 pause
         )
         if not has_script:
             return False, "no START-HERE.bat / setup.py in install"
-        comp = os.path.join(install, "engine", "engine-component.json")
-        if os.path.isfile(comp):
-            try:
-                with open(comp, "r", encoding="utf-8") as f:
-                    meta = json.load(f)
-                entry = str(meta.get("entrypoint") or "strata.exe")
-                if not os.path.isfile(os.path.join(install, "engine", entry)):
-                    return False, f"engine entrypoint {entry} missing"
-            except Exception as e:
-                return False, f"cannot read engine-component.json: {e}"
-        elif not os.path.isfile(os.path.join(install, "engine", "strata.exe")):
-            return False, "engine/strata.exe missing"
-        return True, "local engine artifacts present (offline fallback)"
+        for eng_dir in cls._fallback_engine_dirs(install):
+            if cls._engine_entrypoint_present(eng_dir):
+                return True, f"local engine artifacts present (offline fallback: {os.path.basename(eng_dir)})"
+        return False, "engine/strata.exe missing (not in Strata/engine, engines/engine or shapes)"
 
     @classmethod
     def _verify_install_pin(cls, install):
@@ -2821,11 +2851,21 @@ QWEN4_VISION_STATE = {"images": False, "model": ""}
 
 
 def build_llama_web_dir(force=False):
-    """从 serve/web 生成 llama-server 专用静态目录（资源前缀去掉 'web/'）。"""
-    src, dst = QWEN4_WEB_DIR, QWEN4_LLAMA_WEB_DIR
+    """从完整 BSAI 皮肤目录生成 llama-server 专用静态目录（资源前缀去掉 'web/'）。"""
+    src = _resolve_bsai_web_dir() or QWEN4_WEB_DIR
+    dst = QWEN4_LLAMA_WEB_DIR
     if not os.path.isdir(src):
         return None
-    need = force or not os.path.isdir(dst)
+    # 记录派生目录来自哪份皮肤；源目录切换（残缺常驻目录 → 完整 bundle）时清空重建，
+    # 否则旧残缺文件/旧前缀会残留，页面依旧裸奔。
+    mark = os.path.join(dst, ".web_src")
+    src_key = os.path.abspath(src)
+    try:
+        same_src = os.path.isfile(mark) and \
+            open(mark, encoding="utf-8").read().strip() == src_key
+    except OSError:
+        same_src = False
+    need = force or not os.path.isdir(dst) or not same_src
     if not need:
         for root, _dirs, files in os.walk(src):
             for fn in files:
@@ -2838,6 +2878,8 @@ def build_llama_web_dir(force=False):
                 break
     if need:
         import shutil
+        if os.path.isdir(dst) and not same_src:
+            shutil.rmtree(dst)
         os.makedirs(dst, exist_ok=True)
         for name in os.listdir(src):
             s, d = os.path.join(src, name), os.path.join(dst, name)
@@ -2864,6 +2906,11 @@ def build_llama_web_dir(force=False):
                         fh.write(new)
                 except OSError as e:
                     print(f"[strata] rewrite {name} failed: {e}")
+        try:
+            with open(mark, "w", encoding="utf-8") as fh:
+                fh.write(src_key)
+        except OSError:
+            pass
         print(f"[strata] llama web dir ready: {dst}")
     try:
         import json as _json
@@ -4464,6 +4511,60 @@ def _glimmer_control_dir():
     if not cands:
         return None
     return max(cands, key=lambda d: (1 if _is_bundle(d) else 0, _vkey(d)))
+
+
+# 判定一份前端皮肤是否完整：除 index.html/app.js 外，三份 CSS 必须都在，
+# 否则浏览器拿到的就是只有 HTML+JS、没有样式的裸页面（卡片灰框、布局错位）。
+_WEB_REQUIRED = ("index.html", "app.js", "app.css", "components.css", "tokens.css")
+
+
+def _resolve_bsai_web_dir():
+    """解析完整 BSAI 工作台皮肤目录（关键 CSS/JS 齐全）。
+
+    对齐 pin 后 `Strata/serve/web` 可能只剩残缺残留（缺全部 CSS）；完整 BSAI
+    皮肤在最新 control bundle 的 serve/web，pin 源码 terminal/serve/web 是上游
+    stock 兜底。bundle 排在 Strata/serve/web 之前，避免先命中残缺的常驻目录。
+    全部相对 _PLUGIN_DIR 解析，不写盘符/版本目录。
+    """
+    cands = []
+    env_web = os.environ.get("BSAI_BSAI_WEB", "") or os.environ.get("BSAI_BASALT_WEB", "")
+    if env_web:
+        cands.append(env_web)
+    # 所有 Strata-<ver> control bundle，按版本号倒序：升级出新版本自动排前，
+    # 不写死具体版本号，也不依赖单一选目录函数；全部相对 _PLUGIN_DIR 解析。
+    def _bundle_vkey(p):
+        m = re.search(r"(\d+)\.(\d+)\.(\d+)", os.path.basename(p.rstrip("\\/")))
+        return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
+    bundle_dirs = []
+    try:
+        for name in os.listdir(_PLUGIN_DIR):
+            d = os.path.join(_PLUGIN_DIR, name)
+            if os.path.isdir(d) and re.match(r"^Strata-\d+\.\d+\.\d+", name):
+                bundle_dirs.append(d)
+    except OSError:
+        pass
+    bundle_dirs.sort(key=_bundle_vkey, reverse=True)
+    for b in bundle_dirs:
+        cands.append(os.path.join(b, "serve", "web"))
+    cands.append(os.path.join(_PLUGIN_DIR, "Strata", "serve", "web"))
+    cands.append(os.path.join(_PLUGIN_DIR, "Strata", "terminal", "serve", "web"))
+
+    def _complete(d):
+        return os.path.isdir(d) and all(
+            os.path.isfile(os.path.join(d, f)) for f in _WEB_REQUIRED)
+
+    for d in cands:
+        if _complete(d):
+            return d
+    for d in cands:
+        if os.path.isdir(d):
+            return d
+    return cands[0] if cands else ""
+
+
+def _resolve_basalt_web_dir():
+    """8087 BSAI 工作台静态根（委托通用皮肤解析）。"""
+    return _resolve_bsai_web_dir()
 
 
 def _local_strata_dir():
@@ -6118,7 +6219,7 @@ class BasaltManager:
         env = os.environ.copy()
         env["BSAI_BASALT_ENGINE_PORT"] = str(BASALT_ENGINE_PORT)
         env["BSAI_BASALT_UI_PORT"] = str(BASALT_PORT)
-        env["BSAI_BASALT_WEB"] = os.path.join(_PLUGIN_DIR, "Strata", "serve", "web")
+        env["BSAI_BASALT_WEB"] = _resolve_basalt_web_dir()
         logf = os.path.join(_PLUGIN_DIR, "basalt-ui.log")
         try:
             with open(logf, "a", encoding="utf-8") as lf:
