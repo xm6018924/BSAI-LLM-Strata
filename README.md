@@ -8,6 +8,48 @@
 
 ## Latest release / 最新版本
 
+### Strata 0.2.42 全组件升级（2026-12-25）/ control 0.1.94 + 主引擎 0.1.94 + q4_lite 0.1.94 + glimmer 0.1.94
+
+**中文**：上游 v0.2.42（2026-12-24 20:43 UTC 发布）把 control、主引擎、q4_lite 全部刷到 **0.1.94**，并且**第一次在 feed 里给出独立的 `glimmer` 形状引擎**（`strata-glimmer.exe`）。本机四条线一次装齐，8080 主档 / 8086 q4s / 8083 DeepSeek 三个工作台统一跑 control `Strata-0.1.94`；DeepSeek 专用引擎 `strata-dsv41` 上游未动，仍是 **0.1.59**。
+
+| 组件 | 升级前 | 升级后 | 包 |
+|---|---|---|---|
+| control | 0.1.93 | **0.1.94** | `strata-control-0.1.94-windows-x86_64.zip` 65,528,637 B / sha256 `2563b53e…` |
+| 主引擎（8080） | 0.1.93 | **0.1.94** | `strata-engine-0.1.94-windows-x86_64-cuda-cuda13.tar.gz` 548,324,308 B / sha256 `652e732c…` |
+| q4_lite（8086） | 0.1.93 | **0.1.94** | `strata-q4-lite-0.1.94-windows-x86_64-cuda-cuda13.tar.gz` 562,298,760 B / sha256 `1ddfdc56…` |
+| glimmer（8089，首次装） | —（只有 0.1.93） | **0.1.94** | `strata-glimmer-0.1.94-windows-x86_64-cuda-cuda13.tar.gz` 581,056,851 B / sha256 `7bb2a564…` |
+| dsv41（8083） | 0.1.59 | 0.1.59（未动） | 上游未更新 |
+
+四个包同 build `20026432573c+cuda13.0`，archs 75/86/89/120，`kqp_fix=1`，vision gpu-cuda13，min driver 580.65；glimmer 的 component archs 覆盖 sm_75/80/86/89/90/120/compute_120，`strata-glimmer.exe` 179.7 MB + cuBLAS 505 MB。
+
+**本版对 NVIDIA + Qwen4-35B-A3B 依旧没有专属 tok/s 数字**：头条提速在 NemoChonk-Nano-95B-A7B 官方五档 GGUF 与 Muse-Glimmer / DeepSeek 上；唯一的 Qwen4 数字在 **Intel Arc Pro B70**（Q4_K_S + DFlash-2 4K TG 199.6→244.9 tok/s = +22.7%，PP +27.7%），随「All 4 Intel Arc Engines Accelerated」只落 sycl 包，cuda13 包吃不到。Qwen4 侧本版实质是安全与稳定性：量化删除不再误伤其它量化权重、serving 中拒删、Qwen4 Loop + DFlash-2 草稿守卫、`--vram-reserve-mib` 正式进 `--help`、`--vision gpu|cpu` 转发修复。
+
+**顺带修掉一个真 bug（Glimmer / DeepSeek 节点起不来）**：`GlimmerManager.ensure_running()` 与 `DeepSeekManager.ensure_running()` 原先硬走 `StrataManager.find_install()`，而 `Strata/` 源码 checkout 停在 `011c9e6`、pin 是 `a34979f`（v0.2.20），`Strata/engine` 又在本机清理时删掉了 → pin 兜底也过不了，于是 8089/8083 从节点自动启动必然报 `No Strata engine install found`。现在新增 `_local_strata_dir()`：插件内 `Strata/` 只带 `setup.py`/`START-HERE.bat` 即算可用 install 目录（引擎 exe 本来就走 `engines/` 的 component），Glimmer 与 DeepSeek 的 1214 四条 JSON 通道改用它兜底；老的 `setup.py` 自编译通道仍严格校验 pin。**注意：这条是 Python 代码改动，必须重启 ComfyUI 才生效。**
+
+**验收**：四包大小 / SHA256 与 feed 一致；`tools/upstream_sync.py verify` 全绿（21 项，`verify_ok=True`：三角色 control、引擎与 q4_lite 对齐、sm_120 覆盖、驱动 621.24 ≥ 580.65、主档 exe 可解析、管理器与补丁一致）；新 control `node --check serve/web/app.js`、`py_compile serve/server.py + webfiles.py` 均 exit 0；主引擎 16 个参数全在（`--resident-budget-gib` 仍是隐藏参数，历史可用），glimmer 7 个参数全在；`_glimmer_control_dir()` 解析到 `Strata-0.1.94`、`component:strata-glimmer` 按 `newest_installed_version` 自动命中 0.1.94、`_env_guard("glimmer"/"q4_lite")` 均返回「0.1.94 已就绪」。落盘改绑：主档 4 份 config 由 `apply` 自动绑 0.1.94，`strata-q4-run-8086.json` 手动改 `exe`/`lib_dirs`/`vision.exe`（备份 `.bak_20261225`），8083 四份 deepseek config 仍 `engine-dsv41\0.1.59`。**全程没有启动或重启任何服务。**
+
+**其他机器怎么同步**：`git pull` 只拿代码 / run-json 模板 / 补丁，control、引擎、run config 都在 `.gitignore` 里 —— **必须**再跑 `python tools/upstream_sync.py apply --targets control engine shapes --shapes q4_lite glimmer`（要 DeepSeek 引擎另加 `--dsv41`）。`--shapes` 默认只补 `q4_lite`，**glimmer 档必须显式带上**，否则 8089 还会指向旧引擎。
+
+**English**: upstream v0.2.42 (published 2026-12-24 20:43 UTC) moves **control, the main engine and q4_lite to 0.1.94**, and for the first time ships a **standalone `glimmer` shape engine** (`strata-glimmer.exe`) in the feed. All four lines were installed here in one pass; the 8080 main / 8086 q4s / 8083 DeepSeek workbenches all run control `Strata-0.1.94`; the DeepSeek-only `strata-dsv41` stays at **0.1.59** (upstream did not bump it).
+
+| Component | Before | After | Package |
+|---|---|---|---|
+| control | 0.1.93 | **0.1.94** | `strata-control-0.1.94-windows-x86_64.zip` 65,528,637 B / sha256 `2563b53e…` |
+| main engine (8080) | 0.1.93 | **0.1.94** | `strata-engine-0.1.94-windows-x86_64-cuda-cuda13.tar.gz` 548,324,308 B / sha256 `652e732c…` |
+| q4_lite (8086) | 0.1.93 | **0.1.94** | `strata-q4-lite-0.1.94-windows-x86_64-cuda-cuda13.tar.gz` 562,298,760 B / sha256 `1ddfdc56…` |
+| glimmer (8089, first install) | — (only 0.1.93) | **0.1.94** | `strata-glimmer-0.1.94-windows-x86_64-cuda-cuda13.tar.gz` 581,056,851 B / sha256 `7bb2a564…` |
+| dsv41 (8083) | 0.1.59 | 0.1.59 (unchanged) | not bumped upstream |
+
+All four share build `20026432573c+cuda13.0`, archs 75/86/89/120, `kqp_fix=1`, vision gpu-cuda13, min driver 580.65; the glimmer component covers sm_75/80/86/89/90/120/compute_120 (`strata-glimmer.exe` 179.7 MB plus 505 MB of cuBLAS).
+
+**Still no Qwen4-specific tok/s number on NVIDIA**: the headline gains belong to the NemoChonk-Nano-95B-A7B quants and to Muse-Glimmer / DeepSeek. The only Qwen4 figures are on **Intel Arc Pro B70** (Q4_K_S + DFlash-2, 4K TG 199.6 → 244.9 tok/s = +22.7%, PP +27.7%) and they ship with the sycl engine package, which the cuda13 package does not include. On Qwen4 this release is safety/stability: deleting one quant no longer breaks sibling weight files, deletion is refused while serving, a Qwen4-Loop + DFlash-2 draft guard, `--vram-reserve-mib` promoted into `--help`, and a `--vision gpu|cpu` forwarding fix.
+
+**Plus one real bug fixed (Glimmer / DeepSeek tiers refused to start from a node)**: `GlimmerManager.ensure_running()` and `DeepSeekManager.ensure_running()` went strictly through `StrataManager.find_install()`, but the `Strata/` source checkout sits at `011c9e6` while the pin is `a34979f` (v0.2.20) and `Strata/engine` was removed during an earlier cleanup — so even the offline fallback failed and the 8089/8083 auto-start always died with `No Strata engine install found`. A new `_local_strata_dir()` treats the in-plugin `Strata/` as a usable install dir whenever it carries `setup.py` / `START-HERE.bat` (the engine exe is resolved from `engines/` components anyway); Glimmer and the four DeepSeek 1214 JSON tiers now fall back to it, while the legacy `setup.py` build path still enforces the pin. **This is Python code — restart ComfyUI for it to take effect.**
+
+**Verified**: package sizes / SHA256 match the feed; `tools/upstream_sync.py verify` passes all **21** checks (`verify_ok=True`: role controls, engine + q4_lite alignment, sm_120 coverage, driver 621.24 ≥ 580.65, main exe resolution, manager/patch consistency); the new control passes `node --check serve/web/app.js` and `py_compile serve/server.py + webfiles.py`; all 16 main-engine flags are present (`--resident-budget-gib` remains hidden, as before) and all 7 glimmer flags are present; `_glimmer_control_dir()` resolves `Strata-0.1.94`, `component:strata-glimmer` auto-selects 0.1.94 via `newest_installed_version`, and `_env_guard("glimmer"/"q4_lite")` reports `0.1.94 ready`. On disk: `apply` rebound the four main configs, `strata-q4-run-8086.json` had `exe` / `lib_dirs` / `vision.exe` updated (backup `.bak_20261225`), and the four DeepSeek configs still point at `engine-dsv41\0.1.59`. **No service was started or restarted.**
+
+**On another PC**: `git pull` brings only code, run-json templates and patches — control dirs, engines and run configs are git-ignored, so you **must** run `python tools/upstream_sync.py apply --targets control engine shapes --shapes q4_lite glimmer` (add `--dsv41` for the DeepSeek engine). `--shapes` defaults to `q4_lite` alone; **the glimmer tier only upgrades when you list it explicitly**, otherwise 8089 keeps pointing at the old engine.
+
 ### 换机全自动引导：任何电脑 / 显卡 / 环境，放好文件就自动跑（2026-12-24）/ Zero-touch bootstrap on any PC, any GPU
 
 **中文** —— 新增插件内置的 `bsai_env_bootstrap.py`，ComfyUI 启动 8 秒后自动在后台跑一次（也可手动 `python bsai_env_bootstrap.py apply`），把“跟本机硬件绑定、又不能进仓库”的东西全部按本机实际情况生成，不再需要人执行 `apply`：
@@ -112,7 +154,7 @@ On the same box (RTX 5090 Laptop 24 GB, 63.5 GB RAM, weights on a 0.4 GB/s USB d
 
 ### Muse-Glimmer 1.5 30B 新档接入（2026-12-24）/ Meta Muse-Glimmer 1.5 30B tier wired in — port 8089
 
-**中文**：按上游 `glimmer_family.py` 的口径，把 **Meta Muse-Glimmer 1.5 30B** 作为新一档接入管理器、工作台与全家桶插件，档位键 `glimmer`，家族 `glimmer`，架构 `muse-glimmer`，引擎 `strata-glimmer` **0.1.93**（Windows x64 / CUDA13，架构 sm_75/80/86/89/90/120/compute_120，最低驱动 580.65），OpenAI 兼容 API 在 `http://127.0.0.1:8089/v1`。端口避让：8085 已归 Nemotron，故 glimmer 分配 **8089**。
+**中文**：按上游 `glimmer_family.py` 的口径，把 **Meta Muse-Glimmer 1.5 30B** 作为新一档接入管理器、工作台与全家桶插件，档位键 `glimmer`，家族 `glimmer`，架构 `muse-glimmer`，引擎 `strata-glimmer` **0.1.94**（Windows x64 / CUDA13，架构 sm_75/80/86/89/90/120/compute_120，最低驱动 580.65），OpenAI 兼容 API 在 `http://127.0.0.1:8089/v1`。端口避让：8085 已归 Nemotron，故 glimmer 分配 **8089**。
 
 **权重**（`ComfyUI/models/LLM/glimmer/`，Apache-2.0；主模型 GGUF + mmproj 视觉侧车 + DFlash-2 投机解码草稿侧车三件套）：
 
@@ -128,7 +170,7 @@ On the same box (RTX 5090 Laptop 24 GB, 63.5 GB RAM, weights on a 0.4 GB/s USB d
 
 **验收（本机静态核验 + 配置生成离线通过，未起服务）**：三文件大小 / SHA256 与上游钉值一致；`strata-glimmer.exe --version` 退出码 0，输出 `strata-glimmer 0.1.93 (muse-glimmer)`；管理器 `glimmer_model()` 返回 `ready=true`、`has_mmproj=true`、`has_dflash=true`；控制侧 `shape_engine.find("glimmer")` 正确解析到已安装引擎目录；三个 GGUF 头部 magic 均为 `GGUF`。补测：缺失配置时由 bundle `setup.py` 自动生成 `strata-glimmer-gsq-rco-iq3_s.json` 成功，tokenizer 四件套落盘 G 盘，`component:strata-glimmer` 离线解析到本机引擎 exe。**8089 引擎尚未实际启动跑片，运行时验收待补。**
 
-**来源**：引擎包来自 GitHub release `Niko1221/Strata` v0.2.41 的 `strata-glimmer-0.1.93-windows-x86_64-cuda-cuda13.tar.gz`；权重来自 hf-mirror 镜像 `ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF`（pinned revision `50d3ef7c9a9df569ab7ada95cb9bd816bb9279e1`）。
+**来源**：引擎包来自 GitHub release `Niko1221/Strata` v0.2.42 的 `strata-glimmer-0.1.94-windows-x86_64-cuda-cuda13.tar.gz`；权重来自 hf-mirror 镜像 `ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF`（pinned revision `50d3ef7c9a9df569ab7ada95cb9bd816bb9279e1`）。
 
 **换机同步（其他电脑）**：`git pull` 只拿到代码、run-json 模板与补丁；control 包、`engines/`（含 `strata-glimmer.exe`）、权重目录都在 `.gitignore` 里，不会跟着拉。落地引擎：`python tools/upstream_sync.py apply --targets control engine shapes --shapes q4_lite glimmer`——`--shapes` 默认只补 q4_lite，**不显式写 `glimmer` 会跳过 Glimmer 形状引擎**。三份 GGUF 权重（见上表与 E 章）不由仓库或 `apply` 提供，需单独从 hf-mirror 下载到 `ComfyUI/models/LLM/glimmer/`（钉死 revision `50d3ef7c9a9df569ab7ada95cb9bd816bb9279e1`）。首切 8089 时管理器调 bundle `setup.py` 自动生成配置并导出 tokenizer 四件套；引擎或权重缺失时只报 not ready，不会后台自动下载。全家桶：`BSAI-MiniMAX-H3-Prompt` 的目录登记在独立仓库，需单独拉；`BSAI-ComfyUI-Magi-2` 的 `Muse-Glimmer (8089)` 预设落在被根 `.gitignore` 忽略的目录，无跟踪改动可推，新机需手动补。
 
@@ -436,7 +478,7 @@ Both engines share build `887a6b2f5343+cuda13.0`, CUDA 13.0, archs 75/86/89/120,
 
 **What's new / 更新内容**
 
-- **Dedicated engine / 独立引擎**：`strata-dsv41` **0.1.59**（Windows x64 + CUDA 13），与 Qwen 使用的主引擎 0.1.93 并列存放于 `Strata/engine-dsv41/`。
+- **Dedicated engine / 独立引擎**：`strata-dsv41` **0.1.59**（Windows x64 + CUDA 13），与 Qwen 使用的主引擎 0.1.94 并列存放于 `Strata/engine-dsv41/`。
 - **Vision on / 视觉通道默认开启**：生成的配置写入 `--vision on` 并加载 `mmproj-BF16.gguf`，图片理解能力与 Qwen 一致。
 - **One-click launcher / 一键启动**：`BSAI_DeepSeek服务.bat`。若模型管理器（8081）已在运行，脚本只调用 `/api/switch` 切模型，不再开第二个管理器实例。
 - **Web UI model switch / 网页一键切换**：工作台底部下拉菜单可在 Qwen（Q2_0 / IQ2_XS / IQ3_XXS / IQ3_S）与 DeepSeek 之间切换。
@@ -514,7 +556,7 @@ ComfyUI/models/LLM/DeepSeek/
 4. Delete the old `Strata/strata-deepseek-*.json` so it is rebuilt on the next launch — old configs can still carry `--vision no` or paths from a previous drive.
 5. Restart ComfyUI, then double-click `BSAI_DeepSeek服务.bat`. Nothing else to configure: model paths, engine path and port are detected and written automatically.
 
-Qwen-only users are unaffected: the DeepSeek files are optional, and port 8080 / the main engine 0.1.93 keep working as before.
+Qwen-only users are unaffected: the DeepSeek files are optional, and port 8080 / the main engine 0.1.94 keep working as before.
 
 **中文**
 
@@ -524,7 +566,7 @@ Qwen-only users are unaffected: the DeepSeek files are optional, and port 8080 /
 4. 删除旧的 `Strata/strata-deepseek-*.json`，让下次启动重新生成——旧配置可能还残留 `--vision no` 或上一个盘符的路径。
 5. 重启 ComfyUI，再双击 `BSAI_DeepSeek服务.bat`。模型路径、引擎路径、端口都会自动探测并写入，无需手动改配置。
 
-只用 Qwen 的用户不受影响：DeepSeek 相关文件是可选的，8080 端口与主引擎 0.1.93 照旧工作。
+只用 Qwen 的用户不受影响：DeepSeek 相关文件是可选的，8080 端口与主引擎 0.1.94 照旧工作。
 
 ---
 
@@ -541,7 +583,7 @@ Qwen-only users are unaffected: the DeepSeek files are optional, and port 8080 /
 - **One-click install**: Download the full model package from the network drive, extract it, install the plugin — everything else is automatic.
 - **Engine auto-copy**: The plugin automatically detects the Strata engine binary in your model directory and copies it to the right place.
 - **OpenAI-compatible endpoint** at `http://127.0.0.1:8080/v1` — any ComfyUI node that speaks OpenAI API can point here directly.
-- **Two local model families / 两套本地模型**: Qwen3.8-Flash-Next on `8080` (control 0.1.93 + engine 0.1.93) and DeepSeek-V4.1-Flash on `8083` (`strata-dsv41` 0.1.59). Switch between them from the manager UI; only one of the two large models stays in VRAM at a time.
+- **Two local model families / 两套本地模型**: Qwen3.8-Flash-Next on `8080` (control 0.1.94 + engine 0.1.94, plus glimmer 0.1.94 on `8089`) and DeepSeek-V4.1-Flash on `8083` (`strata-dsv41` 0.1.59). Switch between them from the manager UI; only one of the two large models stays in VRAM at a time.
 - **Auto-start on demand** — any BSAI node that selects Strata as its backend will probe health first; if Strata isn't running, it automatically launches `run-<quant>.bat` and waits (up to 4 minutes) for the 125B model to load before sending the first request.
 - **Auto-generated config paths** — no more hardcoded `G:\...` paths. On startup, the plugin scans your actual model directory, finds the GGUF files, mmproj, packs, and MTP tensors, and regenerates `strata-<quant>.json` with correct absolute paths for your machine.
 - **One-click model switching in Web UI** — switch between Q2_0 / IQ2_XS / IQ3_XXS / IQ3_S directly from the bottom dropdown menu or About page card, no restart needed. Fullscreen loading overlay, no "connection refused" errors.
@@ -588,7 +630,7 @@ Qwen-only users are unaffected: the DeepSeek files are optional, and port 8080 /
 |---|---|---|
 | 插件代码、run-json 模板、UI 补丁、本 README | 是 | clone / pull 即得 |
 | 自愈模块 `bsai_env_bootstrap.py` + 管理器正本 `bsai-patches/serve-bsai-model-manager.py` | 是 | clone / pull 即得；全新机器连 `Strata\` 都没有时，自愈用它还原启动器入口 |
-| control 运行时包（`Strata-<ver>/`，如 `Strata-0.1.93/`） | 否（`.gitignore`） | 换机后由启动自愈按本机显卡自动落地（`bsai_env_bootstrap.py`）；手动等效入口是 `upstream_sync.py bootstrap` |
+| control 运行时包（`Strata-<ver>/`，如 `Strata-0.1.94/`） | 否（`.gitignore`） | 换机后由启动自愈按本机显卡自动落地（`bsai_env_bootstrap.py`）；手动等效入口是 `upstream_sync.py bootstrap` |
 | 主引擎 / q4_lite / Glimmer / dsv41 引擎二进制（`engines/`、`Strata/engine-dsv41/`） | 否（`.gitignore`） | 启动时按本机显卡算力/驱动自动选唯一可跑变体并落地，不随代码分发 |
 | 模型权重、pack、tokenizer | 否 | 放到本机 `ComfyUI/models/LLM/` 下对应目录（见下文） |
 
@@ -686,25 +728,25 @@ BSAI logo 按多候选顺序解析：当前 control 目录 `serve/web/` → 插�
 
 ## Engine version / 引擎版本
 
-**Current on this machine (2026-12-24, upstream v0.2.41) / 本机当前**：control **0.1.93**（`Strata-0.1.93/`，三角色共用）、主引擎 **0.1.93**（`engines/engine/0.1.93-windows-x86_64-cuda-cuda13/`，build `887a6b2f5343`）、q4_lite **0.1.93**（`engines/shapes/q4_lite/engine/0.1.93-…/`）。三者同 build，Windows x64 + CUDA 13.0，archs 75/86/89/120，min driver 580.65。
+**Current on this machine (2026-12-25, upstream v0.2.42) / 本机当前**：control **0.1.94**（`Strata-0.1.94/`，三角色共用）、主引擎 **0.1.94**（`engines/engine/0.1.94-windows-x86_64-cuda-cuda13/`，build `20026432573c`）、q4_lite **0.1.94**（`engines/shapes/q4_lite/engine/0.1.94-…/`）、glimmer **0.1.94**（`engines/shapes/glimmer/engine/0.1.94-…/`，`strata-glimmer.exe`）。四者同 build，Windows x64 + CUDA 13.0，archs 75/86/89/120，min driver 580.65。
 
 **DeepSeek engine / DeepSeek 引擎**: **`strata-dsv41` 0.1.59** lives beside the control in `Strata/engine-dsv41/0.1.59-windows-x86_64-cuda-cuda13/` (`strata-dsv41.exe`, build `712fec6b4297`, archs 86/89/120). It is only used by the DeepSeek V4.1 backend on port 8083; Qwen keeps using `engines/engine/`. 与 Qwen 主引擎并列，只在 8083 的 DeepSeek 后端使用，两者互不覆盖。
 
 **Upgrade / 升级**：不要手工解压覆盖，用自带同步工具：
 
 ```powershell
-python tools/upstream_sync.py check                                  # 看上游最新 vs 本地
-python tools/upstream_sync.py apply --targets control engine shapes  # 装 control + 主引擎 + q4_lite
-python tools/upstream_sync.py apply --targets dsv41                  # 需要时才装 DeepSeek 引擎
-python tools/upstream_sync.py verify                                 # 全项校验
+python tools/upstream_sync.py check                                                      # 看上游最新 vs 本地
+python tools/upstream_sync.py apply --targets control engine shapes --shapes q4_lite glimmer  # control + 主引擎 + q4_lite + glimmer
+python tools/upstream_sync.py apply --targets dsv41                                      # 需要时才装 DeepSeek 引擎
+python tools/upstream_sync.py verify                                                     # 全项校验
 ```
 
-`apply` 会自动：解包到版本化目录（旧版本保留可回退）、把 `bsai-patches/` 的皮肤与 `server.py` 视觉上报补丁回写到**所有** control、按 `_control_dir_for(role)` 重绑 main/q4s/deepseek、把**主档 4 份** run json（`Strata/strata-q2_0/iq2_xs/iq3_xxs/iq3_s.json`）的 exe 指到新主引擎、写入 `tools/upstream_state.json`。**`strata-q4-run-8086.json` 不在 `apply` 的改写范围**（该档跑 `engines/shapes/q4_lite`，被 `_main_run_configs()` 专门排除以免误绑主引擎）——升级后要么在工作台把 8086 档重新生成一次，要么手改它的 `exe`/`lib_dirs`/`vision.exe` 三处。上游大包走 gh-proxy 单连接只有 ~50 KB/s，几百 MB 的包请用多线程下载后丢进 `tools/.cache/downloads/`，`apply` 命中缓存会直接复用。
+`apply` 会自动：解包到版本化目录（旧版本保留可回退）、把 `bsai-patches/` 的皮肤与 `server.py` 视觉上报补丁回写到**所有** control、按 `_control_dir_for(role)` 重绑 main/q4s/deepseek、把**主档 4 份** run json（`Strata/strata-q2_0/iq2_xs/iq3_xxs/iq3_s.json`）的 exe 指到新主引擎、写入 `tools/upstream_state.json`。**`--shapes` 默认只装 `q4_lite`**，glimmer 档必须显式写进 `--shapes`（否则 8089 继续用旧引擎）。**`strata-q4-run-8086.json` 不在 `apply` 的改写范围**（该档跑 `engines/shapes/q4_lite`，被 `_main_run_configs()` 专门排除以免误绑主引擎）——升级后要么在工作台把 8086 档重新生成一次，要么手改它的 `exe`/`lib_dirs`/`vision.exe` 三处。上游大包走 gh-proxy 单连接只有 ~50 KB/s，几百 MB 的包请用多线程下载后丢进 `tools/.cache/downloads/`，`apply` 命中缓存会直接复用。
 
 **Download / 下载**（官方源，国内建议加 `https://gh-proxy.com/` 前缀）:
-`https://github.com/Niko1221/Strata/releases/download/v0.2.41/strata-engine-0.1.93-windows-x86_64-cuda-cuda13.tar.gz`（548,309,151 B / SHA256 `70609adf8dbb81448cfdeb48ff57824f46d87023a262f27f010dd0a6c7e16318`）
+`https://github.com/Niko1221/Strata/releases/download/v0.2.42/strata-engine-0.1.94-windows-x86_64-cuda-cuda13.tar.gz`（548,324,308 B / SHA256 `652e732cc15b3e89bc6e5e18d4194a825d6145aba695d6f138fd3760f7655138`）
 
-**Measured / 实测**：V3 之前的提速基线见 `UPSTREAM-WATCH.md` 的追踪表（每次升级的提速判定、feed 复核、参数差异都记在那里）。0.1.93 对 NVIDIA Qwen4 **无 tok/s 变化**，属机制修复 + 版本齐平；q4s 若要真提速需配套 v3 模型档（本机仍是 v2 三档）。
+**Measured / 实测**：V3 之前的提速基线见 `UPSTREAM-WATCH.md` 的追踪表（每次升级的提速判定、feed 复核、参数差异都记在那里）。0.1.94 对 NVIDIA Qwen4 **无 tok/s 变化**（提速只在 Intel Arc 的 sycl 包），属安全与稳定性版；q4s 若要真提速需配套 v3 模型档（本机仍是 v2 三档）。
 
 `Strata-0.1.9x/`、`engines/`、`Strata/engine-dsv41/` 都在 `.gitignore` 内，二进制不进 git —— 换机后由启动自愈按本机显卡自动落地（`bsai_env_bootstrap.py`，ComfyUI 启动 8 秒后跑，双击五个服务启动器也会跑）；`python tools/upstream_sync.py apply` 只是同一件事的手动入口。
 `Strata-0.1.9x/`, `engines/` and `Strata/engine-dsv41/` are git-ignored, so no binary ever ships in git — a new machine re-fetches them through `apply`.
@@ -777,7 +819,7 @@ python tools/upstream_sync.py verify                                 # 全项校
 | `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf` | 1,645,665,280 B | `c3e5501f312c505bd77debe4094e45a192aa7b06ec0d7e3a7a3ce0492b15d076` | DFlash-2 投机解码草稿 |
 
 - **来源 / Source**：hf-mirror 镜像 `ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF`，pinned revision `50d3ef7c9a9df569ab7ada95cb9bd816bb9279e1`。
-- **引擎包 / Engine package**：GitHub release `Niko1221/Strata` v0.2.41 的 `strata-glimmer-0.1.93-windows-x86_64-cuda-cuda13.tar.gz`；`engines/` 与模型权重均在 `.gitignore` 内，不进版本库，换机需重新落地。
+- **引擎包 / Engine package**：GitHub release `Niko1221/Strata` v0.2.42 的 `strata-glimmer-0.1.94-windows-x86_64-cuda-cuda13.tar.gz`；`engines/` 与模型权重均在 `.gitignore` 内，不进版本库，换机需重新落地。
 
 **Download / 下载**：权重与 pack 打包上传中，链接发布后补在此处。
 `Weights & packs archive — link to be added once uploaded.`
@@ -1133,7 +1175,7 @@ OpenAI 兼容 API，与 Strata / NInfer 并列，供所有 BSAI 插件选择。
 
 管理器新增 **Glimmer** 档位：以 `strata-glimmer` 引擎在 `127.0.0.1:8089` 提供 OpenAI 兼容 API，与 Strata / NInfer / Nemotron / Basalt 并列，供所有 BSAI 插件选择。
 
-- **引擎**: `strata-glimmer` **0.1.93**（Windows x64 / CUDA13，架构 sm_75/80/86/89/90/120/compute_120，最低驱动 580.65；随插件落在 `engines\shapes\glimmer\engine\0.1.93-windows-x86_64-cuda-cuda13\`）
+- **引擎**: `strata-glimmer` **0.1.94**（Windows x64 / CUDA13，架构 sm_75/80/86/89/90/120/compute_120，最低驱动 580.65；随插件落在 `engines\shapes\glimmer\engine\0.1.94-windows-x86_64-cuda-cuda13\`）
 - **模型**: 放到 `ComfyUI/models/LLM/glimmer/`，三件套（主模型 GGUF + mmproj 视觉侧车 + DFlash-2 草稿侧车）：
 
 | 文件 | 大小 / 体积 | 说明 |
@@ -1149,7 +1191,7 @@ OpenAI 兼容 API，与 Strata / NInfer 并列，供所有 BSAI 插件选择。
 
 **English**: the manager adds a **Glimmer** tier served by the `strata-glimmer` engine at `127.0.0.1:8089` (OpenAI-compatible), alongside Strata / NInfer / Nemotron / Basalt.
 
-- **Engine**: `strata-glimmer` **0.1.93** (Windows x64 / CUDA13, archs sm_75/80/86/89/90/120/compute_120, min driver 580.65; shipped under `engines\shapes\glimmer\engine\0.1.93-windows-x86_64-cuda-cuda13\`)
+- **Engine**: `strata-glimmer` **0.1.94** (Windows x64 / CUDA13, archs sm_75/80/86/89/90/120/compute_120, min driver 580.65; shipped under `engines\shapes\glimmer\engine\0.1.94-windows-x86_64-cuda-cuda13\`)
 - **Model**: drop into `ComfyUI/models/LLM/glimmer/` — main GGUF + mmproj vision sidecar + DFlash-2 draft sidecar (see table above).
 - **Port**: `8089` (8085 is Nemotron).
 - **Builds**: 12 recognized main builds, default `GSQ-RCO-IQ3_S`; missing sidecars are reported separately via `has_mmproj` / `has_dflash`. Default context 131,072, max 1,048,576; Apache-2.0.
@@ -1281,16 +1323,16 @@ python tools/upstream_sync.py apply --targets engine    # 主引擎，体积大�
 - **主引擎 exe 绑定开机自愈**：run config 里的 `exe` **指向不存在的路径，或指向的引擎比现成的
   最新引擎更旧**时（上一台机的绝对路径、已被淘汰的旧 `engine\strata.exe`），管理器启动时自动
   改成最新引擎的相对路径 `..\engines\engine\<ver>-windows-x86_64-cuda-cuda13\strata.exe`，
-  原文件留 `.bak_before_engine_bind` 备份。所以**把 `0.1.93-windows-x86_64-cuda-cuda13` 整个
+  原文件留 `.bak_before_engine_bind` 备份。所以**把 `0.1.94-windows-x86_64-cuda-cuda13` 整个
   目录拷进 `custom_nodes/BSAI-LLM-Strata/engines/engine/`，然后双击启动脚本就够了**：启动横幅会
-  打印 `引擎绑定已自愈（统一到最新引擎 0.1.93）`，不用再跑 bind。每次切换模型前也会再自愈一次
+  打印 `引擎绑定已自愈（统一到最新引擎 0.1.94）`，不用再跑 bind。每次切换模型前也会再自愈一次
   （引擎包是启动后才拷进来的同样生效）；版本号从 `BUILD.json` / `engine-component.json` 读，
   读不到再退回目录名。
 - `check` 会直接点名空壳目录，`prune` 顺手清 `Strata-<版本>` 空壳（严格排除 `Strata-data`、
   `*_backup`）。
 
 **Only the engine folder is ported? / 只搬引擎目录也行：** copy the whole
-`engines/engine/0.1.93-windows-x86_64-cuda-cuda13/` folder (548 MB, 8 files: `strata.exe`,
+`engines/engine/0.1.94-windows-x86_64-cuda-cuda13/` folder (548 MB, 8 files: `strata.exe`,
 `strata-vision.exe`, `cublas64_13.dll`, `cublasLt64_13.dll`, `BUILD.json`,
 `engine-component.json`, `licenses/`) into `custom_nodes/BSAI-LLM-Strata/engines/engine/`, then
 just start the launcher — the manager rebinds every stale `exe` automatically and prints
@@ -1469,16 +1511,16 @@ Roles are resolved by capability, never by directory name:
 
 | role | meaning | current control |
 | --- | --- | --- |
-| `main` | newest control (8080) | `Strata-0.1.93` |
-| `q4s` | newest control that ships `serve/qwen4_kind.py` (8086) | `Strata-0.1.93` |
-| `deepseek` | newest control that still runs dsv41 (8083) | `Strata-0.1.93` |
+| `main` | newest control (8080) | `Strata-0.1.94` |
+| `q4s` | newest control that ships `serve/qwen4_kind.py` (8086) | `Strata-0.1.94` |
+| `deepseek` | newest control that still runs dsv41 (8083) | `Strata-0.1.94` |
 
 Strata 0.2.13–0.2.40 retired DeepSeek (`strata_control/retired.py`, exit code 2),
 which is why the 8083 tier stayed on the `Strata` source checkout for a while.
 **0.1.92 cancelled that retirement** (`dsv41_family.py` / `dsv41_fit.py` came back
 and `FAMILY="deepseek41"` is gone from `retired.py`), so all three roles now share
-the newest control `Strata-0.1.93`, with the main engine and `q4_lite` both on the
-same `0.1.93` build (`887a6b2f5343+cuda13.0`). The DeepSeek *engine* stays at
+the newest control `Strata-0.1.94`, with the main engine and `q4_lite` both on the
+same `0.1.94` build (`20026432573c+cuda13.0`). The DeepSeek *engine* stays at
 `strata-dsv41` 0.1.59 (upstream has not bumped it since v0.2.13), so `--dsv41`
 is currently a no-op.
 
@@ -1493,3 +1535,4 @@ Mirrors: `gh-proxy.com` works, `ghfast.top` returns 403 for the feed, direct
 `--dsv41` opts into syncing the DeepSeek engine as well. It is **currently a
 no-op**: the feed still pins `strata-dsv41` at 0.1.59, which is exactly what the
 8083 tier already runs (0.1.56 is only kept around as a rollback copy).
+
