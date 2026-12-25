@@ -1,43 +1,52 @@
 {
   "schema": 1,
-  "checked_at": "2026-12-24 11:30:46",
+  "checked_at": "2026-12-25 14:40:45",
   "feed": {
-    "app": "0.2.41",
-    "control": "0.1.93",
-    "engine": "0.1.93",
+    "app": "0.2.42",
+    "control": "0.1.94",
+    "engine": "0.1.94",
     "shapes": {
-      "dsv41": "0.1.93",
-      "glimmer": "0.1.93",
+      "dsv41": "0.1.94",
+      "glimmer": "0.1.94",
       "hy4": "0.1.83",
       "inkling2": "0.1.83",
       "ling32": "0.1.83",
-      "nemochonk": "0.1.93",
-      "q4_lite": "0.1.93"
+      "nemochonk": "0.1.94",
+      "q4_lite": "0.1.94"
     },
     "dsv41": "0.1.59"
   },
   "roles": {
     "main": {
-      "control_dir": "Strata-0.1.93",
-      "control": "0.1.93",
+      "control_dir": "Strata-0.1.94",
+      "control": "0.1.94",
       "deepseek_supported": true
     },
     "q4s": {
-      "control_dir": "Strata-0.1.93",
-      "control": "0.1.93",
+      "control_dir": "Strata-0.1.94",
+      "control": "0.1.94",
       "deepseek_supported": true
     },
     "deepseek": {
-      "control_dir": "Strata-0.1.93",
-      "control": "0.1.93",
+      "control_dir": "Strata-0.1.94",
+      "control": "0.1.94",
       "deepseek_supported": true
     }
   },
   "actions": [
+    "control 0.1.94 → Strata-0.1.94",
+    "主引擎 0.1.94 → engines\\engine\\0.1.94-windows-x86_64-cuda-cuda13",
+    "q4_lite 引擎 0.1.94 → engines\\shapes\\q4_lite\\engine\\0.1.94-windows-x86_64-cuda-cuda13",
+    "glimmer 引擎 0.1.94 → engines\\shapes\\glimmer\\engine\\0.1.94-windows-x86_64-cuda-cuda13",
+    "主档引擎绑定: strata-iq2_xs.json → ..\\engines\\engine\\0.1.94-windows-x86_64-cuda-cuda13\\strata.exe",
+    "主档引擎绑定: strata-iq3_s.json → ..\\engines\\engine\\0.1.94-windows-x86_64-cuda-cuda13\\strata.exe",
+    "主档引擎绑定: strata-iq3_xxs.json → ..\\engines\\engine\\0.1.94-windows-x86_64-cuda-cuda13\\strata.exe",
+    "主档引擎绑定: strata-q2_0.json → ..\\engines\\engine\\0.1.94-windows-x86_64-cuda-cuda13\\strata.exe",
     "补丁 Strata: server.py 视觉上报: 已打过",
     "补丁 Strata-0.1.89: server.py 视觉上报: 已打过",
     "补丁 Strata-0.1.92: server.py 视觉上报: 已打过",
-    "补丁 Strata-0.1.93: server.py 视觉上报: 已打过"
+    "补丁 Strata-0.1.93: server.py 视觉上报: 已打过",
+    "补丁 Strata-0.1.94: serve-web-app.js→serve\\web\\app.js，serve-web-index.html→serve\\web\\index.html，serve-web-bsai-logo.png→serve\\web\\bsai-logo.png，webfiles.py（共享皮肤），server.py 视觉上报: 已打 3 处"
   ],
   "controls": [
     {
@@ -61,6 +70,12 @@
     {
       "dir": "Strata-0.1.93",
       "version": "0.1.93",
+      "kind": "bundle",
+      "deepseek": true
+    },
+    {
+      "dir": "Strata-0.1.94",
+      "version": "0.1.94",
       "kind": "bundle",
       "deepseek": true
     }

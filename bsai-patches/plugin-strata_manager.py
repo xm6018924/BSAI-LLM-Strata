@@ -4466,6 +4466,20 @@ def _glimmer_control_dir():
     return max(cands, key=lambda d: (1 if _is_bundle(d) else 0, _vkey(d)))
 
 
+def _local_strata_dir():
+    """插件内本地 Strata 目录（run json 落点 + 启动 cwd），不做 git-pin 校验。
+
+    glimmer / 1214 这类「engine 走 engines/ 组件、control 出 serve/server.py」的
+    启动通道，只需要一个带 setup.py 或 START-HERE.bat 的工作目录；pin 校验只约束
+    setup.py 自编译通道。引擎真的缺失由 _env_guard(shape) 拦，不靠这条兜底。
+    """
+    p = os.path.join(_PLUGIN_DIR, "Strata")
+    if os.path.isdir(p) and (os.path.isfile(os.path.join(p, "setup.py"))
+                             or os.path.isfile(os.path.join(p, "START-HERE.bat"))):
+        return p
+    return None
+
+
 # Glimmer run-config 自愈：换机 / 整包拷贝后，旧 json 里写死的上一台机绝对路径
 # （旧版本目录、别的盘符 pack、旧 bundle cwd）按本机 models 目录与插件根重接。
 # 与主档 _heal_main_route_cfg 同口径：只在文件真的改了时落盘，并留 .bak_before_glimmer_heal。
@@ -4707,13 +4721,18 @@ class DeepSeekManager:
                     and _h2.get("ok") and _h2.get("models")):
                 return True, f"already_running ({target})"
 
-            install = StrataManager.find_install()
+            # 1214 系档走 run json 通道（install 只做 json 落点与 cwd，dsv41 引擎在
+            # Strata/engine-dsv41 里），不受源码 checkout 的 git-pin 校验限制；
+            # 老 setup.py 通道仍要求 pin 通过的完整 install。
+            is_json_launch = target in (_DEEPSEEK_1214_LABEL, _DEEPSEEK_1214_DSPARK_LABEL,
+                                        _DEEPSEEK_1214_EXP4_LABEL, _DEEPSEEK_1214_EXP4_STREAM_LABEL)
+            install = StrataManager.find_install() or (_local_strata_dir() if is_json_launch else None)
             if not install:
                 return False, ("No Strata engine install found. Run the Qwen3.8-Flash-Next "
                                "backend once to install the Strata runtime, or check BSAI-LLM-Strata/Strata/.")
             venv_py = StrataManager.ensure_strata_venv()
             setup_py = os.path.join(install, "setup.py")
-            if not os.path.exists(setup_py):
+            if not is_json_launch and not os.path.exists(setup_py):
                 return False, f"setup.py not found at {setup_py}"
 
             # 若切换 build, 先停掉旧进程
@@ -4724,8 +4743,7 @@ class DeepSeekManager:
 
             # 1214 与 1214-dspark 没有官方 setup.py 通道：直接按各自的 run json 起引擎
             # （与 8081 管理器同一条路）；两者只差 --dspark 与 pack 目录名。
-            if target in (_DEEPSEEK_1214_LABEL, _DEEPSEEK_1214_DSPARK_LABEL,
-                          _DEEPSEEK_1214_EXP4_LABEL, _DEEPSEEK_1214_EXP4_STREAM_LABEL):
+            if is_json_launch:
                 return cls._launch_via_json(install, wait_timeout=wait_timeout,
                                             poll_interval=poll_interval, label=target)
 
@@ -5039,13 +5057,15 @@ class GlimmerManager:
                     and cls._active_build == target and _h2.get("ok") and _h2.get("models")):
                 return True, f"already_running ({target})"
 
-            install = StrataManager.find_install()
-            if not install:
-                return False, ("No Strata engine install found. Run the Qwen3.8-Flash-Next "
-                                "backend once to install the Strata runtime, then retry.")
+            # install 只做 run json 落点与启动 cwd；引擎 exe 走 engines/shapes/glimmer 的
+            # component。所以不再用 find_install() 的 git-pin 校验把整条链路卡死，
+            # 退到本地 Strata/ 或 control bundle 都能起。
+            install = StrataManager.find_install() or _local_strata_dir()
             control = _glimmer_control_dir()
             if not control:
                 return False, "No Strata Control bundle with serve/server.py found."
+            if not install:
+                install = control
 
             try:
                 json_file = cls._ensure_config(install, control, target)
