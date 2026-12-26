@@ -200,6 +200,11 @@
         border-radius: 6px; padding: 6px 8px; color: #f9a8d4; font-size: 11px;
         cursor: pointer; text-align: center; grid-column: 1 / -1;
       ">🔓 Muse Glimmer 30B · NSFW 最开放</button>
+      <button class="bsai-quick-model" data-model="ninfer" style="
+        background: rgba(74,222,128,0.12); border: 1px solid rgba(74,222,128,0.35);
+        border-radius: 6px; padding: 6px 8px; color: #86efac; font-size: 11px;
+        cursor: pointer; text-align: center; grid-column: 1 / -1;
+      ">⚡ NInfer 2.0 · KVMem 512K</button>
       <button class="bsai-quick-model" data-model="hy4" style="
         background: rgba(248,113,113,0.12); border: 1px solid rgba(248,113,113,0.35);
         border-radius: 6px; padding: 6px 8px; color: #fca5a5; font-size: 11px;
@@ -764,6 +769,10 @@
           <div style="padding:12px;background:rgba(244,114,182,0.10);border-radius:8px;cursor:pointer;" class="model-item" data-model="glimmer-nsfw">
             <div style="font-weight:bold;margin-bottom:4px;">🔓 Meta Muse-Glimmer 1.5 · 30B NSFW（最开放版）</div>
             <div class="muted small">CHiPS-Abliterated 最开放对齐（IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S）· mmproj 视觉 + DFlash-2 投机解码 · strata-glimmer 引擎 · 8089（与标准档互斥）· 默认 128K（最大 1M）</div>
+          </div>
+          <div style="padding:12px;background:rgba(74,222,128,0.10);border-radius:8px;cursor:pointer;" class="model-item" data-model="ninfer">
+            <div style="font-weight:bold;margin-bottom:4px;">⚡ NInfer 2.0 · KVMem（Muse 512K / Qwen4）</div>
+            <div class="muted small">ninfer-actkv-2.0 多架构单包（sm_75/80/86/89/120a）· KV 页挂主机内存，16G 卡可跑 Muse-Glimmer 1.5 30B 的 512K 上下文 · Qwen4-35B 自动 prefill chunk · 端口由引擎自选（8081 被管理器占用）· 只认 v3 .ninfer 产物</div>
           </div>
           <div style="padding:12px;background:rgba(248,113,113,0.10);border-radius:8px;cursor:pointer;" class="model-item" data-model="hy4">
             <div style="font-weight:bold;margin-bottom:4px;">🔥 腾讯 Hy4.1-Flash · 220B-A12B（混元）</div>

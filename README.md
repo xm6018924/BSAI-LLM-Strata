@@ -8,6 +8,40 @@
 
 ## Latest release / 最新版本
 
+### NInfer 2.0（ninfer-actkv-2.0 · KVMem）接入：Muse 30B 512K / Qwen4 自动 prefill（2026-12-26）/ NInfer 2.0 with KVMem wired into the suite and the workbench
+
+**中文**：NInfer 引擎从 1.x 升到 **2.0（`ninfer-actkv-2.0`，CUDA 13.4.59，单包多架构 `sm_75/80/86/89/120a`）**，并在**全家桶节点**与**8081 工作台**两边同时接上。2.0 的核心是 **KVMem**：KV 页可以挂在主机内存上，设备里只留一个滑动窗口，所以 16G 卡也能跑 Muse-Glimmer 1.5 30B 的 **512K 上下文**；Qwen4-35B 一侧把 **prefill 从固定 256 改成引擎自适应分块**（默认 1024），并把 host 专家解码也套上 CUDA Graph。
+
+引擎本体不进仓库（1.0 GB 二进制），按下面的目录落地后插件自己就会发现，不写任何盘符：
+
+```
+ComfyUI/custom_nodes/BSAI-FLUX3-ComfyUI/engine/ninfer-2.0/
+  ninfer-serve.exe  cublasLt64_13.dll  cudart64_13.dll  launch_*.profile.json  *.bat
+```
+
+`engine_dir()` 现在会扫 `engine/<任意 ninfer*>/` 这一层版本目录，排序后 **`ninfer-2.0/` 优先于老的 `ninfer-sm120/`、`ninfer-sm89/`**；`find_engine()` 先看这个目录里的直放 exe 是不是 2.x（`--version`），是就直接用（一份二进制覆盖 20/30/40/50 系），不是才回落到按算力匹配的老 profile。
+
+**启动档位不再写死 32K/fp8**：`NInferManager` 会先读 `.ninfer` 容器的头（`NINFER` 魔数 + 版本字节 + manifest JSON），按 `identity.model_id` 和组件（`text/vision/dflash2/mtp`）组参数：
+
+| 档 | 关键参数 | 说明 |
+|---|---|---|
+| Muse 30B | `--max-context 512000 --prefill-chunk 256 --kv-dtype int8 --kvmem-budget 36834 --kvmem-gen-reserve 2048 --kvmem-host-mib 12288 --kvmem-keep --embedding-residency host --device-state-slots 0` + `--vision` + `--spec dflash2 --draft-tokens 7` | 上游 16G 配方；`--prefill-chunk` 可用 `BSAI_NINFER_PREFILL_CHUNK=1024` 换速度 |
+| Qwen4 / MoE | `--max-context 262144 --expert-residency host --expert-cache-mib auto --kv-dtype rk8v4 --kv-resident 4096 --host-kv-mib 8192 --cuda-graph` + `--spec dflash2 --draft-tokens 4` | 专家挂主机内存时 Windows 默认 eager，`--cuda-graph` 才是 2.0 的提速关键 |
+| 其它 / 通用 | 32K 保守档 + 产物里实际有的组件 | 兼容老产物 |
+| 1.x 引擎 | 原样保留 `--kv-capacity 32768 --kv-dtype fp8` | 老 CLI 没有 KVMem / `--expert-residency` / dflash2 |
+
+**只认 v3 产物**：2.0 读到 v2 会以 `NInfer v2 artifact is not supported` 在加载权重前退出。现在管理器先读容器版本字节，直接给出可执行的提示（说明是 v2、引擎是 2.x、要用 2.2 版转换器重转），并把文件原样留着，不再让用户等一次崩溃再看日志。`upgrade_ninfer_v2_to_v3.py` 只覆盖七个官方 v2 输入，本机的 `Ternary-Bonsai-2-27B.ninfer`（1126 个对象，与官方 1124/1190 不符）不在其中，实测被拒。
+
+**工作台（8081）**：新增档位 **`ninfer`**（`⚡ NInfer 2.0 · KVMem 512K`）。它的端口不是常量 —— 8081 被管理器自己占着，引擎会从 8081 往后挑空闲端口（通常 8092+），所以 `/api/models` 现在把 `port`、`engine_version`、`profile`、`family` 一并返回，前端 `modelPortOf()` 优先用这个真实端口，静态表只做兜底。卡片会先跑一次 `preview_profile()`：产物在当前引擎下加载不了（比如只有 v2）就标成不可用并给出原因，点下去也不会先杀掉 Strata/DeepSeek/Flint/Glimmer 再失败。切到别的档时 `clear_orphan_engines` 会把 `ninfer-serve.exe` 一起收掉（`_TARGET_ENGINE_EXES["ninfer"]` 只在自己启动时豁免）。
+
+**环境变量**（都可选）：`BSAI_NINFER_ENGINE_DIR`、`BSAI_NINFER_CTX`（通用档，默认 262144）、`BSAI_NINFER_MUSE_CTX`（默认 512000）、`BSAI_NINFER_MUSE_HOST_KV_MIB`（默认 12288）、`BSAI_NINFER_PREFILL_CHUNK`、`BSAI_NINFER_THINKING=1`（默认发 `--no-thinking`）。
+
+**权重**：2.0 只吃 `.ninfer` v3。Muse 预转好的产物在 ModelScope `Merkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink` 的 `NInfer/` 目录（Q3_LynnStyle 17.95 GiB / 16G 档，Q4_LynnStyle 22.77 GiB / 24G 档，NVFP4 19.07 GiB），内含 Text + MXFP8 ViT + DFlash-2 Q8 + tokenizer，放到 `ComfyUI/models/LLM/ninfer/` 即被自动发现（同族优先选 Muse）。
+
+**English**: NInfer is upgraded from 1.x to **2.0 (`ninfer-actkv-2.0`, CUDA 13.4.59, one multi-arch binary `sm_75/80/86/89/120a`)** and wired into both the ComfyUI nodes and the 8081 workbench. 2.0’s headline is **KVMem** — KV pages live in host RAM behind a sliding device window, so a 16 GB card can run Muse-Glimmer 1.5 30B at **512K context**; on Qwen4-35B the fixed 256-token prefill chunk is gone (engine picks 1024 automatically) and host-expert decode is put under CUDA Graphs.
+
+The binary is not shipped in git; drop the 2.0 profile folder into `custom_nodes/BSAI-FLUX3-ComfyUI/engine/ninfer-2.0/` and `engine_dir()` finds it (versioned subdirectories are sorted, `ninfer-2.0` wins over the legacy `ninfer-sm120` / `ninfer-sm89`). The launch profile is now derived from the artifact header (format version byte + manifest `identity.model_id` + components) instead of a hard-coded 32K/fp8 argument set — Muse gets the 512K KVMem recipe, Qwen/MoE gets host experts + `--cuda-graph` + rk8v4 KV, anything else gets the conservative profile, and a 1.x engine keeps the historical arguments. Only **v3** artifacts load: a v2 file is refused up-front with an actionable message (the seven official v2 inputs are the only ones `upgrade_ninfer_v2_to_v3.py` can migrate). The workbench gains a **`ninfer`** tier whose port is chosen by the engine (8081 is the manager itself); `/api/models` reports the live `port`, and the card runs `preview_profile()` first so an artifact the current engine cannot load is marked unavailable with the reason instead of failing after every other engine has been stopped.
+
 ### Muse-Glimmer 1.5 30B NSFW 最开放版新档（2026-12-26）/ CHiPS-Abliterated tier `glimmer-nsfw` — 8089 互斥复用
 
 **中文**：在 Muse-Glimmer 1.5 30B 标准档之外，新增一档 **NSFW 最开放版**，档位键 `glimmer-nsfw`，家族仍是 `glimmer`，走**同一颗** `strata-glimmer` **0.1.94** 引擎、**同一个 8089** 端口、**同一套** mmproj / DFlash-2 侧车 —— 区别只在主权重换成 CHiPS-Abliterated 对齐版。30B 级独占显存（IQ3_S 实测 device bytes 16.46 GiB），两档**互斥**：切哪档就把另一档先卸掉，不会两颗 30B 抢卡。

@@ -1665,11 +1665,17 @@ const MANAGER_URL = "http://127.0.0.1:8081";
 // 浏览器却可能先一步落到新端口 —— 于是界面一直显示上一档（例如明明已切到 1214 普通档，
 // 标题还写着 dspark），看着就像「切不过去」。现在改为轮询 + 严格按档位比对。
 const MODEL_STATE = {current: null, at: 0, busy: false};
-const MODEL_PORTS = {flint: 8082, deepseek: 8083, qwen4: 8084, qwen4s: 8086, basalt: 8088, glimmer: 8089, "glimmer-nsfw": 8089, hy4: 8090, nemochonk: 8091};
+const MODEL_PORTS = {flint: 8082, deepseek: 8083, qwen4: 8084, qwen4s: 8086, basalt: 8088, glimmer: 8089, "glimmer-nsfw": 8089, hy4: 8090, nemochonk: 8091, ninfer: 8092};
 const MODEL_LAND = {basalt: 8087};   // basalt 引擎在 8088，8087 是就绪后才挂上的代理页
 
 function modelPortOf(model) {
   const key = String(model || "").split(":")[0];
+  // NInfer 2.0 的端口是引擎自己挑的（8081 被管理器占着），静态表只能是兜底：
+  // /api/models 里带回来的 port 才是这一档真正在听的那个。
+  try {
+    const live = (LIVE_MODELS && LIVE_MODELS[key]) || {};
+    if (live.port) return live.port;
+  } catch (e) { /* 首次渲染早于 LIVE_MODELS 初始化，走静态表 */ }
   return MODEL_PORTS[key] || 8080;
 }
 
@@ -1842,6 +1848,7 @@ const BS_MODELS = {
   "basalt": "🪨 Basalt (.basalt)",
   "glimmer": "✨ Muse Glimmer 1.5 · 30B",
   "glimmer-nsfw": "🔓 Muse Glimmer 30B · NSFW 最开放",
+  "ninfer": "⚡ NInfer 2.0 · KVMem 512K",
   "hy4": "🔥 腾讯 Hy4.1-Flash · 220B-A12B",
   "nemochonk": "🐋 Mistral 5 Nano · NemoChonk 95B-A7B",
 };

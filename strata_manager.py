@@ -1777,6 +1777,20 @@ NINFER_PORT_RANGE = 100  # 扫 8081..8180：Windows 会把成段端口留给 Hyp
                          # 落在排除段里 bind 会直接失败，窗口放宽才能绕开
 NINFER_BASE_URL = f"http://{NINFER_HOST}:{NINFER_PORT}/v1"
 
+# NInfer 2.0（ninfer-actkv-2.0，CUDA 13.4 多架构单包 sm_75/80/86/89/120a）带来的
+# KVMem 能力：16G 卡也能跑 Muse-Glimmer 1.5 30B 的 512K 上下文，Qwen4-35B 走
+# 自动 prefill chunk（1024）把预填充拉到 2-3 倍。2.x 只认 v3 产物（.ninfer 头
+# 第 7 字节 = 3），1.x 的 v2 产物会直接拒绝启动，所以下面按引擎版本分支组参数。
+NINFER_ARTIFACT_MIN_VERSION = 3
+#: 通用档（Qwen4 / 其它 MoE）逻辑上下文；KVMem 设备窗口另由 --kvmem-budget 决定。
+NINFER_CTX = int(os.environ.get("BSAI_NINFER_CTX", "262144"))
+#: Muse-Glimmer 1.5 30B 档逻辑上下文（512K KVMem 配方）。
+NINFER_MUSE_CTX = int(os.environ.get("BSAI_NINFER_MUSE_CTX", "512000"))
+#: Muse 的 Host KV 页预算（MiB），16G 配方 12288；大显存/大内存可调高。
+NINFER_MUSE_HOST_KV_MIB = int(os.environ.get("BSAI_NINFER_MUSE_HOST_KV_MIB", "12288"))
+#: 默认关思考（ComfyUI 内的提示词/视觉节点都要快），要开就设 BSAI_NINFER_THINKING=1。
+NINFER_THINKING = os.environ.get("BSAI_NINFER_THINKING", "").strip() == "1"
+
 # ---------------------------------------------------------------------------
 # NemotronManager — local llama.cpp engine for NVIDIA Nemotron 3.5 Bolt 74B-A9B
 #
@@ -1847,6 +1861,9 @@ class NInferManager:
     _model_ids = []
     _active_port = None  # resolved free port for this session
     _active_model_path = None  # absolute path of the model currently loaded
+    _engine_version = None  # cached (major, minor) from --version
+    _engine_cap = 0  # compute capability * 10, e.g. 120
+    _active_profile = ""  # human-readable launch profile, for logs / /health
 
     # ---------- port resolution ----------
     @classmethod
@@ -1943,8 +1960,10 @@ class NInferManager:
           3) BSAI-FLUX3-ComfyUI/engine/   (bundled copy, when present)
           4) ComfyUI-AIManzi-MultimodalPrompt/engine/  (upstream source)
           5) any custom_nodes/*/engine/ that already contains ninfer-serve.exe
-        A candidate qualifies when it holds ninfer-serve.exe either directly or
-        under a ninfer-sm89/ · ninfer-sm120/ profile directory.
+        A candidate qualifies when it holds ninfer-serve.exe directly, or in a
+        versioned profile subdirectory (ninfer-2.0/ from the upstream
+        ninfer-actkv 2.0 multi-arch zip, or the older ninfer-sm89/ · sm120/).
+        Versioned subdirectories are sorted, so ninfer-2.0 wins over ninfer-sm120.
         """
         cands = []
         env_dir = os.environ.get("BSAI_NINFER_ENGINE_DIR", "").strip()
@@ -1962,20 +1981,88 @@ class NInferManager:
         for d in cands:
             if os.path.exists(os.path.join(d, "ninfer-serve.exe")):
                 return d
-            for sub in ("ninfer-sm86", "ninfer-sm89", "ninfer-sm120"):
-                if os.path.exists(os.path.join(d, sub, "ninfer-serve.exe")):
-                    return d
+            try:
+                subs = sorted(os.listdir(d))
+            except OSError:
+                continue
+            for sub in subs:
+                subp = os.path.join(d, sub)
+                if os.path.isdir(subp) and os.path.exists(
+                        os.path.join(subp, "ninfer-serve.exe")):
+                    return subp
         return None
+
+    @staticmethod
+    def _probe_exe_version(exe):
+        """(major, minor) of a ninfer-serve.exe, or (0, 0) when it can't be read.
+
+        `--version` prints e.g. `ninfer-serve 2.0+ninfer-actkv-2.0 (nvcc 13.4.59,
+        75 80 86 89 120a)`; 1.x builds print a bare semver. The call is cached by
+        the caller, it costs one process start (CUDA init) per session.
+        """
+        try:
+            out = subprocess.run([exe, "--version"], capture_output=True, timeout=30)
+            text = _decode_console_bytes(out.stdout) + _decode_console_bytes(out.stderr)
+            m = re.search(r"(\d+)\.(\d+)", text)
+            if m:
+                return (int(m.group(1)), int(m.group(2)))
+        except Exception:
+            pass
+        return (0, 0)
+
+    @classmethod
+    def engine_version(cls):
+        """Cached (major, minor) of the engine this session would launch."""
+        if cls._engine_version is None:
+            exe = cls.find_engine()
+            cls._engine_version = cls._probe_exe_version(exe) if exe else (0, 0)
+        return cls._engine_version
+
+    @staticmethod
+    def artifact_info(path):
+        """Read a .ninfer container header: format version, model id, components.
+
+        Layout: b"NINFER" + 0x00 + 1 version byte, then the manifest length as a
+        little-endian uint64, then the UTF-8 manifest JSON. v2 artifacts (version
+        byte 2) are refused by the 2.x engine; v3 adds the KVMem layouts and the
+        Muse vision/dflash2 components, which is what the launch profile needs to
+        know before deciding on --vision / --spec.
+        """
+        info = {"version": 0, "model_id": "", "components": set(), "error": None}
+        try:
+            with open(path, "rb") as f:
+                head = f.read(16)
+                if len(head) < 16 or head[:6] != b"NINFER":
+                    info["error"] = "not a NInfer container (magic mismatch)"
+                    return info
+                info["version"] = head[7]
+                jlen = int.from_bytes(head[8:16], "little")
+                if jlen <= 0 or jlen > 64 * 1024 * 1024:
+                    info["error"] = f"manifest length out of range ({jlen})"
+                    return info
+                raw = f.read(jlen)
+            man = json.loads(raw.decode("utf-8", "replace"))
+            info["model_id"] = str((man.get("identity") or {}).get("model_id") or "")
+            comps = set()
+            for obj in man.get("objects") or ():
+                name = str(obj.get("name") or "")
+                if "/" in name:
+                    comps.add(name.split("/", 1)[0])
+            info["components"] = comps
+        except Exception as e:
+            info["error"] = f"{type(e).__name__}: {e}"
+        return info
+
 
     @classmethod
     def find_engine(cls):
         """Return the ninfer-serve.exe path for this GPU, or None.
 
-        A self-built engine can sit directly in the engine directory (used by
-        4090/IQ3 users who ported their own build), otherwise the sm89/sm120
-        profile subdirectories are used. Match the profile to this GPU's
-        compute capability so an sm120 binary is never launched on Ada (it
-        aborts with "requires compute capability 12.0").
+        A 2.x multi-arch build (sm_75/80/86/89/120a in one binary, shipped as the
+        ninfer-2.0 profile directory) runs on every supported card and wins.
+        Otherwise the legacy per-architecture profile (ninfer-sm89 / sm120) must
+        match this GPU's compute capability — an sm120 binary aborts on Ada with
+        "requires compute capability 12.0", and an sm89 one aborts on Ampere.
         """
         if cls._detected_engine:
             return cls._detected_engine
@@ -1994,22 +2081,26 @@ class NInferManager:
             pass
         # 算力 → profile 名（12.0 -> ninfer-sm120, 8.6 -> ninfer-sm86 ...）。
         sm = int(round(cap * 10)) if cap is not None else 0
+        cls._engine_cap = sm
+        direct = os.path.join(engine_root, "ninfer-serve.exe")
+        if os.path.exists(direct):
+            # 多架构 2.x 单包：一份二进制覆盖 20/30/40/50 系，直接用它。
+            if cls._probe_exe_version(direct) >= (2, 0):
+                cls._detected_engine = direct
+                return direct
+            # 1.x：目录里直接放的引擎是作者按自己卡编译的自建构建，只能当兜底。
         candidates = []
         if sm:
             exact = os.path.join(engine_root, "ninfer-sm%d" % sm, "ninfer-serve.exe")
             if os.path.exists(exact):
                 candidates.append(exact)
-        direct = os.path.join(engine_root, "ninfer-serve.exe")
-        if os.path.exists(direct):
-            # 目录里直接放的引擎是自建构建（作者按自己的卡编译），放在候选末尾兜底。
+        if os.path.exists(direct) and direct not in candidates:
             candidates.append(direct)
         # 没有本卡算力的 profile 时，绝不跨代硬跑：sm89 二进制在 30 系 (8.6) 上
         # 会以 "requires compute capability 8.9" 直接 abort，且报错很晚才出现。
         if candidates:
             cls._detected_engine = candidates[0]
-            cls._engine_cap = sm
             return cls._detected_engine
-        cls._engine_cap = sm
         return None
 
     @classmethod
@@ -2041,6 +2132,19 @@ class NInferManager:
                 if root_abs and os.path.dirname(bar).startswith(root_abs):
                     cls._detected_model = abs_p
                     return abs_p
+        # 2.x 只认 v3 产物：先把手上的 v2 滤掉，别让默认档落在一个必然启动失败的
+        # 文件上（老的三元/早期 .ninfer 都是 v2）。同族里优先 Muse，其次按路径。
+        if cls.engine_version() >= (2, 0):
+            v3 = []
+            for rel, abs_p in lst:
+                info = cls.artifact_info(abs_p)
+                if not info.get("version") or info["version"] >= NINFER_ARTIFACT_MIN_VERSION:
+                    v3.append((rel, abs_p,
+                               0 if cls.model_family(abs_p, info) == "muse" else 1))
+            if v3:
+                v3.sort(key=lambda t: (t[2], t[0]))
+                cls._detected_model = v3[0][1]
+                return cls._detected_model
         cls._detected_model = lst[0][1]
         return cls._detected_model
 
@@ -2093,6 +2197,7 @@ class NInferManager:
                     pass
         cls._proc = None
         cls._model_ids = []
+        cls._active_profile = ""
 
     @classmethod
     def stop(cls):
@@ -2107,7 +2212,12 @@ class NInferManager:
             status, body = _blocking_get_json(url, timeout=timeout)
             data = json.loads(body)
             cls._model_ids = [m.get("id", "?") for m in data.get("data", [])]
-            return {"ok": True, "models": cls._model_ids}
+            out = {"ok": True, "models": cls._model_ids}
+            try:
+                out.update(cls.profile())
+            except Exception:
+                pass
+            return out
         except Exception as e:
             return {"ok": False, "error": f"{type(e).__name__}: {e}"}
 
@@ -2116,6 +2226,186 @@ class NInferManager:
         """Return model ids served by the (running) NInfer server."""
         h = cls.health(timeout=1.0)
         return h.get("models") or cls._model_ids
+
+    # ---------- launch profile ----------
+    @staticmethod
+    def model_family(model_path, info=None):
+        """'muse' / 'qwen' / 'generic' from the artifact identity or file name."""
+        ident = ""
+        if info:
+            ident = str(info.get("model_id") or "")
+        name = (ident + " " + os.path.basename(model_path or "")).lower()
+        if "muse" in name or "glimmer" in name:
+            return "muse"
+        if "qwen4" in name or "qwen3" in name:
+            return "qwen"
+        return "generic"
+
+    @classmethod
+    def artifact_compat(cls, model):
+        """Can this engine version actually load this .ninfer artifact?
+
+        Returns (ok, message). 1.x engines only know v2 containers; 2.x only
+        loads v3 (a v2 file aborts with "NInfer v2 artifact is not supported"
+        before any weights are touched). Callers use this to refuse up-front
+        and to keep the workbench from advertising an unloadable model.
+        """
+        if not model:
+            return False, "No *.ninfer model found."
+        info = cls.artifact_info(model)
+        ver = info.get("version")
+        if not ver:
+            return False, (f"{os.path.basename(model)} is not a readable NInfer container "
+                           "(missing the NINFER header/manifest).")
+        eng = cls.engine_version()
+        name = os.path.basename(model)
+        if eng >= (2, 0) and ver < NINFER_ARTIFACT_MIN_VERSION:
+            return False, (f"{name} is a v{ver} NInfer artifact; the {eng[0]}.{eng[1]} engine "
+                           f"only loads v{NINFER_ARTIFACT_MIN_VERSION}. Re-convert the GGUF with "
+                           "the gguf-ninfer-tool 2.2 that ships with the 2.0 release "
+                           "(upgrade_ninfer_v2_to_v3.py only covers the seven official v2 "
+                           "inputs). The artifact was left untouched.")
+        if eng and eng < (2, 0) and ver > 2:
+            return False, (f"{name} is a v{ver} NInfer artifact; the {eng[0]}.{eng[1]} engine "
+                           "only loads v2. Drop the 2.0 engine into engine/ninfer-2.0/.")
+        return True, ""
+
+    @classmethod
+    def preview_profile(cls, model=None):
+        """What profile would start now? For /api/models cards and logs."""
+        model = model or cls.find_model()
+        info = cls.artifact_info(model) if model else {}
+        ok, msg = cls.artifact_compat(model) if model else (False, "No *.ninfer model found.")
+        engine = cls.find_engine()
+        label = ""
+        argv = []
+        if not engine:
+            ok, msg = False, ("ninfer-serve.exe not found. Drop the 2.0 multi-arch package into "
+                              "custom_nodes/BSAI-FLUX3-ComfyUI/engine/ninfer-2.0/ or set "
+                              "BSAI_NINFER_ENGINE_DIR.")
+        if ok and engine:
+            try:
+                argv, label = cls.launch_profile(engine, model, cls._active_port or 0)
+            except Exception as e:
+                ok, msg = False, f"launch_profile failed: {e}"
+        return {
+            "engine_version": ".".join(str(v) for v in cls.engine_version()),
+            "model": os.path.basename(model) if model else "",
+            "model_path": str(model) if model else None,
+            "artifact_version": info.get("version"),
+            "family": cls.model_family(model, info) if model else "",
+            "loadable": ok,
+            "reason": msg,
+            "profile": label,
+            "argv": argv,
+            "port": cls._active_port or 0,
+            "live": bool(cls._active_port and cls._proc is not None
+                         and cls._proc.poll() is None),
+        }
+
+    @classmethod
+    def launch_profile(cls, engine, model, port):
+        """Build (argv, profile_label) for this engine version + artifact.
+
+        2.x profiles come straight from the upstream ninfer-actkv 2.0 recipes:
+          - Muse-Glimmer 1.5 30B: 512K context, int8 KV + KVMem (36,834-token
+            device window + 12 GiB host tier), DFlash2 7 drafts, vision and the
+            token embedding in mapped host RAM — the "16G 卡跑 512K" recipe.
+          - Qwen4-35B-A3B: host experts with an auto GPU cache, rk8v4 KV,
+            4096 KV positions resident, DFlash2 4 drafts, automatic prefill
+            chunk (1024 in 2.0, up from the fixed 256 of 1.9).
+          - generic: safe defaults plus whatever components the artifact carries.
+        1.x keeps the historical 32K fp8 argument set — its CLI has no KVMem,
+        no --expert-residency and no dflash2.
+        """
+        info = cls.artifact_info(model)
+        fam = cls.model_family(model, info)
+        comps = info.get("components") or set()
+        has_vision = "vision" in comps
+        has_dflash2 = "dflash2" in comps
+        has_mtp = "mtp" in comps
+        model_id = info.get("model_id") or ("bsai-" + fam)
+        ver = cls.engine_version()
+        args = [engine, model, "--host", NINFER_HOST, "--port", str(port),
+                "--model-id", model_id]
+        if ver < (2, 0):
+            args += ["--max-context", "32768", "--kv-capacity", "32768",
+                     "--max-concurrency", "1", "--kv-dtype", "fp8",
+                     "--default-max-tokens", "32768"]
+            if has_vision:
+                args.append("--vision")
+            if not NINFER_THINKING:
+                args.append("--no-thinking")
+            return args, f"1.x/{fam}"
+        if fam == "muse":
+            args += ["--max-context", str(NINFER_MUSE_CTX),
+                     "--kv-dtype", "int8",
+                     "--kvmem-budget", "36834", "--kvmem-gen-reserve", "2048",
+                     "--kvmem-host-mib", str(NINFER_MUSE_HOST_KV_MIB), "--kvmem-keep",
+                     "--embedding-residency", "host", "--device-state-slots", "0"]
+            # prefill 分块：上游 16G 配方固定 256（128 的整数倍）。大显存机器可以
+            # 用 BSAI_NINFER_PREFILL_CHUNK=1024 换预填充速度，峰值显存也会更高。
+            _chunk = os.environ.get("BSAI_NINFER_PREFILL_CHUNK", "").strip() or "256"
+            if _chunk.isdigit():
+                args += ["--prefill-chunk", _chunk]
+            if has_vision:
+                args += ["--vision", "--vision-residency", "overlay",
+                         "--vision-max-merged", "16384"]
+            if has_dflash2:
+                args += ["--spec", "dflash2", "--draft-tokens", "7",
+                         "--draft-kv-dtype", "bf16"]
+            elif has_mtp:
+                args += ["--spec", "mtp", "--draft-tokens", "3"]
+            args += ["--temperature", "1.0", "--top-p", "0.95", "--top-k", "64",
+                     "--min-p", "0.0"]
+            if not NINFER_THINKING:
+                args.append("--no-thinking")
+            return args, ("2.x/muse/512K" + ("/vision" if has_vision else "")
+                          + ("/dflash2" if has_dflash2 else ""))
+        if fam == "qwen":
+            args += ["--max-context", str(NINFER_CTX),
+                     "--expert-residency", "host", "--expert-cache-mib", "auto",
+                     "--kv-dtype", "rk8v4",
+                     "--kv-resident", "4096", "--host-kv-mib", "8192",
+                     # 专家挂在主机内存时 Windows 上默认是 eager 解码，--cuda-graph
+                     # 才会把 decode 也套上 CUDA Graph（2.0 的提速主要靠这一步）。
+                     "--cuda-graph"]
+            if has_vision:
+                args += ["--vision", "--vision-residency", "overlay",
+                         "--vision-max-merged", "16384"]
+            if has_dflash2:
+                args += ["--spec", "dflash2", "--draft-tokens", "4",
+                         "--draft-kv-dtype", "bf16"]
+            elif has_mtp:
+                args += ["--spec", "mtp", "--draft-tokens", "3"]
+            args += ["--temperature", "0.9", "--top-p", "0.95", "--top-k", "20",
+                     "--min-p", "0.0", "--presence-penalty", "0.3"]
+            if not NINFER_THINKING:
+                args.append("--no-thinking")
+            return args, ("2.x/qwen/KVMem" + ("/vision" if has_vision else "")
+                          + ("/dflash2" if has_dflash2 else ""))
+        args += ["--max-context", str(min(NINFER_CTX, 32768)),
+                 "--default-max-tokens", str(min(NINFER_CTX, 32768))]
+        if has_vision:
+            args += ["--vision", "--vision-residency", "overlay"]
+        if has_dflash2:
+            args += ["--spec", "dflash2", "--draft-tokens", "4"]
+        elif has_mtp:
+            args += ["--spec", "mtp", "--draft-tokens", "3"]
+        if not NINFER_THINKING:
+            args.append("--no-thinking")
+        return args, ("2.x/generic" + ("/vision" if has_vision else ""))
+
+    @classmethod
+    def profile(cls):
+        """Current launch profile label + engine version, for the workbench."""
+        vers = ".".join(str(v) for v in (cls._engine_version or (0, 0)))
+        return {
+            "engine_version": vers,
+            "profile": cls._active_profile,
+            "model": os.path.basename(cls._active_model_path or ""),
+            "port": cls._active_port,
+        }
 
     # ---------- ensure running (auto-start + wait) ----------
     @classmethod
@@ -2140,13 +2430,13 @@ class NInferManager:
                 sm = getattr(cls, "_engine_cap", 0) or 0
                 if sm and 75 <= sm <= 89 and not os.path.exists(os.path.join(
                         cls.engine_dir() or "", "ninfer-sm%d" % sm, "ninfer-serve.exe")):
-                    return False, ("This GPU has compute capability sm_%d, but NInfer upstream ships only the "
-                                   "ninfer-sm89 / ninfer-sm120 builds (there is no sm_%d version); a "
-                                   "cross-generation binary aborts right after loading. On this machine use "
-                                   "the 'llama.cpp (local GGUF)' backend of the BSAI Qwen/Prompt nodes - "
-                                   "matching GGUF weights are already under models/LLM - or place a self-built "
-                                   "ninfer-sm%d/ninfer-serve.exe in the engine folder."
-                                   % (sm, sm, sm))
+                    return False, ("This GPU has compute capability sm_%d, but only legacy NInfer 1.x "
+                                   "per-architecture builds (ninfer-sm89 / ninfer-sm120) were found, and a "
+                                   "cross-generation binary aborts right after loading. Drop the 2.0 "
+                                   "multi-arch package (engine/ninfer-2.0/, sm_75/80/86/89/120a in one "
+                                   "binary) into custom_nodes/BSAI-FLUX3-ComfyUI/engine/, or use the "
+                                   "'llama.cpp (local GGUF)' backend of the BSAI Qwen/Prompt nodes."
+                                   % sm)
                 return False, ("ninfer-serve.exe not found. The NInfer engine is too large to ship with the "
                                "plugin: install the ComfyUI-AIManzi-MultimodalPrompt plugin (it bundles "
                                "engine/), or put the engine/ folder into "
@@ -2154,6 +2444,11 @@ class NInferManager:
             model = target or cls.find_model()
             if not model:
                 return False, "No *.ninfer model found. Put the .ninfer model under ComfyUI/models/LLM."
+            # 2.x 只认 v3 产物：v2 会以 "NInfer v2 artifact is not supported" 在
+            # 加载权重前就退出，这里先读容器头把话说清楚，别让用户等一次崩溃再看日志。
+            _ok, _why = cls.artifact_compat(model)
+            if not _ok:
+                return False, _why
             # Switching models: stop the current engine first.
             if cls._proc is not None and cls._proc.poll() is None:
                 if cls._active_model_path != model:
@@ -2166,15 +2461,10 @@ class NInferManager:
             # still holding VRAM (otherwise the new launch fails with OOM).
             cls._kill_orphans()
             cls._release_comfy_vram()
-            command = [
-                engine, model,
-                "--host", NINFER_HOST, "--port", str(port),
-                "--max-context", "32768", "--kv-capacity", "32768",
-                "--max-concurrency", "1", "--kv-dtype", "fp8",
-                "--default-max-tokens", "32768",
-                "--vision", "--no-thinking",
-            ]
+            command, profile = cls.launch_profile(engine, model, port)
+            cls._active_profile = profile
             cls._active_model_path = model
+            print(f"[BSAI-LLM-Strata] NInfer 启动档位: {profile} | {os.path.basename(model)}")
             engine_root = cls.engine_dir() or ""
             env = os.environ.copy()
             env["PATH"] = (os.path.dirname(engine) + os.pathsep
