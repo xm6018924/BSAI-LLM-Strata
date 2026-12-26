@@ -5257,16 +5257,18 @@ HY4_BASE_URL = f"http://{HY4_HOST}:{HY4_PORT}/v1"
 HY4_MODEL_DIR = os.path.join(folder_paths.models_dir, "LLM", "Hy4.1-Flash")
 HY4_FAMILY = "hy4-flash"
 HY4_TAG = "hy4-flash-"
-HY4_DEFAULT_BUILD = "SQ-64"
+HY4_DEFAULT_BUILD = "IQ2_CH"
+#: 0.2.43 起 Hy4.1-Flash 只发 AngelSlim GGUF：每档两片（shard1 主干+专家 / shard2 共享 Engram）。
 HY4_BUILD_FILES = {
-    "SQ-64": "Hy4-Flash-SQ-64.strata",
-    "SQ-96": "Hy4-Flash-SQ-96.strata",
-    "SQ-128": "Hy4-Flash-SQ-128.strata",
+    "IQ2_CH": "Hy4.1-flash-IQ2_CH-00001-of-00002.gguf",
+    "IQ2_AH": "Hy4.1-flash-IQ2_AH-00001-of-00002.gguf",
+    "Q4_K_M": "Hy4.1-flash-Q4_K_M-00001-of-00002.gguf",
 }
-HY4_BUILD_GIB = {"SQ-64": 62.03, "SQ-96": 89.58, "SQ-128": 113.65}
+HY4_BUILD_EXTRA = {b: (f"Hy4.1-flash-{b}-00002-of-00002.gguf",) for b in HY4_BUILD_FILES}
+HY4_BUILD_GIB = {"IQ2_CH": 117.44, "IQ2_AH": 125.73, "Q4_K_M": 156.79}
 HY4_SIDECARS = {
-    "engram": "Hy4-Flash-Engram-Q8.strata",
-    "vision": "Hy4-Flash-Vision.strata",
+    "drafter": "Hy4.1-flash-DFly2.1-Q8_0.gguf",
+    "vision": "mmproj-Hy4.1-flash-bf16.gguf",
     "tokenizer": "tokenizer.json",
 }
 
@@ -5386,6 +5388,7 @@ class _ShapeTierManager:
     MODEL_DIR = ""
     DEFAULT_BUILD = ""
     BUILD_FILES: dict = {}
+    BUILD_EXTRA: dict = {}
     BUILD_GIB: dict = {}
     SIDECARS: dict = {}
 
@@ -5403,7 +5406,10 @@ class _ShapeTierManager:
         for f in names:
             for build, fname in cls.BUILD_FILES.items():
                 if f.lower() == fname.lower():
-                    found[build] = os.path.join(cls.MODEL_DIR, f)
+                    # 多片 GGUF（Hy4 每档两片）两片齐了才算这一档完整。
+                    if all(x.lower() in {n.lower() for n in names}
+                           for x in cls.BUILD_EXTRA.get(build, ())):
+                        found[build] = os.path.join(cls.MODEL_DIR, f)
                     break
         if not found:
             return None, None
@@ -5490,7 +5496,9 @@ class _ShapeTierManager:
             return True, f"already_running ({cls._active_build or target or '?'})"
 
         if not target:
-            need = [cls.BUILD_FILES[cls.DEFAULT_BUILD]] + list(cls.SIDECARS.values())
+            need = ([cls.BUILD_FILES[cls.DEFAULT_BUILD]]
+                    + list(cls.BUILD_EXTRA.get(cls.DEFAULT_BUILD, ()))
+                    + list(cls.SIDECARS.values()))
             return False, (f"No {cls.TITLE} main pack found under {cls.MODEL_DIR}/. "
                            f"Expected: {', '.join(need)}")
 
@@ -5592,6 +5600,7 @@ class Hy4Manager(_ShapeTierManager):
     MODEL_DIR = HY4_MODEL_DIR
     DEFAULT_BUILD = HY4_DEFAULT_BUILD
     BUILD_FILES = HY4_BUILD_FILES
+    BUILD_EXTRA = HY4_BUILD_EXTRA
     BUILD_GIB = HY4_BUILD_GIB
     SIDECARS = HY4_SIDECARS
 

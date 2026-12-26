@@ -323,17 +323,21 @@ GLIMMER_ENGINE_EXES = ("strata-glimmer.exe", "strata-glimmer")
 HY4_FAMILY = "hy4-flash"
 HY4_TAG = "hy4-flash-"
 HY4_MODEL_DIR = "Hy4.1-Flash"
-HY4_DEFAULT_BUILD = "SQ-64"
+HY4_DEFAULT_BUILD = "IQ2_CH"
+# 0.2.43 起 Hy4.1-Flash 只发 AngelSlim GGUF：每档两片（shard1 主干+专家 / shard2 共享 Engram，
+# 三档同一份 63,360,616,128 B）。旧 Hy4.0 的 SQ-64/96/128 .strata 只做本机兼容读，不再提供下载。
 HY4_BUILD_FILES = {
-    "SQ-64": "Hy4-Flash-SQ-64.strata",
-    "SQ-96": "Hy4-Flash-SQ-96.strata",
-    "SQ-128": "Hy4-Flash-SQ-128.strata",
+    "IQ2_CH": "Hy4.1-flash-IQ2_CH-00001-of-00002.gguf",
+    "IQ2_AH": "Hy4.1-flash-IQ2_AH-00001-of-00002.gguf",
+    "Q4_K_M": "Hy4.1-flash-Q4_K_M-00001-of-00002.gguf",
 }
-HY4_BUILD_GIB = {"SQ-64": 62.03, "SQ-96": 89.58, "SQ-128": 113.65}
-#: 侧车：Engram（所有 build 共用的专家分片）、Vision（视觉），外加 GGUF 侧 tokenizer.json。
+HY4_BUILD_EXTRA = {
+    build: (f"Hy4.1-flash-{build}-00002-of-00002.gguf",) for build in HY4_BUILD_FILES
+}
+HY4_BUILD_GIB = {"IQ2_CH": 117.44, "IQ2_AH": 125.73, "Q4_K_M": 156.79}
 HY4_SIDECARS = {
-    "engram": "Hy4-Flash-Engram-Q8.strata",
-    "vision": "Hy4-Flash-Vision.strata",
+    "drafter": "Hy4.1-flash-DFly2.1-Q8_0.gguf",
+    "vision": "mmproj-Hy4.1-flash-bf16.gguf",
     "tokenizer": "tokenizer.json",
 }
 HY4_ENGINE_EXES = ("strata-hy4.exe", "strata-hy4")
@@ -367,14 +371,15 @@ SHAPE_TIERS = {
         "dir": HY4_MODEL_DIR,
         "default": HY4_DEFAULT_BUILD,
         "build_files": HY4_BUILD_FILES,
+        "build_extra": HY4_BUILD_EXTRA,
         "build_gib": HY4_BUILD_GIB,
         "sidecars": HY4_SIDECARS,
         "exes": HY4_ENGINE_EXES,
         "port": HY4_PORT,
         "engine": "strata-hy4",
-        "hint": ("腾讯 220B-A12B MoE（12B 激活）· .strata 包 + Engram 专家分片 + Vision 视觉分片 · "
-                 "strata-hy4 引擎 · DFly2.1 无损草稿默认开 · 默认 128K（可到 1M）· "
-                 "SQ-64 需 64GB 内存、显存不足部分从 SSD 读"),
+        "hint": ("腾讯 220B-A12B MoE（12B 激活）· AngelSlim GGUF 两片装（IQ2_CH 117.4GiB / IQ2_AH 125.7 / Q4_K_M 156.8，"
+                 "shard2 三档共享 59GiB）· DFly2.1 草稿 + mmproj-BF16 视觉 · strata-hy4 引擎 · "
+                 "默认 128K（可到 1M）· IQ2_CH 需 64GB 内存、12GB 卡即可起，放不下的专家走 SSD"),
     },
     "nemochonk": {
         "title": "Mistral 5 Nano NemoChonk 95B-A7B",
@@ -1148,7 +1153,11 @@ def shape_tier_model(key):
             files = {}
         for build, fname in spec["build_files"].items():
             hit = files.get(fname.lower())
-            if hit is not None:
+            if hit is None:
+                continue
+            # 多片 GGUF（Hy4 每档两片）必须两片都在才算这一档可用，否则切档会在引擎侧报缺片。
+            extra = spec.get("build_extra", {}).get(build, ())
+            if all(x.lower() in files for x in extra):
                 found[build] = hit
         for name, fname in spec["sidecars"].items():
             rel = fname.replace("\\", "/")
@@ -1178,7 +1187,9 @@ def shape_tier_model(key):
         "available_builds": sorted(found.keys()),
         "sidecars": sidecars,
         "missing_sidecars": missing,
-        "expected_files": [spec["build_files"][spec["default"]]] + list(spec["sidecars"].values()),
+        "expected_files": ([spec["build_files"][spec["default"]]]
+                           + list(spec.get("build_extra", {}).get(spec["default"], ()))
+                           + list(spec["sidecars"].values())),
     }
     _SHAPE_TIER_CACHE[key] = {"at": now, "item": item}
     return item
