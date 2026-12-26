@@ -75,8 +75,8 @@
     }
   ],
   "verify": {
-    "at": "2026-12-26 13:16:22",
-    "ok": true,
+    "at": "2026-12-26 19:58:08",
+    "ok": false,
     "checks": [
       {
         "name": "Strata-0.1.89 工作台 app.js",
@@ -220,8 +220,8 @@
       },
       {
         "name": "strata_manager.py 与补丁一致",
-        "ok": true,
-        "detail": "与补丁一致"
+        "ok": false,
+        "detail": "现网 344197 B / 补丁 326896 B"
       },
       {
         "name": "basalt_ui_proxy.py 与补丁一致",

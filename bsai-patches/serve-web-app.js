@@ -1714,8 +1714,14 @@ function highlightCurrentModel(model) { paintModelState(model); }
 
 async function switchModel(model) {
   const shown = labelOf(model);
+  const key = String(model).split(":")[0];
   const port = modelPortOf(model);
-  const land = MODEL_LAND[String(model).split(":")[0]] || 0;
+  const land = MODEL_LAND[key] || 0;
+  // NInfer 2.0 的端口是引擎自己挑的，切换那一刻还不知道会落到哪个端口：
+  // 传 port=0 让管理器现答（/api/ready 会用 NInferManager 的实时端口）。
+  const probePort = key === "ninfer" ? 0 : port;
+  // NInfer 只有 OpenAI 接口、没有自带网页：就绪后回管理器工作台，别跳到引擎端口看空白。
+  const selfUI = key === "ninfer";
   const isDeepseek = String(model).indexOf("deepseek") === 0;
   const eta = isDeepseek
     ? "DeepSeek 整包重载约 2–4 分钟（实测约 3 分 20 秒）：要把十几 GB 热点专家重新读进内存，期间对话会中断"
@@ -1789,7 +1795,7 @@ async function switchModel(model) {
       cur = st.current;
     } catch (e) {}
     try {
-      const rq = await fetch(`${MANAGER_URL}/api/ready?port=${port}&land=${land}`, {cache: "no-store"});
+      const rq = await fetch(`${MANAGER_URL}/api/ready?port=${probePort}&land=${land}`, {cache: "no-store"});
       ready = !!(await rq.json()).ready;
     } catch (e) {}
 
@@ -1801,9 +1807,11 @@ async function switchModel(model) {
     }
 
     if (cur === model && ready) {
-      phaseEl.textContent = "已就绪，正在打开工作台…";
+      phaseEl.textContent = selfUI ? "已就绪，正在回到工作台…" : "已就绪，正在打开工作台…";
       setTimeout(() => {
-        window.location.href = `http://127.0.0.1:${land || port}/?_=${Date.now()}`;
+        window.location.href = selfUI
+          ? `${MANAGER_URL}/workbench?_=${Date.now()}`
+          : `http://127.0.0.1:${land || port}/?_=${Date.now()}`;
       }, 300);
       return;
     }
@@ -1848,7 +1856,7 @@ const BS_MODELS = {
   "basalt": "🪨 Basalt (.basalt)",
   "glimmer": "✨ Muse Glimmer 1.5 · 30B",
   "glimmer-nsfw": "🔓 Muse Glimmer 30B · NSFW 最开放",
-  "ninfer": "⚡ NInfer 2.0 · KVMem 512K",
+  "ninfer": "⚡ NInfer 2.0 · Muse 30B · 512K · 视觉+视频",
   "hy4": "🔥 腾讯 Hy4.1-Flash · 220B-A12B",
   "nemochonk": "🐋 Mistral 5 Nano · NemoChonk 95B-A7B",
 };

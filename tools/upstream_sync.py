@@ -520,7 +520,7 @@ def patch_control(control: Path, in_use: bool = True) -> list[str]:
 # 第三项是「正本必须有的能力标记」：旧管理器只有 Q2_0/IQ2_XS/IQ3_XXS/IQ3_S 四档，
 # 没有 "basalt" 也没有切换锁，所以缺标记 = 旧版，可以安全覆盖。
 ROOT_PATCHED = (
-    ("serve-bsai-model-manager.py", "Strata/bsai_model_manager.py", ('"basalt"', "_SWITCH_LOCK")),
+    ("serve-bsai-model-manager.py", "Strata/bsai_model_manager.py", ('"basalt"', "_SWITCH_LOCK", '"ninfer"')),
     ("plugin-strata_manager.py", "strata_manager.py", ()),
     ("plugin-basalt_ui_proxy.py", "basalt_ui_proxy.py", ()),
 )

@@ -1765,15 +1765,19 @@ if errorlevel 1 pause
 # It consumes *.ninfer models from ComfyUI/models/LLM. BSAI plugins talk to it
 # through the same OpenAI-compatible protocol as Strata.
 #
-# Port policy: NInfer listens on a DYNAMIC port starting at NINFER_PORT (8081).
-# 8081 is often already taken by a user's other Strata instance (e.g. the C:\
-# install), so the manager scans upward for the first free port and remembers
-# it for the rest of the session. All BSAI plugins must call NInferManager
+# Port policy: NInfer listens on a DYNAMIC port starting at NINFER_PORT.
+# 起始端口不能是 8081/8082：BSAI 工作台的管理器自己占 8081，Flint 固定 8082，
+# Glimmer 8089 / Hy4 8090 / NemoChonk 8091 —— 从 8082 起扫会把引擎塞进别人的固定口，
+# 等那个档一启动就直接撞端口。所以默认从各档之后（8092）开始扫，可用
+# BSAI_NINFER_PORT 覆盖。All BSAI plugins must call NInferManager
 # (via ensure_running / chat / base_url) instead of hard-coding a port.
 # ---------------------------------------------------------------------------
 NINFER_HOST = "127.0.0.1"
-NINFER_PORT = 8081
-NINFER_PORT_RANGE = 100  # 扫 8081..8180：Windows 会把成段端口留给 Hyper-V/WSL（排除范围），
+try:
+    NINFER_PORT = int(os.environ.get("BSAI_NINFER_PORT", "8092"))
+except ValueError:
+    NINFER_PORT = 8092
+NINFER_PORT_RANGE = 100  # 扫 8092..8191：Windows 会把成段端口留给 Hyper-V/WSL（排除范围），
                          # 落在排除段里 bind 会直接失败，窗口放宽才能绕开
 NINFER_BASE_URL = f"http://{NINFER_HOST}:{NINFER_PORT}/v1"
 
@@ -2019,6 +2023,24 @@ class NInferManager:
         return cls._engine_version
 
     @staticmethod
+    def _scan_manifest(f, limit=64 * 1024 * 1024):
+        """Find and decode the plain-JSON manifest of a v4 container.
+
+        v4 (converter "ninfer-v4") keeps the object-name table and TOC right after
+        the 32-byte header, so the manifest offset varies per artifact; it is still
+        plain UTF-8 JSON though, starting at `{"components"`. Scan the header
+        region and let the JSON decoder find the object end.
+        """
+        f.seek(0)
+        blob = f.read(limit)
+        idx = blob.find(b'{"components"')
+        if idx < 0:
+            return None
+        text = blob[idx:].decode("utf-8", "replace")
+        man, _end = json.JSONDecoder().raw_decode(text)
+        return man
+
+    @staticmethod
     def artifact_info(path):
         """Read a .ninfer container header: format version, model id, components.
 
@@ -2028,27 +2050,62 @@ class NInferManager:
         Muse vision/dflash2 components, which is what the launch profile needs to
         know before deciding on --vision / --spec.
         """
-        info = {"version": 0, "model_id": "", "components": set(), "error": None}
+        info = {"version": 0, "model_id": "", "metadata_name": "", "components": set(),
+                "arch": "", "is_moe": False, "error": None}
         try:
             with open(path, "rb") as f:
-                head = f.read(16)
+                head = f.read(32)
                 if len(head) < 16 or head[:6] != b"NINFER":
                     info["error"] = "not a NInfer container (magic mismatch)"
                     return info
                 info["version"] = head[7]
-                jlen = int.from_bytes(head[8:16], "little")
-                if jlen <= 0 or jlen > 64 * 1024 * 1024:
-                    info["error"] = f"manifest length out of range ({jlen})"
-                    return info
-                raw = f.read(jlen)
-            man = json.loads(raw.decode("utf-8", "replace"))
+                man = None
+                if info["version"] >= 4:
+                    # v4 把 manifest 藏在名字表/TOC 之后（偏移不再固定），并带
+                    # converter="ninfer-v4"。它在文件头部几 MB 内仍是一段明文 JSON，
+                    # 所以直接扫描 `{"components"` 再按长度解析，别按固定偏移硬读。
+                    man = NInferManager._scan_manifest(f)
+                    if man is None:
+                        info["error"] = "v4 manifest not found in the header region"
+                        return info
+                if man is None:
+                    jlen = int.from_bytes(head[8:16], "little")
+                    if jlen <= 0 or jlen > 64 * 1024 * 1024:
+                        info["error"] = f"manifest length out of range ({jlen})"
+                        return info
+                    # v3 在长度字段之后多出 16 字节内容摘要，JSON 从偏移 32 开始；
+                    # v2 没有摘要，JSON 紧接偏移 16。读错偏移会把整段 manifest 解析成乱码，
+                    # 表现为 "components 为空 / model_id 为空 / 族判定落到 generic"。
+                    off = 32 if info["version"] >= 3 else 16
+                    if len(head) < off:
+                        head += f.read(off - len(head))
+                    f.seek(off)
+                    raw = f.read(jlen)
+                    man = json.loads(raw.decode("utf-8", "replace"))
+            info["metadata_name"] = str((man.get("metadata") or {}).get("name") or "")
             info["model_id"] = str((man.get("identity") or {}).get("model_id") or "")
             comps = set()
+            cdict = man.get("components")
+            if isinstance(cdict, dict):          # v3：{"components": {"text": {...}}}
+                comps.update(str(k) for k in cdict)
             for obj in man.get("objects") or ():
                 name = str(obj.get("name") or "")
                 if "/" in name:
                     comps.add(name.split("/", 1)[0])
             info["components"] = comps
+            # v3 把文本塔配置放在 components.text.config；用来区分 MoE 与稠密：
+            # MoE 走 --expert-residency/--kv-resident，稠密给这些参数没有意义。
+            cfg = {}
+            if isinstance(cdict, dict) and isinstance(cdict.get("text"), dict):
+                _t = cdict["text"].get("config")
+                if isinstance(_t, dict):
+                    cfg = _t
+            if not cfg and isinstance(man.get("config"), dict):
+                cfg = man["config"]
+            tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+            info["arch"] = str(tc.get("model_type") or "")
+            info["is_moe"] = bool(tc.get("num_experts") or tc.get("num_local_experts")
+                                  or tc.get("moe_intermediate_size"))
         except Exception as e:
             info["error"] = f"{type(e).__name__}: {e}"
         return info
@@ -2230,14 +2287,19 @@ class NInferManager:
     # ---------- launch profile ----------
     @staticmethod
     def model_family(model_path, info=None):
-        """'muse' / 'qwen' / 'generic' from the artifact identity or file name."""
-        ident = ""
-        if info:
-            ident = str(info.get("model_id") or "")
+        """'muse' / 'qwen' / 'generic' from the artifact identity or file name.
+
+        v3 容器把模型名放在 metadata.name、架构放在 components.text.config.model_type，
+        identity 一般是 null；只看 identity 会让 Bonsai/Qwen 系全落到 generic 档。
+        """
+        info = info or {}
+        ident = " ".join(str(info.get(k) or "") for k in ("model_id", "metadata_name"))
         name = (ident + " " + os.path.basename(model_path or "")).lower()
+        arch = str(info.get("arch") or "").lower()
         if "muse" in name or "glimmer" in name:
             return "muse"
-        if "qwen4" in name or "qwen3" in name:
+        if ("qwen" in name or "qwen" in arch or arch.startswith("qwen")
+                or "bonsai" in name or "ternary" in name):
             return "qwen"
         return "generic"
 
@@ -2324,7 +2386,10 @@ class NInferManager:
         has_vision = "vision" in comps
         has_dflash2 = "dflash2" in comps
         has_mtp = "mtp" in comps
-        model_id = info.get("model_id") or ("bsai-" + fam)
+        # v3 的 identity 为 null，模型名在 metadata.name（如 ternary-bonsai-2-27b）；
+        # 用它当 --model-id，/v1/models 里看到的就是真名，而不是笼统的 bsai-qwen。
+        model_id = (info.get("model_id") or info.get("metadata_name")
+                    or ("bsai-" + fam))
         ver = cls.engine_version()
         args = [engine, model, "--host", NINFER_HOST, "--port", str(port),
                 "--model-id", model_id]
@@ -2363,6 +2428,25 @@ class NInferManager:
             return args, ("2.x/muse/512K" + ("/vision" if has_vision else "")
                           + ("/dflash2" if has_dflash2 else ""))
         if fam == "qwen":
+            # 稠密（如 Ternary-Bonsai-2 27B / PQ2 三元）：没有专家可驻留，
+            # --expert-residency / --expert-cache-mib / --kv-resident 全部无意义，
+            # 硬塞只会让引擎按 MoE 口径分配显存。给 int8 KV + 自动容量即可。
+            if not info.get("is_moe"):
+                args += ["--max-context", str(NINFER_CTX), "--kv-dtype", "int8"]
+                if has_vision:
+                    args += ["--vision", "--vision-residency", "overlay",
+                             "--vision-max-merged", "16384"]
+                if has_dflash2:
+                    args += ["--spec", "dflash2", "--draft-tokens", "4",
+                             "--draft-kv-dtype", "bf16"]
+                elif has_mtp:
+                    args += ["--spec", "mtp", "--draft-tokens", "3"]
+                args += ["--temperature", "0.7", "--top-p", "0.9", "--top-k", "20",
+                         "--min-p", "0.0"]
+                if not NINFER_THINKING:
+                    args.append("--no-thinking")
+                return args, ("2.x/qwen-dense/int8KV" + ("/vision" if has_vision else "")
+                              + ("/dflash2" if has_dflash2 else ""))
             args += ["--max-context", str(NINFER_CTX),
                      "--expert-residency", "host", "--expert-cache-mib", "auto",
                      "--kv-dtype", "rk8v4",

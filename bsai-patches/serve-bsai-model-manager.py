@@ -278,9 +278,20 @@ MODELS = {
                      "desc": "Meta Muse-Glimmer 1.5 30B NSFW 最开放版（CHiPS-Abliterated · strata-glimmer 8089）"},
     "hy4": {"json": None, "desc": "腾讯 Hy4.1-Flash 220B-A12B（strata-hy4 8090）"},
     "nemochonk": {"json": None, "desc": "Mistral 5 Nano NemoChonk 95B-A7B（strata-nemochonk 8091）"},
+    "ninfer": {"json": None,
+               "desc": "⚡ NInfer 2.0 · KVMem（ninfer-actkv-2.0 · 多架构单包 · 只认 v3 产物）"},
 }
 
 # ------------------------------------------------------------------
+# NInfer 2.0（ninfer-actkv-2.0 · CUDA 13 多架构单包）档位
+# 引擎版本 / 产物容器版本 / 启动参数全部由插件侧 NInferManager.preview_profile() 现算，
+# 这里不复制一份参数表：2.0 的 KVMem/512K/DFlash2 只在 strata_manager 里维护。
+# 端口是引擎自己挑的（管理器占着 8081，8082/8083… 也都被各档占着），
+# 所以卡片上的 port 一律取实时值，静态表只做兜底。
+NINFER_LABEL = "⚡ NInfer 2.0 · KVMem 512K"
+NINFER_FALLBACK_PORT = 8092
+#: NInfer 只提供 OpenAI 接口、没有自带网页：切完回管理器工作台，不要跳到引擎端口。
+NINFER_HAS_WEB = False
 # Meta Muse-Glimmer 1.5 30B 权重目录（strata-glimmer 引擎）
 # 规格对齐上游 strata_control/glimmer_family.py：30B dense 多模态，Apache-2.0，
 # 默认 128K 上下文（最大 1M），ViT-G/14 mmproj 视觉侧车 + DFlash-2 投机解码侧车。
@@ -1260,6 +1271,49 @@ def shape_tier_model(key):
     return item
 
 
+def ninfer_model():
+    """NInfer 2.0 档位：引擎/产物/档位参数全部问 NInferManager，不在管理器里重写一份。
+
+    NInferManager.preview_profile() 给的是「现在点下去会发生什么」：
+      loadable=False  → 引擎缺失或产物是 v2 容器（2.0 只认 v3），reason 直接给人看；
+      live=True       → 引擎已经在跑了，port 是真在听的那个（引擎自选，不是静态表）。
+    """
+    sm = _import_strata_manager()
+    NM = sm.NInferManager
+    prof = NM.preview_profile()
+    model = prof.get("model") or ""
+    port = int(prof.get("port") or 0)
+    live = bool(prof.get("live")) and port > 0
+    loadable = bool(prof.get("loadable"))
+    size_gb = None
+    try:
+        p = prof.get("model_path")
+        if p and os.path.isfile(p):
+            size_gb = round(os.path.getsize(p) / (1024 ** 3), 2)
+    except Exception:
+        pass
+    if live:
+        desc = f"运行中 @{port} · {prof.get('profile') or '2.x'}"
+    elif loadable:
+        desc = f"{prof.get('profile') or '2.x'} · 产物 {model}"
+    else:
+        desc = f"NInfer 2.0 · 不可用：{prof.get('reason') or '未知原因'}"
+    argv = list(prof.get("argv") or [])
+    return {
+        "label": NINFER_LABEL, "desc": desc,
+        "hint": ("引擎 {0} · 族 {1} · 容器 v{2} · 端口由引擎自选\n{3}".format(
+            prof.get("engine_version") or "?", prof.get("family") or "?",
+            prof.get("artifact_version"), " ".join(argv))),
+        "ready": bool(live or loadable),
+        "model_dir": "ninfer", "model_file": model, "size_gb": size_gb,
+        "profile": prof.get("profile"), "port": port, "live": live,
+        "loadable": loadable, "reason": prof.get("reason"),
+        "engine_version": prof.get("engine_version"),
+        "artifact_version": prof.get("artifact_version"),
+        "family": prof.get("family"), "argv": argv,
+    }
+
+
 def all_models():
     """MODELS + 动态发现的 DeepSeek 变体，结构保持一致，前端直接渲染。"""
     models = {k: dict(v) for k, v in MODELS.items()}
@@ -1309,6 +1363,15 @@ def all_models():
             })
         except Exception as e:
             print(f"[BSAI Manager] {key} 权重扫描失败, 退回固定档: {e}")
+
+    # NInfer 2.0：引擎/产物/端口都由 NInferManager 现算。这一档探测失败（缺引擎、
+    # 产物不可读）也不能把整个档位列表带崩——宁可显示「不可用 + 原因」。
+    try:
+        models["ninfer"].update(ninfer_model())
+    except Exception as e:
+        print(f"[BSAI Manager] NInfer 档位扫描失败, 退回固定档: {e}")
+        models["ninfer"].update({"label": NINFER_LABEL, "ready": False,
+                                 "reason": f"{type(e).__name__}: {e}"})
     return models
 
 
@@ -2042,6 +2105,7 @@ def _finish_switch(model_name, port):
         "glimmer-nsfw": ("strata-glimmer.exe", "strata-glimmer"),
         "hy4": ("strata-hy4.exe", "strata-hy4"),
         "nemochonk": ("strata-nemochonk.exe", "strata-nemochonk"),
+        "ninfer": ("ninfer-serve.exe",),
     }.get(str(model_name).split(":")[0], ())
     current_model = model_name
     try:
@@ -2049,6 +2113,21 @@ def _finish_switch(model_name, port):
     except Exception as e:
         print(f"[BSAI Manager] post-switch reap skipped: {e}")
     print(f"[BSAI Manager] Model {model_name} is now active on port {port}!")
+
+
+def _current_engine_port():
+    """当前档真正在听的端口。NInfer 是引擎自选端口（8081 被管理器占着），
+    只能现问 NInferManager，不能查静态端口表——查表必然指到别人的端口上。"""
+    tier = str(current_model or "").split(":")[0]
+    if tier == "ninfer":
+        try:
+            return int(_import_strata_manager().NInferManager._active_port or 0)
+        except Exception:
+            return 0
+    return {"flint": FLINT_PORT, "deepseek": DEEPSEEK_PORT, "qwen4": QWEN4_PORT,
+            "qwen4s": QWEN4S_PORT, "basalt": BASALT_PORT,
+            "glimmer": GLIMMER_PORT, "glimmer-nsfw": GLIMMER_PORT,
+            "hy4": HY4_PORT, "nemochonk": NEMOCHONK_PORT}.get(tier, STRATA_PORT)
 
 
 def _pids_listening_on(port):
@@ -2212,6 +2291,7 @@ _TARGET_ENGINE_EXES = {
     "glimmer-nsfw": ("strata-glimmer.exe", "strata-glimmer"),
     "hy4": ("strata-hy4.exe", "strata-hy4"),
     "nemochonk": ("strata-nemochonk.exe", "strata-nemochonk"),
+    "ninfer": ("ninfer-serve.exe",),
 }
 
 
@@ -2227,6 +2307,16 @@ def _unload_other_models(target):
     tier_target = str(target or "").split(":")[0]   # deepseek:<variant> 与 deepseek 同属一档
     if target not in all_models():
         return
+    # NInfer 的进程句柄在插件侧 NInferManager 里（不是本文件的全局变量），这里单独收一刀：
+    # 它不占固定端口，靠端口清理扫不到，留着就攥着 14+ GiB 显存让下一个档起不来。
+    if tier_target != "ninfer":
+        try:
+            _NM = _import_strata_manager().NInferManager
+            if getattr(_NM, "_proc", None) is not None or _NM.health(timeout=0.3).get("ok"):
+                _NM.stop()
+                print("[BSAI Manager] 切换前卸载旧模型: ninfer-serve")
+        except Exception as e:
+            print(f"[BSAI Manager] NInfer 卸载跳过: {e}")
     # 同一颗引擎服务多个变体档的，按族归并：glimmer / glimmer-nsfw 共用 glimmer_process，
     # 目标落在同一族里就不能"顺手"把它杀掉（那是自己）。
     _PROC_TIER = (("strata_process", ("strata",)), ("flint_process", ("flint",)),
@@ -2264,6 +2354,15 @@ def _unload_other_models(target):
         print(f"[BSAI Manager] 切换前引擎兜底清理跳过: {e}")
 
     # 引擎进程退出后显存由 WDDM 异步回收；不等它，新引擎会把 KV/专家缓存算成 0
+    # 例外：目标档自己已经在跑（同档重切 / 启动器再点一次）。这时显存本来就该被它占着，
+    # 再等 7 GiB 空闲只会白等 90 秒，还会打印一条「显存回收超时」的假警报。
+    if tier_target == "ninfer":
+        try:
+            if _import_strata_manager().NInferManager.health(timeout=0.5).get("ok"):
+                print("[BSAI Manager] NInfer 已在运行，跳过显存回收等待")
+                return
+        except Exception:
+            pass
     if tier_target == "basalt":
         _wait_free_ram(6144, timeout=60)
     else:
@@ -2596,6 +2695,26 @@ def start_strata(model_name):
                   f"（{','.join(_gids)}），跳过重启")
             _finish_switch(model_name, _gport)
             return
+
+    # --- NInfer 2.0（ninfer-actkv-2.0 · KVMem）：多架构单包，引擎自选端口，只认 v3 产物 ---
+    # 顺序很关键：先把「引擎在不在 / 产物是不是 v3 / 会用哪套参数」问清楚，再动手卸旧引擎。
+    # 反过来的话，产物是 v2 时会先把 Strata/Glimmer 杀了、然后 ninfer 在加载权重前退出，
+    # 用户白等一次重载（glimmer 一次 5~8 分钟）。preview_profile() 就是给这道闸门用的。
+    if model_name == "ninfer":
+        sm = _import_strata_manager()
+        _NM = sm.NInferManager
+        _pf = _NM.preview_profile()
+        if not _pf.get("loadable"):
+            raise RuntimeError(f"NInfer 档不可用：{_pf.get('reason')}")
+        print(f"[BSAI Manager] NInfer 档位: {_pf.get('profile')} | {_pf.get('model')}")
+        _unload_other_models(model_name)
+        ok, msg = _NM.ensure_running(wait_timeout=1800)
+        if not ok:
+            raise RuntimeError(f"NInfer 启动失败：{msg}")
+        _nport = int(_NM._active_port or 0)
+        print(f"[BSAI Manager] NInfer 就绪: {msg} @{_nport}")
+        _finish_switch(model_name, _nport)
+        return
 
     _unload_other_models(model_name)
 
@@ -3118,6 +3237,113 @@ class ManagerHandler(http.server.BaseHTTPRequestHandler):
             self.send_json({"status": "error", "images": False,
                             "error": f"{type(e).__name__}: {e}"}, 502)
 
+    def _proxy_engine(self, method, path, body=None, timeout=1800):
+        """把 /v1/* 原样转给当前引擎，响应流式回传。
+
+        工作台前端用的是相对路径（`v1/chat/completions`）：页面从 8080/8089 打开时请求
+        直接落在引擎上；从 /workbench（8081 管理器）打开时就会打到管理器，不代就是 HTTP 404。
+        NInfer 这一档只能停在工作台（引擎没有自带网页），所以这条代管是它能不能聊天的前提。
+        """
+        import http.client
+        port = _current_engine_port()
+        if port <= 0:
+            self.send_json({"error": {"message": "No engine is running yet.",
+                                      "type": "service_unavailable",
+                                      "code": "no_engine"}}, 503)
+            return
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+            hdrs = {"Content-Type": self.headers.get("Content-Type") or "application/json"}
+            for k in ("Accept", "Authorization"):
+                v = self.headers.get(k)
+                if v:
+                    hdrs[k] = v
+            conn.request(method, path, body=body, headers=hdrs)
+            resp = conn.getresponse()
+        except Exception as e:
+            self.send_json({"error": {"message": f"engine @{port} unreachable: {e}",
+                                      "type": "service_unavailable"}}, 502)
+            return
+        try:
+            self.send_response(resp.status)
+            for k, v in resp.getheaders():
+                # 逐块转发：长度/连接头交给本连接自己管，否则 SSE 会被 header 里的
+                # Content-Length 卡死（首包就断），或 chunked 与 HTTP/1.0 打架。
+                if k.lower() in ("transfer-encoding", "connection", "content-length"):
+                    continue
+                self.send_header(k, v)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            while True:
+                chunk = resp.read(8192)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        except Exception:
+            pass                     # 客户端点了停止/关页，属正常中断
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _engine_health(self):
+        """给工作台一份「当前档到底能干什么」。
+
+        工作台按 /health 的 images 决定图片要不要真发给模型，按 model 填请求体的 model 字段。
+        Strata 各档把这两样写在 /health，NInfer 只写 status/version、模型名与输入模态在
+        /v1/models —— 两边都读一遍再合，缺了就补，别让有视觉的档被当成纯文本，
+        也别让请求体里的 model 落成 "strata" 换来一个 model_not_found。
+        """
+        import urllib.request
+        port = _current_engine_port()
+        out = {"status": "ok", "model": "", "images": False, "video": False,
+               "audio": True, "max_context": 0}
+        if port <= 0:
+            out.update({"status": "error", "error": "no engine is running"})
+            self.send_json(out, 502)
+            return
+
+        def _get(path):
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=5) as r:
+                return json.loads(r.read().decode("utf-8", "replace"))
+
+        try:
+            h = _get("/health")
+            if isinstance(h, dict):
+                out["model"] = str(h.get("model") or "")
+                if isinstance(h.get("images"), bool):
+                    out["images"] = h["images"]
+                for k, v in h.items():
+                    if k not in ("model", "images", "video"):
+                        out[k] = v
+        except Exception:
+            pass
+        try:
+            m = _get("/v1/models")
+            data = (m or {}).get("data") or []
+            if data:
+                d0 = data[0] if isinstance(data[0], dict) else {}
+                out["model"] = out["model"] or str(d0.get("id") or "")
+                mods = ((d0.get("architecture") or {}).get("input_modalities")
+                        or (d0.get("modalities") or {}).get("input") or [])
+                mods = [str(x).lower() for x in (mods or [])]
+                if any("image" in x for x in mods):
+                    out["images"] = True
+                if any("video" in x for x in mods):
+                    out["video"] = True
+                ctx = (d0.get("context_length") or d0.get("max_model_len")
+                       or out.get("max_context") or 0)
+                try:
+                    out["max_context"] = int(ctx)
+                except (TypeError, ValueError):
+                    pass
+        except Exception:
+            pass
+        self.send_json(out)
+
     def _serve_web_file(self, rel):
         """安全吐出 WEB_DIR 下的 BSAI 工作台静态资源（/workbench 与 /web/<rel>）。"""
         if any(c in rel for c in ("\\", ":", "%", "\0")) or ".." in rel:
@@ -3183,6 +3409,9 @@ class ManagerHandler(http.server.BaseHTTPRequestHandler):
             wait_port = HY4_PORT
         elif _tier == "nemochonk":
             wait_port = NEMOCHONK_PORT
+        elif _tier == "ninfer":
+            # 引擎自选端口，且只有 OpenAI 接口没有自带网页：探针打真实端口，落地回工作台
+            wait_port = _current_engine_port() or NINFER_FALLBACK_PORT
         else:
             wait_port = STRATA_PORT
         if parsed.path == "/" or parsed.path == "/wait":
@@ -3198,7 +3427,10 @@ class ManagerHandler(http.server.BaseHTTPRequestHandler):
             land_port = BASALT_PORT if _tier == "basalt" else 0
             check_url = f"http://127.0.0.1:{probe_port}/v1/models"
             # 破缓存：每次跳转带时间戳，确保浏览器拿到最新的 BSAI 工作台页面
-            redirect_url = f"http://127.0.0.1:{wait_port}/?_={int(time.time() * 1000)}"
+            # NInfer 没有自带网页，落地要回管理器工作台（否则跳到 809x 只会看到空白）
+            redirect_url = (f"http://127.0.0.1:{MANAGER_PORT}/workbench?_={int(time.time() * 1000)}"
+                            if _tier == "ninfer"
+                            else f"http://127.0.0.1:{wait_port}/?_={int(time.time() * 1000)}")
             html = '''<!DOCTYPE html>
 <html>
 <head>
@@ -3274,6 +3506,10 @@ class ManagerHandler(http.server.BaseHTTPRequestHandler):
             except ValueError:
                 land = 0
             if port <= 0:
+                # port=0 表示「问管理器要当前档真正在听的端口」：NInfer 是引擎自选端口，
+                # 前端在切换那一刻还不知道它会挑到哪一个，只能由管理器现答。
+                port = _current_engine_port()
+            if port <= 0:
                 self.send_json({"ready": False, "error": "bad port"}, 400)
                 return
             ready = engine_ready(port)
@@ -3294,17 +3530,17 @@ class ManagerHandler(http.server.BaseHTTPRequestHandler):
             })
         elif self.path == "/api/current":
             self.send_json({"current": current_model,
+                            "port": _current_engine_port(),
                             "switching": _SWITCH_TARGET["model"],
                             "switch_error": _SWITCH_ERROR.get("msg"),
                             "switch_error_model": _SWITCH_ERROR.get("model")})
         elif parsed.path == "/health":
-            # 停留在 8081 工作台的页面也要拿到当前引擎的视觉能力，避免 /health 404
-            # 回退成 images:false 而被误判为纯文本模型。
-            _port = {"flint": FLINT_PORT, "deepseek": DEEPSEEK_PORT, "qwen4": QWEN4_PORT,
-                     "qwen4s": QWEN4S_PORT, "basalt": BASALT_PORT,
-                     "glimmer": GLIMMER_PORT, "glimmer-nsfw": GLIMMER_PORT, "hy4": HY4_PORT,
-                     "nemochonk": NEMOCHONK_PORT}.get(str(current_model or "").split(":")[0], STRATA_PORT)
-            self._proxy_engine_get(_port, "/health")
+            # 停留在 8081 工作台的页面也要拿到当前引擎的模型名与视觉能力：
+            # NInfer 的 /health 里没有这两样（在 /v1/models），这里合成一份统一的。
+            self._engine_health()
+        elif parsed.path.startswith("/v1/"):
+            # 工作台页面里的相对路径请求（v1/chat/completions、v1/models…）代给当前引擎
+            self._proxy_engine("GET", self.path)
         elif parsed.path == "/api/websearch":
             q = (qs.get("q", [""])[0] or "").strip()
             if not q:
@@ -3369,6 +3605,11 @@ class ManagerHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         from urllib.parse import urlparse
         parsed = urlparse(self.path)
+        if parsed.path.startswith("/v1/"):
+            # 聊天/续写/视觉请求：整包转给当前引擎（含 SSE 流式）
+            n = int(self.headers.get("Content-Length") or 0)
+            self._proxy_engine("POST", self.path, self.rfile.read(n) if n > 0 else None)
+            return
         if parsed.path == "/api/transcribe":
             self._handle_transcribe(parsed)
             return
