@@ -377,6 +377,8 @@ SHAPE_TIERS = {
         "exes": HY4_ENGINE_EXES,
         "port": HY4_PORT,
         "engine": "strata-hy4",
+        # 首次生成配置要跑 iq_pack.py 读 shard1 建 pack（40GB 写盘），给足 2h。
+        "setup_timeout": 7200,
         "hint": ("腾讯 220B-A12B MoE（12B 激活）· AngelSlim GGUF 两片装（IQ2_CH 117.4GiB / IQ2_AH 125.7 / Q4_K_M 156.8，"
                  "shard2 三档共享 59GiB）· DFly2.1 草稿 + mmproj-BF16 视觉 · strata-hy4 引擎 · "
                  "默认 128K（可到 1M）· IQ2_CH 需 64GB 内存、12GB 卡即可起，放不下的专家走 SSD"),
@@ -394,6 +396,8 @@ SHAPE_TIERS = {
         "exes": NEMOCHONK_ENGINE_EXES,
         "port": NEMOCHONK_PORT,
         "engine": "strata-nemochonk",
+        # 50GB 包要做 size+sha256 校验，慢盘给 1h。
+        "setup_timeout": 3600,
         "hint": ("Mistral AI 95.2B / 6.7B 激活 MoE · .strata 包（Ultra 47.2 GiB / Compact 35.5 GiB）"
                  "+ DMTP-5 草稿分片 + Vision 分片 + tokenizer/ · strata-nemochonk 引擎 · "
                  "默认 128K（最大 1M）· 12GB 卡即可起，放不下的专家走内存/SSD"),
@@ -1437,10 +1441,17 @@ def _ensure_shape_tier_json(key, spec, json_file):
         try:
             proc = subprocess.Popen(cmd, cwd=str(INSTALL_DIR), env=env,
                                     stdout=lf, stderr=subprocess.STDOUT)
-            proc.wait(timeout=300)
+            # Hy4 的 AngelSlim GGUF 首次要跑 iq_pack.py 读 60GB+ 建 pack，NemoChonk 要校验 50GB 包，
+            # 300s 只够 glimmer/main 这类轻档：按 spec 给足超时，超时也要把子进程收掉，别留孤儿 setup。
+            timeout_s = int(spec.get("setup_timeout") or 300)
+            proc.wait(timeout=timeout_s)
             rc = proc.returncode
         except subprocess.TimeoutExpired:
-            raise RuntimeError(f"setup.py 超时 (300s), 日志: {log_path}")
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            raise RuntimeError(f"setup.py 超时 ({timeout_s}s), 日志: {log_path}")
     if rc != 0:
         try:
             tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-30:]
