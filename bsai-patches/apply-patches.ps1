@@ -75,9 +75,11 @@ if (Test-Path -LiteralPath $mgr) {
     if ($mt -notmatch '"basalt"')   { $miss += 'basalt' }
     if ($mt -notmatch '"qwen4s"')   { $miss += 'qwen4s' }
     if ($mt -notmatch '"glimmer"')  { $miss += 'glimmer' }
+    if ($mt -notmatch '"hy4"')      { $miss += 'hy4' }
+    if ($mt -notmatch '"nemochonk"') { $miss += 'nemochonk' }
     if ($mt -notmatch '_SWITCH_LOCK') { $miss += 'switch-lock' }
     if ($mt -notmatch '_finish_switch') { $miss += 'orphan-reap' }
-    if ($miss.Count -eq 0) { "管理器能力: basalt/qwen4s/glimmer/switch-lock/orphan-reap 全在" }
+    if ($miss.Count -eq 0) { "管理器能力: basalt/qwen4s/glimmer/hy4/nemochonk/switch-lock/orphan-reap 全在" }
     else { "管理器缺能力: $($miss -join ', ') —— 跑一次不带 -Check 的本脚本回写"; $drift++ }
 }
 

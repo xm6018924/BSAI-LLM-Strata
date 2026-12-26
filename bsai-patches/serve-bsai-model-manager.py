@@ -25,6 +25,8 @@ QWEN4_PORT = 8084    # Qwen4-35B-A3B GGUF，llama.cpp（llama-server）
 QWEN4S_PORT = 8086   # Qwen4-35B-A3B .strata，strata-q4-lite 引擎（Strata Control 拉起）
 BASALT_PORT = 8087   # Basalt 0.7.x（Blackwell 专属），读自有 .basalt 包
 GLIMMER_PORT = 8089  # Meta Muse-Glimmer 1.5 30B（strata-glimmer 引擎，GGUF + mmproj + DFlash-2）；8085 已归 Nemotron
+HY4_PORT = 8090      # 腾讯 Hy4.1-Flash 220B-A12B（strata-hy4 引擎，.strata + Engram + Vision + DFly2.1）
+NEMOCHONK_PORT = 8091  # Mistral 5 Nano NemoChonk-95B-A7B（strata-nemochonk 引擎，.strata + DMTP5 + Vision）
 INSTALL_DIR = Path(__file__).parent
 PYTHON_EXE = sys.executable
 # 上游组件的角色映射（tools/upstream_sync.py 写）：哪个 control 目录服务哪一档。
@@ -229,6 +231,10 @@ def _env_bootstrap_for(model_name) -> None:
         shape = "q4_lite"
     elif low.startswith("glimmer"):
         shape = "glimmer"
+    elif low.startswith("hy4"):
+        shape = "hy4"                     # 腾讯 Hy4.1-Flash：strata-hy4 形状引擎
+    elif low.startswith(("nemochonk", "mistral")):
+        shape = "nemochonk"               # Mistral 5 Nano：strata-nemochonk 形状引擎
     elif low.startswith("deepseek"):
         shape = "dsv41"                   # 引擎在 Strata\engine-dsv41 下，按 dsv41 包补
     elif low.startswith(("iq", "q2", "q3", "q4_0", "q5", "q6", "q8", "auto", "q2_0", "q3_")):
@@ -268,6 +274,8 @@ MODELS = {
     "qwen4s": {"json": None, "desc": "Qwen4-35B-A3B .strata（strata-q4-lite 8086）"},
     "basalt": {"json": None, "desc": "Basalt（.basalt 包 · Blackwell 8087）"},
     "glimmer": {"json": None, "desc": "Meta Muse-Glimmer 1.5 30B（strata-glimmer 8089）"},
+    "hy4": {"json": None, "desc": "腾讯 Hy4.1-Flash 220B-A12B（strata-hy4 8090）"},
+    "nemochonk": {"json": None, "desc": "Mistral 5 Nano NemoChonk 95B-A7B（strata-nemochonk 8091）"},
 }
 
 # ------------------------------------------------------------------
@@ -304,9 +312,94 @@ GLIMMER_BUILD_GIB = {
 GLIMMER_SIDECAR_PREFIXES = ("dflash-", "mmproj-")
 GLIMMER_ENGINE_EXES = ("strata-glimmer.exe", "strata-glimmer")
 
+# ------------------------------------------------------------------
+# Strata 0.2.43 / 0.2.44 新增的两条形状引擎档
+#   · hy4       —— 腾讯 Hy4.1-Flash（220B-A12B，DFly2.1 无损草稿 + Vision 分片）
+#   · nemochonk —— Mistral 5 Nano NemoChonk-Nano-95B-A7B（DMTP-5 草稿 + Vision 分片）
+# 规格对齐上游 strata_control/hy4_family.py、nemochonk_family.py：两者都是 .strata 包
+# + 独立侧车，引擎程序按形状装在 engines/shapes/<shape>/engine/，run config 里写
+# component:strata-hy4 / component:strata-nemochonk。权重只放 models/LLM（本机该目录
+# 已联接到 G 盘），不进 C 盘；未下载权重时只上报 ready=false 并点名缺哪几个文件。
+HY4_FAMILY = "hy4-flash"
+HY4_TAG = "hy4-flash-"
+HY4_MODEL_DIR = "Hy4.1-Flash"
+HY4_DEFAULT_BUILD = "SQ-64"
+HY4_BUILD_FILES = {
+    "SQ-64": "Hy4-Flash-SQ-64.strata",
+    "SQ-96": "Hy4-Flash-SQ-96.strata",
+    "SQ-128": "Hy4-Flash-SQ-128.strata",
+}
+HY4_BUILD_GIB = {"SQ-64": 62.03, "SQ-96": 89.58, "SQ-128": 113.65}
+#: 侧车：Engram（所有 build 共用的专家分片）、Vision（视觉），外加 GGUF 侧 tokenizer.json。
+HY4_SIDECARS = {
+    "engram": "Hy4-Flash-Engram-Q8.strata",
+    "vision": "Hy4-Flash-Vision.strata",
+    "tokenizer": "tokenizer.json",
+}
+HY4_ENGINE_EXES = ("strata-hy4.exe", "strata-hy4")
+
+NEMOCHONK_FAMILY = "nemochonk"
+NEMOCHONK_TAG = "nemochonk-"
+NEMOCHONK_MODEL_DIR = "NemoChonk"
+NEMOCHONK_DEFAULT_BUILD = "Ultra"
+NEMOCHONK_BUILD_FILES = {
+    "Ultra": "NemoChonk-Nano-95B-A7B-Ultra.strata",
+    "Compact": "NemoChonk-Nano-95B-A7B-Compact.strata",
+    "CHiPS-Ultra": "NemoChonk-Nano-95B-A7B-CHiPS-Abliterated-Ultra.strata",
+    "CHiPS-Compact": "NemoChonk-Nano-95B-A7B-CHiPS-Abliterated-Compact.strata",
+}
+NEMOCHONK_BUILD_GIB = {"Ultra": 47.22, "Compact": 35.53,
+                       "CHiPS-Ultra": 47.22, "CHiPS-Compact": 35.53}
+NEMOCHONK_SIDECARS = {
+    "dmtp5": "NemoChonk-Nano-95B-A7B-DMTP5.strata",
+    "vision": "NemoChonk-Nano-95B-A7B-Vision.strata",
+    "tekken": "tokenizer/tekken.json",
+}
+NEMOCHONK_ENGINE_EXES = ("strata-nemochonk.exe", "strata-nemochonk")
+
+#: 一条形状档的完整描述：扫描、切档、setup.py 生成配置都读这一张表，避免两处口径漂移。
+SHAPE_TIERS = {
+    "hy4": {
+        "title": "腾讯 Hy4.1-Flash",
+        "label": "🔥 腾讯 Hy4.1-Flash · 220B-A12B",
+        "family": HY4_FAMILY,
+        "tag": HY4_TAG,
+        "dir": HY4_MODEL_DIR,
+        "default": HY4_DEFAULT_BUILD,
+        "build_files": HY4_BUILD_FILES,
+        "build_gib": HY4_BUILD_GIB,
+        "sidecars": HY4_SIDECARS,
+        "exes": HY4_ENGINE_EXES,
+        "port": HY4_PORT,
+        "engine": "strata-hy4",
+        "hint": ("腾讯 220B-A12B MoE（12B 激活）· .strata 包 + Engram 专家分片 + Vision 视觉分片 · "
+                 "strata-hy4 引擎 · DFly2.1 无损草稿默认开 · 默认 128K（可到 1M）· "
+                 "SQ-64 需 64GB 内存、显存不足部分从 SSD 读"),
+    },
+    "nemochonk": {
+        "title": "Mistral 5 Nano NemoChonk 95B-A7B",
+        "label": "🐋 Mistral 5 Nano · NemoChonk 95B-A7B",
+        "family": NEMOCHONK_FAMILY,
+        "tag": NEMOCHONK_TAG,
+        "dir": NEMOCHONK_MODEL_DIR,
+        "default": NEMOCHONK_DEFAULT_BUILD,
+        "build_files": NEMOCHONK_BUILD_FILES,
+        "build_gib": NEMOCHONK_BUILD_GIB,
+        "sidecars": NEMOCHONK_SIDECARS,
+        "exes": NEMOCHONK_ENGINE_EXES,
+        "port": NEMOCHONK_PORT,
+        "engine": "strata-nemochonk",
+        "hint": ("Mistral AI 95.2B / 6.7B 激活 MoE · .strata 包（Ultra 47.2 GiB / Compact 35.5 GiB）"
+                 "+ DMTP-5 草稿分片 + Vision 分片 + tokenizer/ · strata-nemochonk 引擎 · "
+                 "默认 128K（最大 1M）· 12GB 卡即可起，放不下的专家走内存/SSD"),
+    },
+}
+
+
 # 这一份管理器该有的能力（旧版只有四个 Strata 量化档）。补丁没回写、上游重装退回旧文件时，
 # 靠这个清单在启动横幅和 Unknown model 报错里直接说出来，而不是留一句看不懂的异常。
-MANAGER_CAPABILITIES = ("basalt", "qwen4s", "qwen4", "deepseek", "glimmer", "switch-lock", "orphan-reap")
+MANAGER_CAPABILITIES = ("basalt", "qwen4s", "qwen4", "deepseek", "glimmer", "hy4", "nemochonk",
+                        "switch-lock", "orphan-reap")
 
 
 def _manager_fingerprint() -> str:
@@ -345,6 +438,10 @@ def _missing_capabilities() -> list:
         missing.append("qwen4s")
     if "glimmer" not in text:
         missing.append("glimmer")
+    if "hy4" not in text:
+        missing.append("hy4")
+    if "nemochonk" not in text:
+        missing.append("nemochonk")
     if "dspark" not in text:
         missing.append("deepseek")
     return missing
@@ -1020,6 +1117,73 @@ def glimmer_model():
     return item
 
 
+# ------------------------------------------------------------------ Hy4 / NemoChonk 权重扫描
+_SHAPE_TIER_CACHE: dict = {}
+_SHAPE_TIER_TTL = 30.0
+
+
+def _shape_tier_dir(spec):
+    return _find_models_base() / "LLM" / spec["dir"]
+
+
+def shape_tier_model(key):
+    """扫 models/LLM/<dir> 下的 .strata 主包与侧车，返回工作台需要的全部字段。
+
+    只有主包落地才算 ready；Engram / Vision / DMTP-5 / tokenizer 作为侧车单独上报，
+    工作台据此提示还缺哪几件。缓存 30s，与 Glimmer / DeepSeek 变体一致。
+    """
+    spec = SHAPE_TIERS[key]
+    now = time.time()
+    cached = _SHAPE_TIER_CACHE.get(key) or {"at": 0.0, "item": None}
+    if cached["item"] is not None and now - cached["at"] < _SHAPE_TIER_TTL:
+        return cached["item"]
+
+    folder = _shape_tier_dir(spec)
+    found: dict = {}
+    sidecars = {name: False for name in spec["sidecars"]}
+    if folder.is_dir():
+        try:
+            files = {f.name.lower(): f for f in folder.iterdir() if f.is_file()}
+        except OSError:
+            files = {}
+        for build, fname in spec["build_files"].items():
+            hit = files.get(fname.lower())
+            if hit is not None:
+                found[build] = hit
+        for name, fname in spec["sidecars"].items():
+            rel = fname.replace("\\", "/")
+            if "/" in rel:
+                sub, leaf = rel.split("/", 1)
+                sidecars[name] = (folder / sub / leaf).is_file()
+            else:
+                sidecars[name] = rel.lower() in files
+
+    ready_build = None
+    if spec["default"] in found:
+        ready_build = spec["default"]
+    elif found:
+        ready_build = sorted(found, key=lambda b: spec["build_gib"].get(b, 999))[0]
+
+    model_file = found.get(ready_build) if ready_build else None
+    missing = [n for n, ok in sidecars.items() if not ok]
+    item = {
+        "label": spec["label"],
+        "desc": f"{spec['title']} · {ready_build or '未下载权重'} · {spec['engine']} · {spec['port']}",
+        "hint": spec["hint"],
+        "ready": model_file is not None,
+        "build": ready_build,
+        "model_dir": str(folder) if folder.is_dir() else None,
+        "model_file": str(model_file) if model_file else None,
+        "size_gb": spec["build_gib"].get(ready_build) if ready_build else None,
+        "available_builds": sorted(found.keys()),
+        "sidecars": sidecars,
+        "missing_sidecars": missing,
+        "expected_files": [spec["build_files"][spec["default"]]] + list(spec["sidecars"].values()),
+    }
+    _SHAPE_TIER_CACHE[key] = {"at": now, "item": item}
+    return item
+
+
 def all_models():
     """MODELS + 动态发现的 DeepSeek 变体，结构保持一致，前端直接渲染。"""
     models = {k: dict(v) for k, v in MODELS.items()}
@@ -1051,6 +1215,21 @@ def all_models():
         })
     except Exception as e:
         print(f"[BSAI Manager] Glimmer 权重扫描失败, 退回固定档: {e}")
+
+    # Hy4.1-Flash / NemoChonk：同一套形状档扫描，权重目录各自独立。
+    for key in SHAPE_TIERS:
+        try:
+            t = shape_tier_model(key)
+            models[key].update({
+                "label": t["label"], "desc": t["desc"], "hint": t["hint"],
+                "ready": t["ready"], "model_dir": t["model_dir"],
+                "model_file": t["model_file"], "size_gb": t["size_gb"],
+                "build": t["build"], "available_builds": t["available_builds"],
+                "sidecars": t["sidecars"], "missing_sidecars": t["missing_sidecars"],
+                "expected_files": t["expected_files"],
+            })
+        except Exception as e:
+            print(f"[BSAI Manager] {key} 权重扫描失败, 退回固定档: {e}")
     return models
 
 
@@ -1199,6 +1378,144 @@ def _ensure_setup_json(model_name, json_file, role="main"):
 
     print(f"[BSAI Manager] setup.py 成功, 已生成 {json_file.name}")
     return True
+
+
+# Hy4 / NemoChonk 的 run config：缺失时同样走 control bundle setup.py 生成。
+# 家族名 / 模型名 / 权重目录 / 端口全部取 SHAPE_TIERS，不在两处各写一份口径。
+def _ensure_shape_tier_json(key, spec, json_file):
+    if json_file.exists():
+        return True
+    control_dir = _control_dir_for("main")
+    setup_py = control_dir / "setup.py"
+    if not setup_py.exists():
+        setup_py = INSTALL_DIR / "setup.py"
+    if not setup_py.exists():
+        raise FileNotFoundError(
+            f"Config file not found: {json_file}\n"
+            f"setup.py also missing at {setup_py} — cannot auto-generate.")
+    venv_py = _find_venv_python()
+    models_base = _find_models_base()
+    entry = all_models().get(key) or {}
+    target = entry.get("build") or spec["default"]
+    flags = [
+        "--family", spec["family"],
+        "--model", target,
+        "--gguf-dir", str(models_base / "LLM" / spec["dir"]),
+        "--models-dir", str(models_base),
+        "--port", str(spec["port"]),
+        "--no-browser", "--no-start", "--yes",
+    ]
+    root, sp = str(setup_py.parent), str(setup_py)
+    bootstrap = (
+        "import sys,runpy; "
+        f"sys.path.insert(0, r'{root}'); "
+        f"sys.argv=[r'{sp}']+sys.argv[1:]; "
+        f"runpy.run_path(r'{sp}', run_name='__main__')"
+    )
+    cmd = [venv_py, "-c", bootstrap, sp] + flags
+    log_path = INSTALL_DIR / f"setup-autogen-{key}.log"
+    env = os.environ.copy()
+    env["STRATA_INSTALL_DIR"] = str(INSTALL_DIR)
+    env["STRATA_CONTROL_INSTALL"] = "1"
+    _eng = _engines_dir()
+    if _eng is not None:
+        env.setdefault("STRATA_COMPONENTS_DIR", str(_eng))
+    print(f"[BSAI Manager] json 缺失, 自动调 setup.py 生成 {spec['title']} 配置 (build={target}) ...")
+    with open(str(log_path), "a", encoding="utf-8", errors="replace") as lf:
+        lf.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} autogen model={key} build={target} ---\n")
+        try:
+            proc = subprocess.Popen(cmd, cwd=str(INSTALL_DIR), env=env,
+                                    stdout=lf, stderr=subprocess.STDOUT)
+            proc.wait(timeout=300)
+            rc = proc.returncode
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"setup.py 超时 (300s), 日志: {log_path}")
+    if rc != 0:
+        try:
+            tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-30:]
+        except Exception:
+            tail = []
+        raise RuntimeError(
+            f"setup.py 失败 (rc={rc}), 无法生成 {json_file.name}\n"
+            f"{'--- 日志末尾 ---'}\n" + "\n".join(tail))
+    if not json_file.exists():
+        raise FileNotFoundError(
+            f"setup.py 跑完了但 {json_file} 仍未出现! 请查看 {log_path}")
+    print(f"[BSAI Manager] setup.py 成功, 已生成 {json_file.name}")
+    return True
+
+
+# Hy4 / NemoChonk run-config 自愈：换机 / 整包拷贝后把旧机绝对路径按本机权重目录重接。
+# 与 Glimmer 那份同口径（只在真改了时落盘，留 .bak_before_shape_heal），但侧车参数名
+# 不同：hy4 用 --engram / --vision-shard，NemoChonk 用 --mtp / --vision。
+_SHAPE_PATH_FLAGS = ("--model", "--draft", "--mtp", "--mmproj", "--vision",
+                     "--vision-shard", "--engram", "--tokenizer")
+
+
+def _heal_shape_tier_json(json_file, spec):
+    if not json_file.is_file():
+        return []
+    try:
+        cfg = json.loads(json_file.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return []
+    folder = _shape_tier_dir(spec)
+    local: dict = {}
+    if folder.is_dir():
+        for f in folder.iterdir():
+            if f.is_file():
+                local[f.name.lower()] = f
+        tok = folder / "tokenizer"
+        if tok.is_dir():
+            for f in tok.iterdir():
+                if f.is_file():
+                    local[f.name.lower()] = f
+
+    def _remap(val):
+        if not val or not isinstance(val, str) or val.startswith("component:"):
+            return val, False
+        if os.path.isabs(val) and Path(val).exists():
+            return val, False
+        cand = local.get(os.path.basename(val.replace("/", os.sep)).lower())
+        if cand is not None:
+            return str(cand), True
+        return val, False
+
+    changed: list = []
+
+    def _rewrite(args):
+        args = [str(a) for a in (args or [])]
+        for i, a in enumerate(args):
+            if i and args[i - 1] in _SHAPE_PATH_FLAGS:
+                nv, ok = _remap(a)
+                if ok:
+                    args[i] = nv
+                    changed.append(f"{args[i-1]} → 本机 {os.path.basename(nv)}")
+        return args
+
+    cfg["args"] = _rewrite(cfg.get("args"))
+    cfg["args_written"] = _rewrite(cfg.get("args_written"))
+    if str(cfg.get("cwd") or ".") != ".":
+        cfg["cwd"] = "."
+        changed.append('cwd = "."')
+    want_log = str(INSTALL_DIR / (json_file.stem + ".log"))
+    if str(cfg.get("log") or "") != want_log:
+        cfg["log"] = want_log
+        changed.append("log 改回插件根")
+    env_gpu = os.environ.get(f"BSAI_{spec['family'].split('-')[0].upper()}_GPU", "").strip()
+    if env_gpu and str(cfg.get("gpu") or "0") != env_gpu:
+        cfg["gpu"] = int(env_gpu) if env_gpu.isdigit() else env_gpu
+        changed.append(f"gpu = {cfg['gpu']}（环境变量）")
+    if not changed:
+        return changed
+    try:
+        bak = json_file.with_suffix(json_file.suffix + ".bak_before_shape_heal")
+        if not bak.exists():
+            shutil.copy2(json_file, bak)
+        json_file.write_text(json.dumps(cfg, ensure_ascii=False, indent=4), encoding="utf-8")
+    except OSError as e:
+        print(f"[BSAI Manager] {spec['title']} 配置写盘失败（本次按内存里改好的用）: {e}")
+    return changed
 
 
 # Glimmer run-config 自愈：换机 / 整包拷贝后，旧 json 里写死的上一台机绝对路径
@@ -1401,6 +1718,8 @@ strata_process = None   # 跑在 8080 的 Strata 引擎
 flint_process = None     # 跑在 8082 的 Flint llama.cpp 引擎（独立进程）
 deepseek_process = None  # 跑在 8083 的 DeepSeek strata-dsv41 引擎（独立进程）
 glimmer_process = None  # 跑在 8089 的 Muse-Glimmer strata-glimmer 引擎（独立进程）
+hy4_process = None      # 跑在 8090 的腾讯 Hy4.1-Flash strata-hy4 引擎（独立进程）
+nemochonk_process = None  # 跑在 8091 的 Mistral 5 Nano strata-nemochonk 引擎（独立进程）
 current_model = None
 lock = threading.Lock()
 
@@ -1428,6 +1747,8 @@ def _finish_switch(model_name, port):
         "qwen4": ("strata.exe", "strata-q4-lite.exe", "llama-server.exe"),
         "qwen4s": ("strata.exe", "strata-q4-lite.exe"),
         "glimmer": ("strata-glimmer.exe", "strata-glimmer"),
+        "hy4": ("strata-hy4.exe", "strata-hy4"),
+        "nemochonk": ("strata-nemochonk.exe", "strata-nemochonk"),
     }.get(str(model_name).split(":")[0], ())
     current_model = model_name
     try:
@@ -1557,6 +1878,8 @@ _ENGINE_PORTS = {
     "qwen4s": (QWEN4S_PORT,),
     "basalt": (BASALT_PORT, BASALT_PORT + 1),   # 8087 工作台代理 + 8088 引擎
     "glimmer": (GLIMMER_PORT,),
+    "hy4": (HY4_PORT,),
+    "nemochonk": (NEMOCHONK_PORT,),
 }
 # 目标引擎自己的镜像名：兜底清理时不能把马上要启动/正在启动的自家引擎一起清掉。
 _TARGET_ENGINE_EXES = {
@@ -1567,6 +1890,8 @@ _TARGET_ENGINE_EXES = {
     "qwen4s": ("strata-q4-lite.exe", "strata-vision.exe"),
     "basalt": ("basalt.exe", "basalt-vision.exe"),
     "glimmer": ("strata-glimmer.exe", "strata-glimmer"),
+    "hy4": ("strata-hy4.exe", "strata-hy4"),
+    "nemochonk": ("strata-nemochonk.exe", "strata-nemochonk"),
 }
 
 
@@ -1583,7 +1908,8 @@ def _unload_other_models(target):
     if target not in all_models():
         return
     for attr, tier in (("strata_process", "strata"), ("flint_process", "flint"),
-                       ("deepseek_process", "deepseek")):
+                       ("deepseek_process", "deepseek"), ("glimmer_process", "glimmer"),
+                       ("hy4_process", "hy4"), ("nemochonk_process", "nemochonk")):
         if tier == tier_target:
             continue
         proc = globals().get(attr)
@@ -1790,6 +2116,81 @@ def _patch_one_serve_server(server_py, is_live=True):
         print(f"[BSAI Manager] server.py 已补丁：视觉得分按引擎自带 --vision 上报（{changed} 处）")
     except OSError as e:
         print(f"[BSAI Manager] server.py 能力补丁写入失败: {e}")
+
+
+def _start_shape_tier(model_name):
+    """Hy4.1-Flash / NemoChonk 共用一条启动链。
+
+    两者都是 95B/220B 级：先把别的引擎（含 8084/8086/8087 常驻）全部让位，再按扫描到的
+    build 生成/自愈 run config，最后用 control 的 serve/server.py 拉起 engines/shapes/
+    <shape>/engine 下那份形状引擎。引擎 exe 在配置里是 component:strata-hy4 /
+    component:strata-nemochonk，靠 STRATA_COMPONENTS_DIR 指向插件 engines 根才能解析。
+    """
+    global hy4_process, nemochonk_process
+    spec = SHAPE_TIERS[model_name]
+    info = shape_tier_model(model_name)
+    if not info["ready"]:
+        raise FileNotFoundError(
+            f"未检测到 {spec['title']} 主模型：{_shape_tier_dir(spec)}\n"
+            f"需要这些文件：{', '.join(info['expected_files'])}\n"
+            f"（主包与侧车都放进该目录后再切档；文件名不要改）")
+    build = info["build"] or spec["default"]
+    proc_attr = "hy4_process" if model_name == "hy4" else "nemochonk_process"
+    port = spec["port"]
+
+    _stop_qwen4_engines()
+    with lock:
+        for attr in ("strata_process", "deepseek_process", "flint_process", "glimmer_process",
+                     "hy4_process", "nemochonk_process"):
+            if attr == proc_attr:
+                continue
+            proc = globals().get(attr)
+            if proc:
+                try:
+                    subprocess.run(["taskkill", "/f", "/t", "/pid", str(proc.pid)],
+                                   capture_output=True)
+                    proc.wait(timeout=5)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                globals()[attr] = None
+        try:
+            subprocess.run(["taskkill", "/f", "/im", "strata.exe"], capture_output=True)
+        except Exception:
+            pass
+        time.sleep(3)
+
+    free_port(port)
+    json_file = INSTALL_DIR / f"strata-{spec['tag']}{build.lower()}.json"
+    _ensure_shape_tier_json(model_name, spec, json_file)
+    healed = _heal_shape_tier_json(json_file, spec)
+    if healed:
+        print(f"[BSAI Manager] {spec['title']} 配置已按本机自愈:")
+        for line in healed:
+            print(f"[BSAI Manager]   · {line}")
+    server_py = _control_dir_for("main") / "serve" / "server.py"
+    _vp = _find_venv_python()
+    env = os.environ.copy()
+    _eng = _engines_dir()
+    if _eng is not None:
+        env.setdefault("STRATA_COMPONENTS_DIR", str(_eng))
+    with lock:
+        proc = subprocess.Popen(
+            [_vp, str(server_py), "--engine", "strata", "--config", str(json_file),
+             "--port", str(port)],
+            cwd=str(INSTALL_DIR), env=env,
+            creationflags=subprocess.CREATE_NEW_CONSOLE,
+        )
+        globals()[proc_attr] = proc
+    print(f"[BSAI Manager] Started {spec['title']} on port {port} (build={build})")
+    if not wait_for_engine(port, timeout=1800):
+        raise RuntimeError(
+            f"{spec['title']} 引擎在 {port} 上 30 分钟没应答，切换中止"
+            f"（查 {json_file.stem}.log）")
+    _finish_switch(model_name, port)
+    return
 
 
 def start_strata(model_name):
@@ -2019,6 +2420,11 @@ def start_strata(model_name):
             raise RuntimeError(
                 f"Glimmer 引擎在 {GLIMMER_PORT} 上 30 分钟没应答，切换中止（查 strata-glimmer-*.log）")
         _finish_switch(model_name, GLIMMER_PORT)
+        return
+
+    # --- 腾讯 Hy4.1-Flash（8090）/ Mistral 5 Nano NemoChonk（8091）：两条形状引擎档 ---
+    if model_name in SHAPE_TIERS:
+        _start_shape_tier(model_name)
         return
 
     # --- Basalt（Blackwell 专属，8087）：独立引擎，自己一套 .basalt 包 ---
@@ -2365,6 +2771,10 @@ class ManagerHandler(http.server.BaseHTTPRequestHandler):
             wait_port = BASALT_PORT
         elif _tier == "glimmer":
             wait_port = GLIMMER_PORT
+        elif _tier == "hy4":
+            wait_port = HY4_PORT
+        elif _tier == "nemochonk":
+            wait_port = NEMOCHONK_PORT
         else:
             wait_port = STRATA_PORT
         if parsed.path == "/" or parsed.path == "/wait":
@@ -2484,7 +2894,8 @@ class ManagerHandler(http.server.BaseHTTPRequestHandler):
             # 回退成 images:false 而被误判为纯文本模型。
             _port = {"flint": FLINT_PORT, "deepseek": DEEPSEEK_PORT, "qwen4": QWEN4_PORT,
                      "qwen4s": QWEN4S_PORT, "basalt": BASALT_PORT,
-                     "glimmer": GLIMMER_PORT}.get(str(current_model or "").split(":")[0], STRATA_PORT)
+                     "glimmer": GLIMMER_PORT, "hy4": HY4_PORT,
+                     "nemochonk": NEMOCHONK_PORT}.get(str(current_model or "").split(":")[0], STRATA_PORT)
             self._proxy_engine_get(_port, "/health")
         elif parsed.path == "/api/websearch":
             q = (qs.get("q", [""])[0] or "").strip()

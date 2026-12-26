@@ -195,6 +195,16 @@
         border-radius: 6px; padding: 6px 8px; color: #7dd3fc; font-size: 11px;
         cursor: pointer; text-align: center; grid-column: 1 / -1;
       ">✨ Muse Glimmer 1.5 · 30B</button>
+      <button class="bsai-quick-model" data-model="hy4" style="
+        background: rgba(248,113,113,0.12); border: 1px solid rgba(248,113,113,0.35);
+        border-radius: 6px; padding: 6px 8px; color: #fca5a5; font-size: 11px;
+        cursor: pointer; text-align: center; grid-column: 1 / -1;
+      ">🔥 腾讯 Hy4.1-Flash · 220B</button>
+      <button class="bsai-quick-model" data-model="nemochonk" style="
+        background: rgba(34,211,238,0.12); border: 1px solid rgba(34,211,238,0.35);
+        border-radius: 6px; padding: 6px 8px; color: #67e8f9; font-size: 11px;
+        cursor: pointer; text-align: center; grid-column: 1 / -1;
+      ">🐋 Mistral 5 Nano · 95B</button>
     </div>
   </div>
 </aside>
@@ -745,6 +755,14 @@
           <div style="padding:12px;background:rgba(56,189,248,0.10);border-radius:8px;cursor:pointer;" class="model-item" data-model="glimmer">
             <div style="font-weight:bold;margin-bottom:4px;">✨ Meta Muse-Glimmer 1.5 · 30B（多模态推理）</div>
             <div class="muted small">30B dense · GGUF / NVFP4 · mmproj 视觉 + DFlash-2 投机解码 · strata-glimmer 引擎 · 8089 · 默认 128K（最大 1M）· Apache-2.0</div>
+          </div>
+          <div style="padding:12px;background:rgba(248,113,113,0.10);border-radius:8px;cursor:pointer;" class="model-item" data-model="hy4">
+            <div style="font-weight:bold;margin-bottom:4px;">🔥 腾讯 Hy4.1-Flash · 220B-A12B（混元）</div>
+            <div class="muted small">220B-A12B MoE · .strata SQ-64/96/128 + Engram 专家分片 + Vision 视觉 · strata-hy4 引擎 · 8090 · DFly2.1 无损草稿默认开 · 默认 128K（最大 1M）</div>
+          </div>
+          <div style="padding:12px;background:rgba(34,211,238,0.10);border-radius:8px;cursor:pointer;" class="model-item" data-model="nemochonk">
+            <div style="font-weight:bold;margin-bottom:4px;">🐋 Mistral 5 Nano · NemoChonk 95B-A7B</div>
+            <div class="muted small">95.2B-A6.7B MoE · .strata Ultra / Compact + DMTP-5 草稿分片 + Vision 视觉 + tokenizer/ · strata-nemochonk 引擎 · 8091 · 默认 128K（最大 1M）</div>
           </div>
         </div>
         <div id="model-status" class="muted small" style="margin-top:12px;"></div>

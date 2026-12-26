@@ -468,7 +468,7 @@ def bind_main_engine(engine_dir: Path) -> list[str]:
             continue
         # 形状档（glimmer / nemochonk 这类自带独立 exe 的）不归主引擎管，
         # 它们的 exe 由 bsai_env_bootstrap 绑成 component:<id>，这里绝不能覆盖。
-        if low.startswith(("strata-glimmer", "strata-nemochonk")):
+        if low.startswith(("strata-glimmer", "strata-nemochonk", "strata-hy4")):
             continue
         try:
             cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
@@ -825,12 +825,26 @@ def cmd_verify(args) -> int:
     checks.append(("q4_lite 引擎对齐 feed", bool(q4s) and ver_tuple(q4s[-1]) >= ver_tuple(want),
                    f"本地 {q4s[-1] if q4s else '-'} / feed {want}"))
 
+    # 3.2) 形状档（glimmer / hy4 / nemochonk）：可选安装；装了就不能落后 feed，
+    #      没装只提示一句，不算失败——用到该档时 apply --shapes <shape> 即可。
+    for shape in ("glimmer", "hy4", "nemochonk"):
+        want_s = f["shapes"].get(shape) or ""
+        got = sorted({e["version"] for e in eng if e["id"] == f"strata-{shape}"}, key=ver_tuple)
+        if not got:
+            checks.append((f"{shape} 形状引擎（可选）", True,
+                           f"本机未装 / feed {want_s or '-'}；要用该档再 apply --shapes {shape}"))
+            continue
+        checks.append((f"{shape} 形状引擎对齐 feed", bool(want_s) and ver_tuple(got[-1]) >= ver_tuple(want_s),
+                       f"本地 {got[-1]} / feed {want_s or '-'}"))
+
     # 3.5) 换卡/换机最硬的一条：本机算力必须在引擎 fatbin 的 archs 里，驱动不能低于 min_driver
     caps_raw = nvsmi("compute_cap")
     drv_raw = nvsmi("driver_version")
     caps = {int(round(float(c) * 10)) for c in caps_raw if re.match(r"^\d+(\.\d+)?$", c)}
     drv = ver_tuple(drv_raw[0]) if drv_raw else ()
-    for label, eid in (("主引擎", "strata-engine"), ("q4_lite 引擎", "strata-q4-lite")):
+    shape_labels = [(f"{s} 形状引擎", f"strata-{s}") for s in ("glimmer", "hy4", "nemochonk")
+                    if any(e["id"] == f"strata-{s}" for e in eng)]
+    for label, eid in (("主引擎", "strata-engine"), ("q4_lite 引擎", "strata-q4-lite"), *shape_labels):
         same = sorted((e for e in eng if e["id"] == eid), key=lambda e: ver_tuple(e["version"]))
         if not same:
             continue

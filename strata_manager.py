@@ -5243,6 +5243,377 @@ class GlimmerManager:
 
 
 # ---------------------------------------------------------------------------
+# Hy4.1-Flash / NemoChonk 形状档：
+#   strata-hy4 @8090        —— 腾讯 Hy4.1-Flash 220B-A12B（.strata + Engram + Vision + DFly2.1）
+#   strata-nemochonk @8091  —— Mistral 5 Nano NemoChonk-95B-A7B（.strata + DMTP-5 + Vision）
+# 两者都是「形状引擎」：引擎程序在 engines/shapes/<shape>/engine/，run config 里写
+# component:strata-hy4 / component:strata-nemochonk，由 control 的 serve/server.py 拉起。
+# 所有 BSAI 插件统一走 Hy4Manager / NemoChonkManager 的
+# ensure_running / models / base_url / health / stop。
+# ---------------------------------------------------------------------------
+HY4_HOST = "127.0.0.1"
+HY4_PORT = 8090
+HY4_BASE_URL = f"http://{HY4_HOST}:{HY4_PORT}/v1"
+HY4_MODEL_DIR = os.path.join(folder_paths.models_dir, "LLM", "Hy4.1-Flash")
+HY4_FAMILY = "hy4-flash"
+HY4_TAG = "hy4-flash-"
+HY4_DEFAULT_BUILD = "SQ-64"
+HY4_BUILD_FILES = {
+    "SQ-64": "Hy4-Flash-SQ-64.strata",
+    "SQ-96": "Hy4-Flash-SQ-96.strata",
+    "SQ-128": "Hy4-Flash-SQ-128.strata",
+}
+HY4_BUILD_GIB = {"SQ-64": 62.03, "SQ-96": 89.58, "SQ-128": 113.65}
+HY4_SIDECARS = {
+    "engram": "Hy4-Flash-Engram-Q8.strata",
+    "vision": "Hy4-Flash-Vision.strata",
+    "tokenizer": "tokenizer.json",
+}
+
+NEMOCHONK_HOST = "127.0.0.1"
+NEMOCHONK_PORT = 8091
+NEMOCHONK_BASE_URL = f"http://{NEMOCHONK_HOST}:{NEMOCHONK_PORT}/v1"
+NEMOCHONK_MODEL_DIR = os.path.join(folder_paths.models_dir, "LLM", "NemoChonk")
+NEMOCHONK_FAMILY = "nemochonk"
+NEMOCHONK_TAG = "nemochonk-"
+NEMOCHONK_DEFAULT_BUILD = "Ultra"
+NEMOCHONK_BUILD_FILES = {
+    "Ultra": "NemoChonk-Nano-95B-A7B-Ultra.strata",
+    "Compact": "NemoChonk-Nano-95B-A7B-Compact.strata",
+    "CHiPS-Ultra": "NemoChonk-Nano-95B-A7B-CHiPS-Abliterated-Ultra.strata",
+    "CHiPS-Compact": "NemoChonk-Nano-95B-A7B-CHiPS-Abliterated-Compact.strata",
+}
+NEMOCHONK_BUILD_GIB = {"Ultra": 47.22, "Compact": 35.53,
+                       "CHiPS-Ultra": 47.22, "CHiPS-Compact": 35.53}
+NEMOCHONK_SIDECARS = {
+    "dmtp5": "NemoChonk-Nano-95B-A7B-DMTP5.strata",
+    "vision": "NemoChonk-Nano-95B-A7B-Vision.strata",
+    "tekken": "tokenizer/tekken.json",
+}
+
+#: run config 里带路径的参数：换机后按本机权重目录重接（hy4 用 --engram/--vision-shard，
+#: NemoChonk 用 --mtp/--vision；多写几个名字对不上的参数没有副作用）。
+_SHAPE_JSON_PATH_FLAGS = ("--model", "--draft", "--mtp", "--mmproj", "--vision",
+                          "--vision-shard", "--engram", "--tokenizer")
+
+
+def _heal_shape_json_cfg(json_file, model_dir, label="shape"):
+    """把旧 run config 里的失效绝对路径重接到本机；返回改动说明（空=无需改）。"""
+    if not os.path.isfile(json_file):
+        return []
+    try:
+        with open(json_file, "r", encoding="utf-8-sig") as fh:
+            cfg = json.load(fh)
+    except Exception:
+        return []
+
+    local = {}
+    if os.path.isdir(model_dir):
+        for name in os.listdir(model_dir):
+            p = os.path.join(model_dir, name)
+            if os.path.isfile(p):
+                local[name.lower()] = p
+        tok = os.path.join(model_dir, "tokenizer")
+        if os.path.isdir(tok):
+            for name in os.listdir(tok):
+                p = os.path.join(tok, name)
+                if os.path.isfile(p):
+                    local[name.lower()] = p
+
+    def _remap(val):
+        if not val or not isinstance(val, str) or val.startswith("component:"):
+            return val, False
+        if os.path.isabs(val) and os.path.exists(val):
+            return val, False
+        cand = local.get(os.path.basename(val.replace("/", os.sep)).lower())
+        if cand is not None:
+            return cand, True
+        return val, False
+
+    changed = []
+
+    def _rewrite(args):
+        args = [str(a) for a in (args or [])]
+        for i, a in enumerate(args):
+            if i and args[i - 1] in _SHAPE_JSON_PATH_FLAGS:
+                nv, ok = _remap(a)
+                if ok:
+                    args[i] = nv
+                    changed.append(f"{args[i-1]} → 本机 {os.path.basename(nv)}")
+        return args
+
+    cfg["args"] = _rewrite(cfg.get("args"))
+    cfg["args_written"] = _rewrite(cfg.get("args_written"))
+    if str(cfg.get("cwd") or ".") != ".":
+        cfg["cwd"] = "."
+        changed.append('cwd = "."')
+    want_log = os.path.join(_PLUGIN_DIR, os.path.basename(json_file).replace(".json", ".log"))
+    if str(cfg.get("log") or "") != want_log:
+        cfg["log"] = want_log
+        changed.append("log 改回插件根")
+    if not changed:
+        return changed
+    try:
+        bak = json_file + ".bak_before_shape_heal"
+        if not os.path.exists(bak):
+            shutil.copy2(json_file, bak)
+        with open(json_file, "w", encoding="utf-8") as fh:
+            json.dump(cfg, fh, ensure_ascii=False, indent=4)
+    except OSError as e:
+        print(f"[BSAI-LLM-Strata] {label} 配置写盘失败（本次按内存里改好的用）: {e}")
+    return changed
+
+
+class _ShapeTierManager:
+    """形状档公共实现：扫权重 → 生成/自愈 run config → control serve/server.py 拉起。
+
+    子类只需声明家族常量（KEY/TITLE/FAMILY/TAG/PORT/...），生命周期与 Glimmer 一致：
+    端口上已有健康服务就认账；缺配置才跑 bundle setup.py；起不来回明确原因。
+    """
+
+    _lock = threading.Lock()
+    _proc = None
+    _model_ids = []
+    _active_build = None
+
+    KEY = ""
+    TITLE = ""
+    HOST = "127.0.0.1"
+    PORT = 0
+    BASE_URL = ""
+    FAMILY = ""
+    TAG = ""
+    MODEL_DIR = ""
+    DEFAULT_BUILD = ""
+    BUILD_FILES: dict = {}
+    BUILD_GIB: dict = {}
+    SIDECARS: dict = {}
+
+    # ---------- discovery ----------
+    @classmethod
+    def _scan(cls):
+        """Return (build, main_pack_path) for the .strata pack on disk."""
+        if not os.path.isdir(cls.MODEL_DIR):
+            return None, None
+        found = {}
+        try:
+            names = os.listdir(cls.MODEL_DIR)
+        except OSError:
+            return None, None
+        for f in names:
+            for build, fname in cls.BUILD_FILES.items():
+                if f.lower() == fname.lower():
+                    found[build] = os.path.join(cls.MODEL_DIR, f)
+                    break
+        if not found:
+            return None, None
+        if cls.DEFAULT_BUILD in found:
+            return cls.DEFAULT_BUILD, found[cls.DEFAULT_BUILD]
+        build = sorted(found, key=lambda b: cls.BUILD_GIB.get(b, 999))[0]
+        return build, found[build]
+
+    # ---------- health ----------
+    @classmethod
+    def health(cls, timeout=1.5):
+        url = f"http://{cls.HOST}:{cls.PORT}/v1/models"
+        try:
+            _status, body = _blocking_get_json(url, timeout=timeout)
+            data = json.loads(body)
+            cls._model_ids = [m.get("id", "?") for m in data.get("data", [])]
+            return {"ok": True, "models": cls._model_ids}
+        except Exception as e:
+            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+    @classmethod
+    def models(cls):
+        h = cls.health(timeout=1.0)
+        return h.get("models") or cls._model_ids
+
+    @classmethod
+    def base_url(cls):
+        return cls.BASE_URL
+
+    # ---------- config generation ----------
+    @classmethod
+    def _ensure_config(cls, install, control, build):
+        json_file = os.path.join(install, f"strata-{cls.TAG}{build.lower()}.json")
+        if os.path.isfile(json_file):
+            _heal_shape_json_cfg(json_file, cls.MODEL_DIR, cls.TITLE)
+            return json_file
+        setup_py = os.path.join(control, "setup.py")
+        if not os.path.isfile(setup_py):
+            setup_py = os.path.join(install, "setup.py")
+        if not os.path.isfile(setup_py):
+            raise FileNotFoundError(f"setup.py not found for {cls.TITLE}: {setup_py}")
+        venv_py = StrataManager.ensure_strata_venv() or sys.executable
+        log_path = os.path.join(_PLUGIN_DIR, f"{cls.KEY}-setup.log")
+        root = os.path.dirname(setup_py)
+        bootstrap = (
+            "import sys,runpy; "
+            f"sys.path.insert(0, r'{root}'); "
+            f"sys.argv=[r'{setup_py}']+sys.argv[1:]; "
+            f"runpy.run_path(r'{setup_py}', run_name='__main__')"
+        )
+        cmd = [
+            venv_py, "-c", bootstrap, setup_py,
+            "--family", cls.FAMILY, "--model", build,
+            "--gguf-dir", cls.MODEL_DIR, "--models-dir", folder_paths.models_dir,
+            "--port", str(cls.PORT), "--no-browser", "--no-start", "--yes",
+        ]
+        env = os.environ.copy()
+        env["STRATA_INSTALL_DIR"] = install
+        env["STRATA_CONTROL_INSTALL"] = "1"
+        env.setdefault("STRATA_COMPONENTS_DIR", os.path.join(_PLUGIN_DIR, "engines"))
+        with open(log_path, "a", encoding="utf-8", errors="replace") as lf:
+            lf.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} {cls.KEY} setup build={build} ---\n")
+            try:
+                p = subprocess.Popen(cmd, cwd=install, env=env,
+                                     stdout=lf, stderr=subprocess.STDOUT)
+                p.wait(timeout=300)
+                rc = p.returncode
+            except subprocess.TimeoutExpired:
+                raise RuntimeError(f"setup.py 超时 (300s), 日志: {log_path}")
+        if rc != 0:
+            raise RuntimeError(f"setup.py failed rc={rc}, see {log_path}")
+        if not os.path.isfile(json_file):
+            raise FileNotFoundError(f"setup.py finished but no config: {json_file}")
+        return json_file
+
+    # ---------- ensure running ----------
+    @classmethod
+    def ensure_running(cls, wait_timeout=1800.0, poll_interval=3.0):
+        target, _pack = cls._scan()
+        _h = cls.health(timeout=1.0)
+        if (_h.get("ok") and _h.get("models")
+                and not (cls._proc is not None and cls._proc.poll() is None
+                         and cls._active_build not in (None, target))):
+            return True, f"already_running ({cls._active_build or target or '?'})"
+
+        if not target:
+            need = [cls.BUILD_FILES[cls.DEFAULT_BUILD]] + list(cls.SIDECARS.values())
+            return False, (f"No {cls.TITLE} main pack found under {cls.MODEL_DIR}/. "
+                           f"Expected: {', '.join(need)}")
+
+        with cls._lock:
+            _h2 = cls.health(timeout=1.0)
+            if (cls._proc is not None and cls._proc.poll() is None
+                    and cls._active_build == target and _h2.get("ok") and _h2.get("models")):
+                return True, f"already_running ({target})"
+
+            install = StrataManager.find_install() or _local_strata_dir()
+            control = _glimmer_control_dir()
+            if not control:
+                return False, "No Strata Control bundle with serve/server.py found."
+            if not install:
+                install = control
+
+            try:
+                json_file = cls._ensure_config(install, control, target)
+                healed = _heal_shape_json_cfg(json_file, cls.MODEL_DIR, cls.TITLE)
+                if healed:
+                    print(f"[BSAI-LLM-Strata] {cls.TITLE} 配置已按本机自愈:")
+                    for line in healed:
+                        print(f"[BSAI-LLM-Strata]   · {line}")
+            except Exception as e:
+                return False, f"{cls.TITLE} config generation failed: {type(e).__name__}: {e}"
+
+            if cls._proc is not None and cls._proc.poll() is None and cls._active_build != target:
+                print(f"[BSAI-LLM-Strata] {cls.TITLE} 切换模型: {cls._active_build} -> {target}")
+                cls._stop()
+                time.sleep(2)
+
+            server_py = os.path.join(control, "serve", "server.py")
+            if not os.path.isfile(server_py):
+                return False, f"serve/server.py missing in control: {control}"
+            venv_py = StrataManager.ensure_strata_venv() or sys.executable
+            env = os.environ.copy()
+            env.setdefault("STRATA_COMPONENTS_DIR", os.path.join(_PLUGIN_DIR, "engines"))
+            creationflags = subprocess.CREATE_NEW_CONSOLE if sys.platform == "win32" else 0
+            try:
+                cls._proc = subprocess.Popen(
+                    [venv_py, server_py, "--engine", "strata", "--config", json_file,
+                     "--port", str(cls.PORT)],
+                    cwd=install, env=env, creationflags=creationflags, close_fds=True,
+                )
+            except Exception as e:
+                return False, f"failed to start {cls.TITLE}: {type(e).__name__}: {e}"
+
+            deadline = time.time() + wait_timeout
+            while time.time() < deadline:
+                time.sleep(poll_interval)
+                h = cls.health(timeout=2.0)
+                if h.get("ok") and h.get("models"):
+                    cls._active_build = target
+                    print(f"[BSAI-LLM-Strata] {cls.TITLE} 引擎就绪 @{cls.PORT}: {h.get('models')}")
+                    return True, f"started_and_ready @{cls.PORT}"
+                if cls._proc.poll() is not None:
+                    return False, (f"The {cls.TITLE} service process exited. "
+                                   f"See {cls.KEY}-setup.log / strata-{cls.TAG}*.log.")
+            return False, f"timed out waiting for {cls.TITLE} to start ({wait_timeout:.0f}s)."
+
+    # ---------- process control ----------
+    @classmethod
+    def _stop(cls, timeout=15.0):
+        proc = cls._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(timeout)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+            if proc.poll() is None:
+                try:
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                                   capture_output=True, timeout=10)
+                except Exception:
+                    pass
+        cls._proc = None
+        cls._model_ids = []
+
+    @classmethod
+    def stop(cls):
+        cls._stop()
+        return {"ok": True}
+
+
+class Hy4Manager(_ShapeTierManager):
+    """腾讯 Hy4.1-Flash 220B-A12B（strata-hy4 @127.0.0.1:8090）."""
+    _proc = None
+    KEY = "hy4"
+    TITLE = "Tencent Hy4.1-Flash"
+    HOST = HY4_HOST
+    PORT = HY4_PORT
+    BASE_URL = HY4_BASE_URL
+    FAMILY = HY4_FAMILY
+    TAG = HY4_TAG
+    MODEL_DIR = HY4_MODEL_DIR
+    DEFAULT_BUILD = HY4_DEFAULT_BUILD
+    BUILD_FILES = HY4_BUILD_FILES
+    BUILD_GIB = HY4_BUILD_GIB
+    SIDECARS = HY4_SIDECARS
+
+
+class NemoChonkManager(_ShapeTierManager):
+    """Mistral 5 Nano NemoChonk-Nano-95B-A7B（strata-nemochonk @127.0.0.1:8091）."""
+    _proc = None
+    KEY = "nemochonk"
+    TITLE = "Mistral 5 Nano NemoChonk 95B-A7B"
+    HOST = NEMOCHONK_HOST
+    PORT = NEMOCHONK_PORT
+    BASE_URL = NEMOCHONK_BASE_URL
+    FAMILY = NEMOCHONK_FAMILY
+    TAG = NEMOCHONK_TAG
+    MODEL_DIR = NEMOCHONK_MODEL_DIR
+    DEFAULT_BUILD = NEMOCHONK_DEFAULT_BUILD
+    BUILD_FILES = NEMOCHONK_BUILD_FILES
+    BUILD_GIB = NEMOCHONK_BUILD_GIB
+    SIDECARS = NEMOCHONK_SIDECARS
+
+
+# ---------------------------------------------------------------------------
 # ComfyUI nodes
 # ---------------------------------------------------------------------------
 class BSAI_LLM_Call:
@@ -5621,12 +5992,12 @@ _BASALT_FAMILIES = (
 BSAI_ENGINE_EXES = (
     "strata.exe", "strata-vision.exe", "strata-q4-lite.exe", "strata-dsv41.exe",
     "llama-server.exe", "ninfer-serve.exe", "basalt.exe", "basalt-vision.exe",
-    "strata-glimmer.exe",
+    "strata-glimmer.exe", "strata-hy4.exe", "strata-nemochonk.exe",
 )
 # BSAI 本地 LLM 占用端口：8080 Strata GGUF / 8082 Flint / 8083 DeepSeek /
 # 8084 Qwen4 GGUF / 8085 Nemotron / 8086 Qwen4 .strata / 8087 Basalt 代理 / 8088 Basalt 引擎 /
-# 8089 Muse-Glimmer strata-glimmer。
-BSAI_LLM_PORTS = (8080, 8082, 8083, 8084, 8085, 8086, 8087, 8088, 8089)
+# 8089 Muse-Glimmer / 8090 Hy4.1-Flash / 8091 NemoChonk。
+BSAI_LLM_PORTS = (8080, 8082, 8083, 8084, 8085, 8086, 8087, 8088, 8089, 8090, 8091)
 
 
 def _ourside_exe(exe):
@@ -6350,6 +6721,8 @@ def stop_all_running_engines(except_label=None, release_cache=True, verbose=True
         ("BSAI Flint", FlintManager, FLINT_PORT),
         ("BSAI DeepSeek", DeepSeekManager, DEEPSEEK_PORT),
         ("BSAI Glimmer", getattr(sys.modules[__name__], "GlimmerManager", None), GLIMMER_PORT),
+        ("BSAI Hy4", getattr(sys.modules[__name__], "Hy4Manager", None), HY4_PORT),
+        ("BSAI NemoChonk", getattr(sys.modules[__name__], "NemoChonkManager", None), NEMOCHONK_PORT),
         ("BSAI Qwen4", getattr(sys.modules[__name__], "Qwen4Manager", None), QWEN4_PORT),
     ]
     stopped = []
@@ -6404,7 +6777,9 @@ def stop_all_running_engines(except_label=None, release_cache=True, verbose=True
 __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "StrataManager",
            "NInferManager", "NemotronManager", "FlintManager", "DeepSeekManager",
            "StrataQ4Manager", "BasaltManager", "GlimmerManager",
+           "Hy4Manager", "NemoChonkManager",
            "setup_web_routes", "stop_all_running_engines",
            "DEFAULT_STRATA_BASE_URL", "DEFAULT_STRATA_MODEL", "NINFER_BASE_URL",
            "NINFER_PORT", "NEMOTRON_BASE_URL", "NEMOTRON_PORT",
-           "DEEPSEEK_BASE_URL", "DEEPSEEK_PORT", "GLIMMER_BASE_URL", "GLIMMER_PORT"]
+           "DEEPSEEK_BASE_URL", "DEEPSEEK_PORT", "GLIMMER_BASE_URL", "GLIMMER_PORT",
+           "HY4_BASE_URL", "HY4_PORT", "NEMOCHONK_BASE_URL", "NEMOCHONK_PORT"]

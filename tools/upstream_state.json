@@ -1,60 +1,48 @@
 {
   "schema": 1,
-  "checked_at": "2026-12-25 14:40:45",
+  "checked_at": "2026-12-26 11:28:16",
   "feed": {
-    "app": "0.2.42",
-    "control": "0.1.94",
+    "app": "0.2.44",
+    "control": "0.1.96",
     "engine": "0.1.94",
     "shapes": {
       "dsv41": "0.1.94",
       "glimmer": "0.1.94",
-      "hy4": "0.1.83",
+      "hy4": "0.1.95",
       "inkling2": "0.1.83",
       "ling32": "0.1.83",
-      "nemochonk": "0.1.94",
+      "nemochonk": "0.1.96",
       "q4_lite": "0.1.94"
     },
     "dsv41": "0.1.59"
   },
   "roles": {
     "main": {
-      "control_dir": "Strata-0.1.94",
-      "control": "0.1.94",
+      "control_dir": "Strata-0.1.96",
+      "control": "0.1.96",
       "deepseek_supported": true
     },
     "q4s": {
-      "control_dir": "Strata-0.1.94",
-      "control": "0.1.94",
+      "control_dir": "Strata-0.1.96",
+      "control": "0.1.96",
       "deepseek_supported": true
     },
     "deepseek": {
-      "control_dir": "Strata-0.1.94",
-      "control": "0.1.94",
+      "control_dir": "Strata-0.1.96",
+      "control": "0.1.96",
       "deepseek_supported": true
     }
   },
   "actions": [
-    "control 0.1.94 → Strata-0.1.94",
-    "主引擎 0.1.94 → engines\\engine\\0.1.94-windows-x86_64-cuda-cuda13",
-    "q4_lite 引擎 0.1.94 → engines\\shapes\\q4_lite\\engine\\0.1.94-windows-x86_64-cuda-cuda13",
-    "glimmer 引擎 0.1.94 → engines\\shapes\\glimmer\\engine\\0.1.94-windows-x86_64-cuda-cuda13",
-    "主档引擎绑定: strata-iq2_xs.json → ..\\engines\\engine\\0.1.94-windows-x86_64-cuda-cuda13\\strata.exe",
-    "主档引擎绑定: strata-iq3_s.json → ..\\engines\\engine\\0.1.94-windows-x86_64-cuda-cuda13\\strata.exe",
-    "主档引擎绑定: strata-iq3_xxs.json → ..\\engines\\engine\\0.1.94-windows-x86_64-cuda-cuda13\\strata.exe",
-    "主档引擎绑定: strata-q2_0.json → ..\\engines\\engine\\0.1.94-windows-x86_64-cuda-cuda13\\strata.exe",
-    "补丁 Strata: server.py 视觉上报: 已打过",
+    "hy4 引擎 0.1.95 → engines\\shapes\\hy4\\engine\\0.1.95-windows-x86_64-cuda-cuda13",
+    "nemochonk 引擎 0.1.96 → engines\\shapes\\nemochonk\\engine\\0.1.96-windows-x86_64-cuda-cuda13",
     "补丁 Strata-0.1.89: server.py 视觉上报: 已打过",
     "补丁 Strata-0.1.92: server.py 视觉上报: 已打过",
     "补丁 Strata-0.1.93: server.py 视觉上报: 已打过",
-    "补丁 Strata-0.1.94: serve-web-app.js→serve\\web\\app.js，serve-web-index.html→serve\\web\\index.html，serve-web-bsai-logo.png→serve\\web\\bsai-logo.png，webfiles.py（共享皮肤），server.py 视觉上报: 已打 3 处"
+    "补丁 Strata-0.1.94: server.py 视觉上报: 已打过",
+    "补丁 Strata-0.1.96: server.py 视觉上报: 已打过"
   ],
   "controls": [
-    {
-      "dir": "Strata",
-      "version": "0.2.9",
-      "kind": "source",
-      "deepseek": true
-    },
     {
       "dir": "Strata-0.1.89",
       "version": "0.1.89",
@@ -78,17 +66,18 @@
       "version": "0.1.94",
       "kind": "bundle",
       "deepseek": true
+    },
+    {
+      "dir": "Strata-0.1.96",
+      "version": "0.1.96",
+      "kind": "bundle",
+      "deepseek": true
     }
   ],
   "verify": {
-    "at": "2026-12-25 14:41:39",
+    "at": "2026-12-26 11:35:16",
     "ok": true,
     "checks": [
-      {
-        "name": "Strata 工作台 app.js",
-        "ok": true,
-        "detail": "与 bsai-patches 一致"
-      },
       {
         "name": "Strata-0.1.89 工作台 app.js",
         "ok": true,
@@ -110,24 +99,29 @@
         "detail": "与 bsai-patches 一致"
       },
       {
-        "name": "Strata-0.1.94 视觉上报补丁",
+        "name": "Strata-0.1.96 工作台 app.js",
+        "ok": true,
+        "detail": "与 bsai-patches 一致"
+      },
+      {
+        "name": "Strata-0.1.96 视觉上报补丁",
         "ok": true,
         "detail": "已打"
       },
       {
         "name": "角色 main 有可用 control",
         "ok": true,
-        "detail": "Strata-0.1.94 (0.1.94)"
+        "detail": "Strata-0.1.96 (0.1.96)"
       },
       {
         "name": "角色 q4s 有可用 control",
         "ok": true,
-        "detail": "Strata-0.1.94 (0.1.94)"
+        "detail": "Strata-0.1.96 (0.1.96)"
       },
       {
         "name": "角色 deepseek 有可用 control",
         "ok": true,
-        "detail": "Strata-0.1.94 (0.1.94)"
+        "detail": "Strata-0.1.96 (0.1.96)"
       },
       {
         "name": "主引擎对齐 feed",
@@ -138,6 +132,21 @@
         "name": "q4_lite 引擎对齐 feed",
         "ok": true,
         "detail": "本地 0.1.94 / feed 0.1.94"
+      },
+      {
+        "name": "glimmer 形状引擎对齐 feed",
+        "ok": true,
+        "detail": "本地 0.1.94 / feed 0.1.94"
+      },
+      {
+        "name": "hy4 形状引擎对齐 feed",
+        "ok": true,
+        "detail": "本地 0.1.95 / feed 0.1.95"
+      },
+      {
+        "name": "nemochonk 形状引擎对齐 feed",
+        "ok": true,
+        "detail": "本地 0.1.96 / feed 0.1.96"
       },
       {
         "name": "主引擎 架构覆盖",
@@ -160,6 +169,36 @@
         "detail": "本机 621.24 ≥ 580.65"
       },
       {
+        "name": "glimmer 形状引擎 架构覆盖",
+        "ok": true,
+        "detail": "本机 sm_120 ⊂ [75, 80, 86, 89, 90, 120]"
+      },
+      {
+        "name": "glimmer 形状引擎 驱动版本",
+        "ok": true,
+        "detail": "本机 621.24 ≥ 580.65"
+      },
+      {
+        "name": "hy4 形状引擎 架构覆盖",
+        "ok": true,
+        "detail": "本机 sm_120 ⊂ [75, 80, 86, 89, 90, 120]"
+      },
+      {
+        "name": "hy4 形状引擎 驱动版本",
+        "ok": true,
+        "detail": "本机 621.24 ≥ 580.65"
+      },
+      {
+        "name": "nemochonk 形状引擎 架构覆盖",
+        "ok": true,
+        "detail": "本机 sm_120 ⊂ [75, 80, 86, 89, 90, 120]"
+      },
+      {
+        "name": "nemochonk 形状引擎 驱动版本",
+        "ok": true,
+        "detail": "本机 621.24 ≥ 580.65"
+      },
+      {
         "name": "主引擎文件存在",
         "ok": true,
         "detail": "engines/engine 下"
@@ -172,7 +211,7 @@
       {
         "name": "main/q4s 同一 control",
         "ok": true,
-        "detail": "Strata-0.1.94 / Strata-0.1.94"
+        "detail": "Strata-0.1.96 / Strata-0.1.96"
       },
       {
         "name": "Strata/bsai_model_manager.py 与补丁一致",

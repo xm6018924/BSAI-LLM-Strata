@@ -1,12 +1,53 @@
 # BSAI-LLM-Strata
 
-> Local **Qwen3.8-Flash-Next (125B MoE)**, **DeepSeek-V4.1-Flash** and **Meta Muse-Glimmer 1.5 30B** inference for ComfyUI, served via [Strata](https://github.com/Niko1221/Strata) and exposed as an OpenAI-compatible HTTP API.
+> Local **Qwen3.8-Flash-Next (125B MoE)**, **DeepSeek-V4.1-Flash**, **Meta Muse-Glimmer 1.5 30B**, **Tencent Hy4.1-Flash (220B-A12B)** and **Mistral 5 Nano NemoChonk (95B-A7B)** inference for ComfyUI, served via [Strata](https://github.com/Niko1221/Strata) and exposed as an OpenAI-compatible HTTP API.
 >
-> 本地 **Qwen3.8-Flash-Next (125B MoE)**、**DeepSeek-V4.1-Flash** 与 **Meta Muse-Glimmer 1.5 30B** 大模型推理插件，通过 [Strata](https://github.com/Niko1221/Strata) 引擎在本地运行，以 OpenAI 兼容 API 形式供 ComfyUI 全家桶调用。
+> 本地 **Qwen3.8-Flash-Next (125B MoE)**、**DeepSeek-V4.1-Flash**、**Meta Muse-Glimmer 1.5 30B**、**腾讯 Hy4.1-Flash (220B-A12B)** 与 **Mistral 5 Nano NemoChonk (95B-A7B)** 大模型推理插件，通过 [Strata](https://github.com/Niko1221/Strata) 引擎在本地运行，以 OpenAI 兼容 API 形式供 ComfyUI 全家桶调用。
 
 ---
 
 ## Latest release / 最新版本
+
+### Strata 0.2.43 + 0.2.44 两版两发（2026-12-26）/ control 0.1.96 + hy4 0.1.95 + nemochonk 0.1.96
+
+**中文**：上游把 0.2.43（腾讯 **Hy4.1-Flash** 220B-A12B 进原生 GGUF/`.strata` 引擎，附带 DFly2.1 无损草稿与 Vision 分片）和 0.2.44（**Mistral 5 Nano NemoChonk-95B-A7B**，DMTP-5 草稿默认开）连发两版，**upstream 自己写明只建议跑 Mistral 5 Nano 和混元的人升级**——Qwen4 / DeepSeek 侧本版没有专属提速。本机按这条口径只补新档，不动现有引擎：control 全部角色升到 **0.1.96**，主引擎与 q4_lite 仍是 **0.1.94**（feed 未变），DeepSeek 仍是 **0.1.59**；新装两个形状引擎 `hy4` **0.1.95** 与 `nemochonk` **0.1.96**。
+
+| 形状引擎 | 本机版本 | 包体（cuda13.0-win） | SHA256（前 8 位） |
+|---|---|---|---|
+| hy4（`strata-hy4.exe`） | **0.1.95**（build `e41448b45db4`） | 580,329,477 B / 装完 766,699,344 B | `c2387df8` |
+| nemochonk（`strata-nemochonk.exe`） | **0.1.96**（build `3cc82e5a4e61`） | 571,777,219 B / 装完 718,106,036 B | `97d5c923` |
+
+两包都覆盖 sm_75/80/86/89/90/**120** + compute_120，min driver 580.65（本机 621.24 ≥ 要求），本机 sm_120 在覆盖范围内。
+
+**新增两档接线（工作台 + 全家桶 + 加载器）**：
+- 端口避让：8085 已归 Nemotron、8089 归 Glimmer，新档分配 **8090（hy4）** 与 **8091（nemochonk）**；`BSAI_LLM_PORTS` / `BSAI_ENGINE_EXES` / 孤儿清理 / `stop_all_running_engines` 全部登记。
+- `Strata\bsai_model_manager.py`：新增 `SHAPE_TIERS` 一张表 + 通用扫描（主包 + Engram/Vision、DMTP-5/Vision/tokenizer 侧车逐件上报）、通用启动链（停别的档 → 缺配置才调 control `setup.py --family hy4-flash|nemochonk` → 按本机权重目录自愈 → `serve/server.py` 拉起 → 等端口就绪），`MANAGER_CAPABILITIES` 加 hy4/nemochonk。
+- 工作台前端：两张模型卡 + 两个快捷按钮，`MODEL_PORTS` 加 8090/8091，未下载权重时显示「未下载权重」而不是「未建包」。
+- `strata_manager.py`：新增 `Hy4Manager` / `NemoChonkManager`（共用 `_ShapeTierManager`，同 Glimmer 的 `ensure_running/models/base_url/health/stop` 接口）；`BSAI_ComfyUI_Nodes` 后端下拉加两项、`qwen_model_loader.js` 显隐表同步。
+- 自检：`tools/upstream_sync.py verify` 新增形状档检查（版本对齐 feed、架构覆盖、驱动），并让 `bind_main_engine` 不覆盖 hy4 的 `component:` exe。
+
+**权重没下（本机现状）**：两档只装了引擎，主包与侧车都没下载，工作台显示「未下载权重」并点名缺哪几个文件。要跑时按下面放（`models\LLM` 本机已联接到 G 盘，不进 C 盘）：
+- hy4 → `models\LLM\Hy4.1-Flash\`：`Hy4-Flash-SQ-64.strata`（62.03 GiB；SQ-96 89.58 / SQ-128 113.65）+ `Hy4-Flash-Engram-Q8.strata` + `Hy4-Flash-Vision.strata` + `tokenizer.json`。上游口径 **SQ-64 需 64GB 内存**，本机 63.5GB 属于压线，放不下的部分从 SSD 读。
+- nemochonk → `models\LLM\NemoChonk\`：`NemoChonk-Nano-95B-A7B-Ultra.strata`（47.22 GiB）/ `-Compact.strata`（35.53 GiB）+ `NemoChonk-Nano-95B-A7B-DMTP5.strata` + `NemoChonk-Nano-95B-A7B-Vision.strata` + `tokenizer\tekken.json`。12GB 卡即可起，本机更建议 Compact。
+
+**验收**：`upstream_sync.py verify` 全绿（含两个新形状档的版本/架构/驱动检查）；`py_compile` 对 `bsai_model_manager.py`、`strata_manager.py`、`BSAI_QwenNodes.py`、`upstream_sync.py` 全 exit 0；`node --check` 过 `serve/web/app.js` 与 `qwen_model_loader.js`；`apply-patches.ps1 -Check` 全部一致；临时端口 8092 起管理器实测 `/api/models` 返回 15 档，hy4/nemochonk 字段与缺件清单正确。**全程没有启动或重启任何服务**（8081 管理器仍是旧进程，重启后才会出现两张新卡）。
+
+**English**: upstream shipped 0.2.43 (Tencent **Hy4.1-Flash** 220B-A12B on the native `.strata` engine with DFly2.1 lossless draft and a Vision shard) and 0.2.44 (**Mistral 5 Nano NemoChonk-95B-A7B**, DMTP-5 draft on by default) back to back, and **upstream itself says only Mistral 5 Nano and Hunyuan users need to upgrade** — there is no Qwen4/DeepSeek-specific gain here. Following that, this machine only added the new tiers and left existing engines alone: every control role is now **0.1.96**, the main engine and q4_lite stay at **0.1.94** (feed unchanged), DeepSeek stays at **0.1.59**; the two new shape engines `hy4` **0.1.95** and `nemochonk` **0.1.96** are installed.
+
+| Shape engine | Local | Package (cuda13.0-win) | SHA256 (first 8) |
+|---|---|---|---|
+| hy4 (`strata-hy4.exe`) | **0.1.95** (build `e41448b45db4`) | 580,329,477 B / 766,699,344 B installed | `c2387df8` |
+| nemochonk (`strata-nemochonk.exe`) | **0.1.96** (build `3cc82e5a4e61`) | 571,777,219 B / 718,106,036 B installed | `97d5c923` |
+
+Both cover sm_75/80/86/89/90/**120** + compute_120 with min driver 580.65 (this machine: 621.24), and local sm_120 is covered.
+
+**Wiring of the two new tiers (workbench + bundle + loader)**: ports **8090 (hy4)** and **8091 (nemochonk)** (8085 is Nemotron, 8089 is Glimmer); registered in `BSAI_LLM_PORTS`, `BSAI_ENGINE_EXES`, orphan reaping and `stop_all_running_engines`. `Strata\bsai_model_manager.py` gained a single `SHAPE_TIERS` table, a generic scanner (main pack plus Engram/Vision or DMTP-5/Vision/tokenizer sidecars, each reported separately) and a generic start path (yield other tiers → generate config through control `setup.py --family hy4-flash|nemochonk` only when missing → heal to local weight dirs → start `serve/server.py` → wait for the port). The workbench got two cards and two quick buttons plus `MODEL_PORTS` 8090/8091, and shows "weights not downloaded" instead of "no pack" for these tiers. `strata_manager.py` gained `Hy4Manager` / `NemoChonkManager` (shared `_ShapeTierManager`, same `ensure_running/models/base_url/health/stop` surface as Glimmer), and `BSAI_ComfyUI_Nodes` exposes both backends in the dropdown and widget-visibility table. `upstream_sync.py verify` now also checks shape engines (feed alignment, arch coverage, driver) and `bind_main_engine` no longer overwrites hy4's `component:` exe.
+
+**Weights are not downloaded here**: only engines are installed; the workbench reports "weights not downloaded" and names the missing files. Drop them into `models\LLM` (junctioned to the G: drive on this box, never on C:): hy4 → `models\LLM\Hy4.1-Flash\` with `Hy4-Flash-SQ-64.strata` (62.03 GiB; SQ-96 89.58 / SQ-128 113.65) + `Hy4-Flash-Engram-Q8.strata` + `Hy4-Flash-Vision.strata` + `tokenizer.json`; nemochonk → `models\LLM\NemoChonk\` with `NemoChonk-Nano-95B-A7B-Ultra.strata` (47.22 GiB) or `-Compact.strata` (35.53 GiB) + `-DMTP5.strata` + `-Vision.strata` + `tokenizer\tekken.json`. SQ-64 officially wants 64 GB RAM (this box has 63.5 GB, so it leans on SSD), while NemoChonk Compact is the better fit at 12 GB VRAM and up.
+
+**Verified**: `upstream_sync.py verify` all green (including both new shape engines' version/arch/driver checks); `py_compile` exit 0 for `bsai_model_manager.py`, `strata_manager.py`, `BSAI_QwenNodes.py` and `upstream_sync.py`; `node --check` passes for `serve/web/app.js` and `qwen_model_loader.js`; `apply-patches.ps1 -Check` reports no drift; a temporary manager on port 8092 returned 15 tiers from `/api/models` with correct hy4/nemochonk fields and missing-file lists. **No service was started or restarted** (the 8081 manager is still the old process; the two new cards appear after it is restarted).
+
+**On another PC**: run `python tools/upstream_sync.py apply --targets control shapes --shapes hy4 nemochonk` (control 0.1.96 is required for the `hy4-flash` / `nemochonk` families). Then place weights as above; the first switch generates `strata-hy4-flash-sq-64.json` / `strata-nemochonk-ultra.json` automatically.
 
 ### Strata 0.2.42 全组件升级（2026-12-25）/ control 0.1.94 + 主引擎 0.1.94 + q4_lite 0.1.94 + glimmer 0.1.94
 
