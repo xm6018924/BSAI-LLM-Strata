@@ -1420,7 +1420,10 @@ def _ensure_setup_json(model_name, json_file, role="main"):
             f"sys.argv=[r'{_sp}']+sys.argv[1:]; "
             f"runpy.run_path(r'{_sp}', run_name='__main__')"
         )
-        cmd = [venv_py, "-c", bootstrap, _sp] + flags
+        # 注意: -c 之后的第一项就是 sys.argv[1]，bootstrap 自己会补回脚本路径；
+        # 这里若再传一次 _sp，setup.py 的 argparse 会把插件目录当成多余位置参数报
+        # "unrecognized arguments: ...\setup.py"。
+        cmd = [venv_py, "-c", bootstrap] + flags
     else:
         cmd = [venv_py, str(setup_py)] + flags
 
@@ -1465,6 +1468,50 @@ def _ensure_setup_json(model_name, json_file, role="main"):
     return True
 
 
+def _via_models_base(val):
+    """把指向「另一块盘的 models 真实路径」换成 models 根下的等效路径。
+
+    本机 models/LLM 常是指到 G:/D: 的目录联接，引擎报回的 tokenizer / pack 路径是真实盘，
+    与 C 盘的 INSTALL_DIR 跨盘没法相对化；按 ".../models/<tail>" 的尾部在 models 根下重定位
+    后就能转成相对路径（junction 两边是同一份文件）。
+    """
+    s = str(val).replace("\\", "/")
+    i = s.lower().find("/models/")
+    if i < 0:
+        return None
+    try:
+        cand = _find_models_base() / s[i + len("/models/"):].replace("/", os.sep)
+    except Exception:
+        return None
+    return cand if cand.exists() else None
+
+
+def _relative(val, want_dir=False):
+    """绝对路径 → 相对 INSTALL_DIR 的正斜杠路径（跨盘/不可达时原样保留）。
+
+    已经是相对路径的一律不动：相对路径本身就跟着整包走，不需要重算。
+    """
+    if not val or not isinstance(val, str) or val.startswith("component:"):
+        return val, False
+    if not os.path.isabs(val):
+        return val, False
+    p = Path(val)
+    ok = p.is_dir() if want_dir else p.is_file()
+    cand = _via_models_base(val)               # 跨盘的 models 真实路径 → junction 等效路径
+    if cand is not None:
+        p, ok = cand, True
+    elif not ok:
+        return val, False                      # 本机不存在：留给后续报错点名，别转成假相对
+    try:
+        rel = os.path.relpath(str(p), str(INSTALL_DIR))
+    except ValueError:                         # 跨盘符没法相对化（如 UNC / 另一块盘）
+        return val, False
+    if os.path.isabs(rel):
+        return val, False
+    rel = rel.replace(os.sep, "/")
+    return rel, (rel != val)
+
+
 # Hy4 / NemoChonk 的 run config：缺失时同样走 control bundle setup.py 生成。
 # 家族名 / 模型名 / 权重目录 / 端口全部取 SHAPE_TIERS，不在两处各写一份口径。
 def _ensure_shape_tier_json(key, spec, json_file):
@@ -1497,7 +1544,8 @@ def _ensure_shape_tier_json(key, spec, json_file):
         f"sys.argv=[r'{sp}']+sys.argv[1:]; "
         f"runpy.run_path(r'{sp}', run_name='__main__')"
     )
-    cmd = [venv_py, "-c", bootstrap, sp] + flags
+    # 同上: -c 后不再补 sp，否则 argparse 会收到多余位置参数。
+    cmd = [venv_py, "-c", bootstrap] + flags
     log_path = INSTALL_DIR / f"setup-autogen-{key}.log"
     env = os.environ.copy()
     env["STRATA_INSTALL_DIR"] = str(INSTALL_DIR)
@@ -1540,8 +1588,80 @@ def _ensure_shape_tier_json(key, spec, json_file):
 # Hy4 / NemoChonk run-config 自愈：换机 / 整包拷贝后把旧机绝对路径按本机权重目录重接。
 # 与 Glimmer 那份同口径（只在真改了时落盘，留 .bak_before_shape_heal），但侧车参数名
 # 不同：hy4 用 --engram / --vision-shard，NemoChonk 用 --mtp / --vision。
-_SHAPE_PATH_FLAGS = ("--model", "--draft", "--mtp", "--mmproj", "--vision",
-                     "--vision-shard", "--engram", "--tokenizer")
+# hy4 的路径参数是 --native（shard1 主 GGUF）/ --pack / --vision-shard / --draft-model，
+# nemochonk 走 --mtp / --vision；表格里一并列出，没出现的 flag 自然不匹配、不动。
+_SHAPE_PATH_FLAGS = ("--model", "--native", "--pack", "--draft", "--draft-model",
+                     "--mtp", "--mmproj", "--vision", "--vision-shard", "--engram",
+                     "--tokenizer")
+# 这些 flag 的值是目录（pack 根 / tokenizer 目录），相对化时按目录判存在。
+_SHAPE_DIR_FLAGS = ("--pack", "--tokenizer")
+
+# --- strata-hy4（GGUF 档）参数口径纠正 -------------------------------------------------
+# setup.py 在 control 0.1.96 里按上游 0.1.96 的算路写成 `--expert-vram <GiB>` 与
+# `--draft dfly2.1`，但 feed 里投递的 hy4 引擎目前只有 0.1.95，两边对不上；实测三处都会把
+# 引擎直接顶掉（日志在 Strata\strata-hy4-flash-*.log）：
+#   --expert-vram 5.77/10/12/16 → INFO expert_slots=0 → invalid hy4-flash CPU expert configuration
+#   --draft dfly2.1             → "--draft dfly2.1: only dfly is supported"（引擎 exit 2）
+#   CPU_WORKERS=0（auto）        → 本机 24 核算出 24，引擎上限在 16（16 挂 / 15 过）
+# 引擎自己的说法是「omit --expert-host/EXPERT_HOST_GIB，用 --resident-experts 做 GPU/RAM 放置，
+# 或者不给就全量宿主预载」，所以这里只删不加：让引擎按实际显存自己算 slots（24GB 卡算得 3173）。
+# 换到认 --expert-vram 的新引擎后，这三条一并去掉即可。
+HY4_ENGINE_MAX_CPU_WORKERS = 15
+HY4_ENGINE_DROP_FLAGS = ("--expert-vram", "--expert-host")
+HY4_ENGINE_ARG_RENAMES = {"dfly2.1": "dfly"}
+
+
+def _hy4_engine_pin_args(cfg):
+    """把 hy4 run-config 纠成 0.1.95 引擎真正接受的参数；返回改动说明（空=无需改）。
+
+    只动 args / args_written / auto_args 里的 `--expert-vram|--expert-host`（连值删掉）、
+    `dfly2.1 → dfly`，以及 env 里的 CPU_WORKERS（钳到物理核数与引擎上限的较小值）。
+    路径、显存/上下文、其余 50 多项 env 一律不碰，相对路径保持不变。
+    """
+    changed: list = []
+
+    def _fix(args):
+        args = [str(a) for a in (args or [])]
+        out: list = []
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a in HY4_ENGINE_DROP_FLAGS:
+                if i + 1 < len(args) and not str(args[i + 1]).startswith("-"):
+                    changed.append(f"删除 {a} {args[i + 1]}（0.1.95 引擎会因此 expert_slots=0）")
+                    i += 2
+                else:
+                    changed.append(f"删除 {a}（0.1.95 引擎不认识）")
+                    i += 1
+                continue
+            renamed = HY4_ENGINE_ARG_RENAMES.get(a)
+            if renamed is not None:
+                changed.append(f"{a} → {renamed}（0.1.95 引擎只认 {renamed}）")
+                out.append(renamed)
+            else:
+                out.append(a)
+            i += 1
+        return out
+
+    for key in ("args", "args_written", "auto_args"):
+        if isinstance(cfg.get(key), list):
+            cfg[key] = _fix(cfg[key])
+
+    env = cfg.get("env")
+    if isinstance(env, dict):
+        cores = os.cpu_count() or 8
+        want = str(max(1, min(int(cores), HY4_ENGINE_MAX_CPU_WORKERS)))
+        have = str(env.get("STRATA_HY4_FLASH_CPU_WORKERS", ""))
+        if have != want:
+            env["STRATA_HY4_FLASH_CPU_WORKERS"] = want
+            changed.append(f"STRATA_HY4_FLASH_CPU_WORKERS {have or '未设'} → {want}"
+                           f"（引擎上限 <16，auto 在本机算出 {cores}）")
+        # IQ2_CH 的 17839 个专家要 pin 37.8 GB 宿主内存；64GB 机器上 pin 完系统只剩 0.2 GiB，
+        # 加载会掉进页文件抖动（实测 5~6 分钟才 ready）。置 0 改成按需 mmap，让页缓存可回收。
+        if str(env.get("STRATA_HY4_FLASH_PIN_EXPERT_MMAP", "")) != "0":
+            changed.append("STRATA_HY4_FLASH_PIN_EXPERT_MMAP → 0（不 pin 37.8GB 专家）")
+            env["STRATA_HY4_FLASH_PIN_EXPERT_MMAP"] = "0"
+    return changed
 
 
 def _heal_shape_tier_json(json_file, spec):
@@ -1566,6 +1686,17 @@ def _heal_shape_tier_json(json_file, spec):
     def _remap(val):
         if not val or not isinstance(val, str) or val.startswith("component:"):
             return val, False
+        if not os.path.isabs(val):
+            # 相对路径：落在本档目录就原样保留（否则每次自愈都相对↔绝对来回改写、
+            # 每次都写盘），只把指到别档同名文件的接回本档。
+            p = Path(INSTALL_DIR) / val.replace("/", os.sep)
+            if p.exists():
+                pdir = os.path.normcase(os.path.normpath(str(p.parent)))
+                if pdir != os.path.normcase(os.path.normpath(str(folder))):
+                    cand = local.get(p.name.lower())
+                    if cand is not None:
+                        return str(cand), True
+                return val, False
         if os.path.isabs(val) and Path(val).exists():
             return val, False
         cand = local.get(os.path.basename(val.replace("/", os.sep)).lower())
@@ -1583,10 +1714,44 @@ def _heal_shape_tier_json(json_file, spec):
                 if ok:
                     args[i] = nv
                     changed.append(f"{args[i-1]} → 本机 {os.path.basename(nv)}")
+                rv, rok = _relative(args[i], want_dir=(args[i - 1] in _SHAPE_DIR_FLAGS))
+                if rok:
+                    args[i] = rv
+                    changed.append(f"{args[i-1]} → 相对 {rv}")
         return args
 
     cfg["args"] = _rewrite(cfg.get("args"))
     cfg["args_written"] = _rewrite(cfg.get("args_written"))
+    # auto_args 是 setup.py 记下的"建议参数"，引擎不读，但它也存着上一台机的绝对路径；
+    # 一并相对化，免得整份配置里残留盘符让人以为还能换不了机。
+    if "auto_args" in cfg:
+        cfg["auto_args"] = _rewrite(cfg.get("auto_args"))
+
+    # hy4 的 GGUF 档还要纠参数口径（--expert-vram / dfly2.1 / CPU_WORKERS），
+    # 否则 0.1.95 引擎必然起不来——与路径无关，换机同样要纠。
+    if spec.get("tag") == HY4_TAG:
+        _native = ""
+        _a = cfg.get("args") or []
+        if "--native" in _a:
+            try:
+                _native = str(_a[_a.index("--native") + 1]).lower()
+            except IndexError:
+                _native = ""
+        if _native.endswith(".gguf"):
+            changed.extend(_hy4_engine_pin_args(cfg))
+
+    # tokenizer 是顶层字段（不在 args 里）：本机存在的绝对路径转相对，失效的绝对路径清空。
+    tok = cfg.get("tokenizer")
+    if tok and isinstance(tok, str):
+        if os.path.isabs(tok) and not Path(tok).is_dir():
+            cfg["tokenizer"] = ""
+            changed.append("tokenizer 失效绝对路径已清除")
+        else:
+            rv, rok = _relative(tok, want_dir=True)
+            if rok:
+                cfg["tokenizer"] = rv
+                changed.append(f"tokenizer → 相对 {rv}")
+
     if str(cfg.get("cwd") or ".") != ".":
         cfg["cwd"] = "."
         changed.append('cwd = "."')
@@ -1662,48 +1827,7 @@ def _heal_glimmer_json(json_file, control_dir=None, model_key="glimmer"):
             return str(cand), True
         return val, False                          # 本地缺权重：原值留给后续报错点名
 
-    def _via_models_base(val):
-        """把指向「另一块盘的 models 真实路径」换成 models 根下的等效路径。
-
-        本机 models/LLM 常是指到 G:/D: 的目录联接，引擎报回的 tokenizer / pack 路径是真实盘，
-        与 C 盘的 INSTALL_DIR 跨盘没法相对化；按 ".../models/<tail>" 的尾部在 models 根下重定位
-        后就能转成相对路径（junction 两边是同一份文件）。
-        """
-        s = str(val).replace("\\", "/")
-        i = s.lower().find("/models/")
-        if i < 0:
-            return None
-        try:
-            cand = _find_models_base() / s[i + len("/models/"):].replace("/", os.sep)
-        except Exception:
-            return None
-        return cand if cand.exists() else None
-
-    def _relative(val, want_dir=False):
-        """绝对路径 → 相对 INSTALL_DIR 的正斜杠路径（跨盘/不可达时原样保留）。
-
-        已经是相对路径的一律不动：相对路径本身就跟着整包走，不需要重算。
-        """
-        if not val or not isinstance(val, str) or val.startswith("component:"):
-            return val, False
-        if not os.path.isabs(val):
-            return val, False
-        p = Path(val)
-        ok = p.is_dir() if want_dir else p.is_file()
-        cand = _via_models_base(val)               # 跨盘的 models 真实路径 → junction 等效路径
-        if cand is not None:
-            p, ok = cand, True
-        elif not ok:
-            return val, False                      # 本机不存在：留给后续报错点名，别转成假相对
-        try:
-            rel = os.path.relpath(str(p), str(INSTALL_DIR))
-        except ValueError:                         # 跨盘符没法相对化（如 UNC / 另一块盘）
-            return val, False
-        if os.path.isabs(rel):
-            return val, False
-        rel = rel.replace(os.sep, "/")
-        return rel, (rel != val)
-
+    # _via_models_base / _relative 已提到模块级（Hy4/NemoChonk 共用同一份口径）
     changed: list[str] = []
 
     def _rewrite_args(args):
@@ -1977,6 +2101,31 @@ def free_port(port, timeout=15):
                 pass
         time.sleep(1)
     return not _pids_listening_on(port)
+
+
+def _serving_model_ids(port, timeout=2.0):
+    """端口上引擎 /v1/models 的 id 列表；没起/不健康返回 []。
+
+    只做只读探测，用于「同一档已经在跑就别重起」的判定——不能只看端口有没有监听，
+    因为 glimmer 标准档与 NSFW 档共用 8089，端口活着不代表端口上就是你想要的那一档。
+    """
+    import urllib.request
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=timeout) as r:
+            if r.status != 200:
+                return []
+            data = json.loads(r.read().decode("utf-8", "replace") or "{}")
+    except Exception:
+        return []
+    return [str(d.get("id") or "") for d in (data.get("data") or []) if d.get("id")]
+
+
+def _glimmer_ids_match_tier(ids, model_key):
+    """端口上的模型 id 是否就是该 Glimmer 档：CHiPS-Abliterated 两档靠 id 里的 chips 区分。"""
+    if not ids:
+        return False
+    want_nsfw = bool(_glimmer_variant(model_key).get("nsfw"))
+    return all(("chips" in i.lower()) == want_nsfw for i in ids)
 
 
 def _free_ram_mib():
@@ -2382,6 +2531,19 @@ def start_strata(model_name):
 
     # 切换前先卸载旧模型驻留（句柄杀 -> 端口清 -> 镜像兜底 -> 等显存/内存回收），
     # 只留下目标档；否则旧引擎攥着 16~24 GB 显存，新档要么起不来要么被算成 0 专家缓存。
+    # Glimmer 两档例外：同一档已经在 8089 上应答就直接认账——启动器（BSAI_glimmer*.bat）
+    # 与工作台都会对「当前档」再点一次，30B 重载一次要 5~8 分钟且中途整段不可用。
+    # 判定必须看 /v1/models 的 id（chips = NSFW 档），不能只看端口是否在听：
+    # 标准档与 NSFW 档共用 8089，端口活着不代表就是本档。
+    if model_name in GLIMMER_VARIANTS:
+        _gport = (_ENGINE_PORTS.get(model_name) or (GLIMMER_PORT,))[0]
+        _gids = _serving_model_ids(_gport)
+        if _glimmer_ids_match_tier(_gids, model_name):
+            print(f"[BSAI Manager] {GLIMMER_VARIANTS[model_name]['label']} 已在 {_gport} 上运行"
+                  f"（{','.join(_gids)}），跳过重启")
+            _finish_switch(model_name, _gport)
+            return
+
     _unload_other_models(model_name)
 
     # --- Flint 40B：独立 llama.cpp 引擎，端口 8082，不影响 8080 上的 Strata ---
