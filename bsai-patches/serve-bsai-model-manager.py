@@ -2341,6 +2341,7 @@ def _patch_serve_server_modal():
     live = _live_control_dirs()
     for server_py in _serve_server_copies():
         _patch_one_serve_server(server_py, is_live=server_py.parent.parent.resolve() in live)
+    _patch_serve_hy4_pictures()
 
 
 def _live_control_dirs():
@@ -2440,6 +2441,58 @@ def _patch_one_serve_server(server_py, is_live=True):
         print(f"[BSAI Manager] server.py 已补丁：视觉得分按引擎自带 --vision 上报（{changed} 处）")
     except OSError as e:
         print(f"[BSAI Manager] server.py 能力补丁写入失败: {e}")
+
+
+# Hy4-Flash 0.1.95 的引擎里已经有完整的原生视觉（帮助里有 --vision-shard mmproj.gguf /
+# --vision-mode，二进制带 SigLIP2 编码器、GENI 图片包与 "HY4_FLASH_VISION encoded ..." 行）；
+# 上游 control 也为它写好了编码器 serve/hy4_flash_pictures.py，并且在 cfg 带 --vision-shard 时
+# 就把 svc.vision 挂成 Hy4FlashPictures（server.py 约 12286 行）。可发图路径又被一句
+# `if images and (self.hy4 or ...)` 整段拦进"in-process 引擎自己读图"分支：那里要求引擎
+# `--info` 的 kv 行写 images=1，而 0.1.95 的 --info 还只有人类可读表格（没有 arch=... 这行），
+# probe 取不到 images，于是回 "this Hy4-Flash engine does not read images yet"，图片连
+# Hy4FlashPictures.build 都走不到。这里把"已挂 Hy4FlashPictures"的 hy4 从那个分支里摘出来，
+# 让它落到 build → DSI1 → GENI 的原生视觉路径。引擎升级覆盖 server.py 后管理器启动时自动重打。
+_SERVE_HY4_PICTURES_MARKER = "# BSAI: hy4 engine pictures"
+
+
+def _patch_one_serve_hy4(server_py, is_live=True):
+    try:
+        text = server_py.read_text(encoding="utf-8")
+    except OSError as e:
+        print(f"[BSAI Manager] hy4 图片闸门补丁跳过（读取失败）: {e}")
+        return
+    if _SERVE_HY4_PICTURES_MARKER in text:
+        return
+    anchor = "if images and (self.hy4 or self.inkling"
+    lines = text.splitlines(keepends=True)
+    hits = [i for i, line in enumerate(lines) if anchor in line]
+    if len(hits) != 1:
+        if is_live:
+            print(f"[BSAI Manager] 在用 control 的 hy4 图片分支锚点命中 {len(hits)} 处（版式变了），"
+                  "hy4 发图仍会被回 'does not read images yet'")
+        return
+    i = hits[0]
+    old_line = lines[i]
+    new_line = old_line.replace(
+        anchor,
+        "if images and ((self.hy4 and not isinstance(self.vision, Hy4FlashPictures)) or self.inkling", 1)
+    new_line = new_line.rstrip("\r\n") + "   " + _SERVE_HY4_PICTURES_MARKER + "\n"
+    lines[i] = new_line
+    text = "".join(lines)
+    try:
+        backup = server_py.with_suffix(".py.bak_before_hy4_pictures")
+        if not backup.exists():
+            backup.write_text(server_py.read_text(encoding="utf-8"), encoding="utf-8")
+        server_py.write_text(text, encoding="utf-8")
+        print(f"[BSAI Manager] server.py 已补丁：hy4 走 Hy4FlashPictures 原生识图（第 {i + 1} 行）")
+    except OSError as e:
+        print(f"[BSAI Manager] hy4 图片闸门补丁写入失败: {e}")
+
+
+def _patch_serve_hy4_pictures():
+    live = _live_control_dirs()
+    for server_py in _serve_server_copies():
+        _patch_one_serve_hy4(server_py, is_live=server_py.parent.parent.resolve() in live)
 
 
 def _start_shape_tier(model_name):

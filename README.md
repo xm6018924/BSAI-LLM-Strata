@@ -8,6 +8,29 @@
 
 ## Latest release / 最新版本
 
+### Hy4.1-Flash / NemoChonk 两档看图接通（2026-12-26）/ pictures on Hy4.1-Flash and NemoChonk — both engines read images now
+
+**中文**：两档发动机其实都自带原生视觉，卡住的是服务层。Hy4 0.1.95 的二进制里已经有完整的 SigLIP2 编码器（`--vision-shard mmproj-Hy4.1-flash-bf16.gguf`、`GENI` 图片包、`DSI1` 格式，运行日志会打 `HY4_FLASH_VISION encoded pictures=1 rows=27 encode_s=11.359 format=gguf backend=gpu`），control 也早就写好了 `serve/hy4_flash_pictures.py` 并在 run config 带 `--vision-shard` 时把 `svc.vision` 挂成 `Hy4FlashPictures`；但发图路径被 `if images and (self.hy4 or …)` 整段拦进了"in-process 引擎自己读图"分支，而那个分支要求引擎 `--info` 的 kv 行写 `images=1`——0.1.95 的 `--info` 还只有人类可读表格（没有 `arch=…` 这一行），probe 取不到 `images`，于是不管有没有视觉包都回 `this Hy4-Flash engine does not read images yet`。
+
+修法是管理器启动时给在用 control 的 `serve/server.py` 打一处**幂等**补丁：把"已挂 `Hy4FlashPictures`（即 run config 里有 `--vision-shard` 且文件在盘）的 hy4"从上面那个分支里摘出来，让它落到 `build → DSI1 → GENI` 的原生视觉路径。引擎升级覆盖 server.py 后管理器下次启动自动重打，不需要人工干预；control 里没有对应锚点时会在管理器日志里明说，不会静默降级。
+
+**实测（本机 RTX 5090 Laptop / 24 GB）**：
+
+| 档位 | 视觉实现 | 显存代价 | 识图实测 |
+|---|---|---|---|
+| Hy4.1-Flash IQ2_CH（8090） | 引擎内 SigLIP2，`--vision-shard` + `--vision-mode gpu` | 编码时占 GPU，一张小图 11.4 s | 正确读出截图里的「腾讯 Hy4.1-Flash · 220B」「Mistral 5 Nano · 95B」两行与图标 |
+| NemoChonk Ultra（8091） | 引擎内 ncx 视觉，`--vision <…-Vision.strata> --vision-mode cpu` | `vision encoder on CPU: VRAM 0.00 GiB, RAM 1.75 GiB` | 同一张图同样读对 |
+
+**音频 / 视频**：两档引擎都没有 audio / video 输入模态（二进制里没有任何音视频解码路径），所以走工作台已有的本地旁路——音频由管理器 `/api/transcribe`（FunASR paraformer-zh，CPU，whisper 兜底）转成文字随消息发送；视频在不支持原生视频时自动抽关键帧成**多张图片**（`caps.images=true` 即生效）一起送进引擎。也就是说两档现在都能"听音频、看视频"，只是走的是"转写 / 抽帧"而不是原生模态。
+
+**English**: both engines ship native vision; what blocked it was the service layer. The Hy4 0.1.95 binary already carries the SigLIP2 encoder (`--vision-shard mmproj-Hy4.1-flash-bf16.gguf`, `GENI` picture bundles, `DSI1`), and its log line `HY4_FLASH_VISION encoded pictures=1 rows=27 encode_s=11.359 format=gguf backend=gpu` proves it encodes. control even ships `serve/hy4_flash_pictures.py` and attaches `Hy4FlashPictures` whenever the run config holds `--vision-shard`. But the picture path was swallowed whole by `if images and (self.hy4 or …)` — the "in-process engine reads pictures itself" branch — which demands `images=1` in the engine's `--info` kv line. The 0.1.95 `--info` still prints only the human table (no `arch=…` line), so `probe` finds no `images` and every picture request answers `this Hy4-Flash engine does not read images yet`, vision shard or not.
+
+The fix is one idempotent patch the manager applies to the live control's `serve/server.py` at start-up: lift a hy4 that already has `Hy4FlashPictures` (i.e. `--vision-shard` in the config and the file on disk) out of that branch so it lands on the native `build → DSI1 → GENI` path. An engine upgrade that overwrites `server.py` is re-patched on the next manager start; when the anchor is missing the manager says so in its log instead of degrading silently.
+
+Measured on this machine (RTX 5090 Laptop, 24 GB): Hy4 GPU-encodes one small picture in 11.4 s (27 image tokens) and read the model names in the screenshot correctly; NemoChonk Ultra encodes on the CPU (`VRAM 0.00 GiB, RAM 1.75 GiB`) and read the same picture correctly.
+
+Audio and video have no native input modality in either engine (no audio/video decode path in the binaries), so both use the workbench's existing local bypass: audio is transcribed by the manager's `/api/transcribe` (FunASR paraformer-zh on CPU, whisper fallback) and sent as text; video, when native video is unsupported, is turned into keyframes and sent as several pictures. Both tiers therefore handle audio and video today, through transcription and keyframes rather than native modalities.
+
 ### NInfer 2.0（ninfer-actkv-2.0 · KVMem）接入：Muse 30B 512K / Qwen4 自动 prefill（2026-12-26）/ NInfer 2.0 with KVMem wired into the suite and the workbench
 
 **中文**：NInfer 引擎从 1.x 升到 **2.0（`ninfer-actkv-2.0`，CUDA 13.4.59，单包多架构 `sm_75/80/86/89/120a`）**，并在**全家桶节点**与**8081 工作台**两边同时接上。2.0 的核心是 **KVMem**：KV 页可以挂在主机内存上，设备里只留一个滑动窗口，所以 16G 卡也能跑 Muse-Glimmer 1.5 30B 的 **512K 上下文**；Qwen4-35B 一侧把 **prefill 从固定 256 改成引擎自适应分块**（默认 1024），并把 host 专家解码也套上 CUDA Graph。
