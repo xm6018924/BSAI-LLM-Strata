@@ -2086,6 +2086,9 @@ lock = threading.Lock()
 _SWITCH_LOCK = threading.Lock()
 _SWITCH_TARGET = {"model": None}
 _SWITCH_ERROR = {"model": None, "msg": None}   # 最近一次切换的失败原因（前端据此停止傻等）
+#: /metrics 的上一帧（判断「刚产出 token」还是「在读 prompt」）与缓存下来的模型名。
+#: 工作台每秒拉一次，模型名不必每秒去问引擎，60 s 刷一次就够。
+_ENGINE_METRICS_LAST = {"pred": None, "at": 0.0, "model": "", "model_at": 0.0}
 
 
 def _finish_switch(model_name, port):
@@ -3289,6 +3292,88 @@ class ManagerHandler(http.server.BaseHTTPRequestHandler):
             except Exception:
                 pass
 
+    def _engine_metrics(self):
+        """给工作台状态灯一份 /metrics（NInfer 档专用翻译层）。
+
+        工作台每秒 `fetch("metrics")`（相对路径，页面在 /workbench，就打到 8081），
+        连续 3 次失败就 `setPill("error","Server not reachable")`。Strata 各档的 serve
+        自己带 /metrics JSON，NInfer 引擎只有 Prometheus 文本（llamacpp:* / ninfer:*），
+        管理器也没有这个路由，于是状态灯永远显示"服务器不可达"——档其实是好的。
+        这里把 Prometheus 文本翻成工作台认识的 JSON；缺的键前端都有默认值，不会抛。
+        """
+        import urllib.request
+        out = {"live": {"state": "idle", "tok_s": None, "queued": 0},
+               "engine": {}, "hardware": {}, "hardware_static": {},
+               "history": {}, "requests": [], "totals": None}
+        port = _current_engine_port()
+        if port <= 0:
+            out["error"] = "no engine is running"
+            self.send_json(out)
+            return
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=5) as r:
+                text = r.read().decode("utf-8", "replace")
+        except Exception as e:
+            out["error"] = f"{type(e).__name__}: {e}"
+            self.send_json(out)
+            return
+
+        vals = {}
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            try:
+                name, value = line.rsplit(" ", 1)
+                vals[name.split("{", 1)[0]] = float(value)
+            except ValueError:
+                continue
+
+        proc = int(vals.get("llamacpp:requests_processing", 0) or 0)
+        pred = float(vals.get("llamacpp:tokens_predicted_total", 0.0) or 0.0)
+        prev = _ENGINE_METRICS_LAST.get("pred")
+        moved = prev is not None and pred > prev
+        state = "idle"
+        if proc > 0:
+            state = "generating" if moved else "reading"
+        _ENGINE_METRICS_LAST["pred"] = pred
+        _ENGINE_METRICS_LAST["at"] = time.time()
+
+        out["live"].update({
+            "state": state,
+            "tok_s": vals.get("llamacpp:predicted_tokens_seconds"),
+            "queued": int(vals.get("llamacpp:requests_deferred", 0) or 0),
+        })
+        out["engine"] = {
+            "model": _ENGINE_METRICS_LAST.get("model") or current_model,
+            "version": "NInfer 2.0",
+            "kv_tokens": vals.get("llamacpp:kv_cache_tokens"),
+            "kv_ratio": vals.get("llamacpp:kv_cache_usage_ratio"),
+            "uptime_s": vals.get("ninfer:uptime_seconds"),
+            "requests": vals.get("ninfer:requests_total"),
+            "draft_tokens": vals.get("ninfer:draft_tokens_total"),
+            "draft_accepted": vals.get("ninfer:draft_accepted_tokens_total"),
+        }
+        out["history"] = {
+            "prompt_tokens": vals.get("llamacpp:prompt_tokens_total"),
+            "output_tokens": pred,
+            "prompt_tok_s": vals.get("llamacpp:prompt_tokens_seconds"),
+            "decode_tok_s": vals.get("llamacpp:predicted_tokens_seconds"),
+        }
+        # 模型名 60 s 问一次就够，别每秒打 /v1/models
+        now = time.time()
+        if now - float(_ENGINE_METRICS_LAST.get("model_at") or 0) > 60:
+            try:
+                with urllib.request.urlopen(
+                        f"http://127.0.0.1:{port}/v1/models", timeout=5) as r:
+                    data = (json.loads(r.read().decode("utf-8", "replace")) or {}).get("data") or []
+                _ENGINE_METRICS_LAST["model"] = str((data[0] or {}).get("id") or "")
+            except Exception:
+                pass
+            _ENGINE_METRICS_LAST["model_at"] = now
+        out["engine"]["model"] = _ENGINE_METRICS_LAST.get("model") or out["engine"]["model"]
+        self.send_json(out)
+
     def _engine_health(self):
         """给工作台一份「当前档到底能干什么」。
 
@@ -3538,6 +3623,10 @@ class ManagerHandler(http.server.BaseHTTPRequestHandler):
             # 停留在 8081 工作台的页面也要拿到当前引擎的模型名与视觉能力：
             # NInfer 的 /health 里没有这两样（在 /v1/models），这里合成一份统一的。
             self._engine_health()
+        elif parsed.path == "/metrics":
+            # 工作台状态灯每秒拉 /metrics；NInfer 引擎给的是 Prometheus 文本，
+            # 管理器没有这个路由时页面会误报 "Server not reachable"。
+            self._engine_metrics()
         elif parsed.path.startswith("/v1/"):
             # 工作台页面里的相对路径请求（v1/chat/completions、v1/models…）代给当前引擎
             self._proxy_engine("GET", self.path)

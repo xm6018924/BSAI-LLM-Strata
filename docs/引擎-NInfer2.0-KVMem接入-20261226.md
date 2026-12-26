@@ -268,3 +268,46 @@ $boot = "import sys;sys.path.insert(0,r'<ninfer-convert>');from tools.convert.__
 
 仓库里没有整合包根目录，所以启动器另存一份到 `bsai-patches/BSAI_NInfer2.0服务.bat`（与根目录那份逐字节相同）：换机/新克隆时把它拷到整合包根目录即可；`apply-patches.ps1` 不管这个文件，它只负责插件目录内的现网文件。
 
+
+---
+
+## 12. 工作台状态灯「Server not reachable」假警报（2026-12-26 晚）
+
+### 12.1 现象与根因
+工作台右上角常黄 `● Server not reachable`，但模型照常出字、图片照常被识别——是假警报。
+
+- `Strata/serve/web/app.js` 的 `poll()` 每秒 `fetch("metrics")`（相对路径，页面在 `/workbench`，就打到管理器 8081）；
+  `if (++metricsFailures === 3) setPill("error", "Server not reachable")`。
+- 管理器**没有 `/metrics` 路由** → 一直 404 → 3 秒后必然翻红。Strata 各档的 serve 自带 `/metrics` JSON，只有 NInfer 档是管理器代管，才暴露这个洞。
+- NInfer 引擎自己的 `http://127.0.0.1:<port>/metrics` 是 **Prometheus 文本**（`llamacpp:*` / `ninfer:*`），不是工作台要的结构。
+
+### 12.2 修法：管理器侧加合成 `/metrics`
+`Strata/bsai_model_manager.py`：
+
+- 新增模块级 `_ENGINE_METRICS_LAST = {"pred": None, "at": 0.0, "model": "", "model_at": 0.0}`：
+  用上一帧的 `tokens_predicted_total` 判断「正在吐字」还是「在读 prompt」，模型名 60 s 才问一次 `/v1/models`。
+- 新增 `ManagerHandler._engine_metrics()`：拉当前引擎的 Prometheus 文本，翻译成前端认识的 JSON
+  （`live.state` / `live.tok_s` / `live.queued` / `engine.*` / `history.*`），缺的键前端都有默认值；
+  引擎没起或连不上也回 200 + `error` 字段，状态灯不会再因为一次异常翻红。
+- `do_GET` 在 `/health` 之后加 `elif parsed.path == "/metrics": self._engine_metrics()`。
+- 状态判定：`llamacpp:requests_processing > 0` 且 `tokens_predicted_total` 相比上一帧有涨 → `generating`；只收不发 → `reading`；否则 `idle`。
+
+### 12.3 实测
+| 项 | 结果 |
+| --- | --- |
+| `GET http://127.0.0.1:8081/metrics` | 200，`{"live":{"state":"idle","tok_s":99.8,...},"engine":{"model":"Muse-Glimmer-...","version":"NInfer 2.0",...},"history":{...}}` |
+| 空闲态 | `state=idle`，`tok_s` 保留上一轮 decode 速度 |
+| 长回复中途 | 每秒采样均为 `state=generating`，`out` 68→109→153→189→223→261，`tok_s` 37.6–39.5；结束回 `idle` |
+| 首 token 阶段 | `requests_processing=1` 且 `predicted` 不涨 → `reading` |
+| 快问快答（46 tok） | 2 s 内结束，来不及采到 generating（正常，非故障） |
+
+顺带确认：本轮 dflash2 投机解码 decode 实测 **37.6–39.5 tok/s**（早前记录 31.5 tok/s 是短回复含 prefill 摊薄），与 1.x 日志的 39.6 tok/s 量级一致。
+
+### 12.4 关于回答里的 `Thinking…` 块
+- 引擎启动参数带 `--no-thinking`，但那是**默认值**；工作台请求体固定带 `reasoning_effort: settings.thinking`（`app.js` 的 `DEFAULTS.thinking = "high"`），请求级参数会覆盖启动默认。
+- 因此出现 Thinking 折叠块是工作台「思考等级 = 高」的预期行为，不是引擎故障；把页面里的思考等级调到「关/自动」即可消失，无需改引擎。
+- 若希望 ninfer 档默认不思考，可在 `app.js` 里把 `DEFAULTS.thinking` 按档降级（尚未实施，等口径确认）。
+
+### 12.5 改动文件
+- `Strata/bsai_model_manager.py`（live）+ `bsai-patches/serve-bsai-model-manager.py`（补丁本同步，`apply-patches.ps1 -Check` 全绿、exit 0）
+- 本节文档。
