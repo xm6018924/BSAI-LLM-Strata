@@ -4484,6 +4484,56 @@ GLIMMER_BUILD_GIB = {
 GLIMMER_SIDECAR_PREFIXES = ("dflash-", "mmproj-")
 GLIMMER_ENGINE_EXES = ("strata-glimmer.exe", "strata-glimmer")
 
+#: 同一颗 strata-glimmer 引擎上的两个档位（8090/8091 已被 hy4/nemochonk 占用，30B 也放不下两套）：
+#:   glimmer      —— 标准 Meta 对齐（models/LLM/glimmer）
+#:   glimmer-nsfw —— 最开放版 CHiPS-Abliterated（models/LLM/Muse-Glimmer-1.5-30B NSFW）
+#: 两档共用端口 / 侧车 / 引擎，只有主模型目录与 build 表不同，切换时互斥。
+GLIMMER_NSFW_MODEL_SUBDIR = "Muse-Glimmer-1.5-30B NSFW"
+GLIMMER_NSFW_MODEL_DIR = os.path.join(folder_paths.models_dir, "LLM", GLIMMER_NSFW_MODEL_SUBDIR)
+GLIMMER_NSFW_DEFAULT_BUILD = "GSQ-RCO-CHiPS-IQ3_S"
+GLIMMER_NSFW_BUILD_FILES = {
+    "GSQ-RCO-CHiPS-IQ2_XS":  "Muse-Glimmer-1.5-30B-GSQ-RCO-CHiPS-Abliterated-IQ2_XS.gguf",
+    "GSQ-RCO-CHiPS-IQ2_S":   "Muse-Glimmer-1.5-30B-GSQ-RCO-CHiPS-Abliterated-IQ2_S.gguf",
+    "GSQ-RCO-CHiPS-IQ3_XXS": "Muse-Glimmer-1.5-30B-GSQ-RCO-CHiPS-Abliterated-IQ3_XXS.gguf",
+    "GSQ-RCO-CHiPS-IQ3_S":   "Muse-Glimmer-1.5-30B-GSQ-RCO-CHiPS-Abliterated-IQ3_S.gguf",
+}
+GLIMMER_NSFW_BUILD_GIB = {
+    "GSQ-RCO-CHiPS-IQ2_XS": 10.23, "GSQ-RCO-CHiPS-IQ2_S": 10.99,
+    "GSQ-RCO-CHiPS-IQ3_XXS": 11.76, "GSQ-RCO-CHiPS-IQ3_S": 12.52,
+}
+GLIMMER_TIERS = {
+    "glimmer": {"dir": "glimmer", "default": GLIMMER_DEFAULT_BUILD,
+                "files": GLIMMER_BUILD_FILES, "gib": GLIMMER_BUILD_GIB,
+                "label": "Meta Muse-Glimmer 1.5 30B"},
+    "glimmer-nsfw": {"dir": GLIMMER_NSFW_MODEL_SUBDIR, "default": GLIMMER_NSFW_DEFAULT_BUILD,
+                     "files": GLIMMER_NSFW_BUILD_FILES, "gib": GLIMMER_NSFW_BUILD_GIB,
+                     "label": "Meta Muse-Glimmer 1.5 30B NSFW（最开放版）"},
+}
+
+
+def _glimmer_tier(tier="glimmer"):
+    """档位 key -> 变体描述；未知 key 一律退回标准档（节点传错不至于崩）。"""
+    return GLIMMER_TIERS.get(str(tier or "glimmer"), GLIMMER_TIERS["glimmer"])
+
+
+def _glimmer_tier_dir(tier="glimmer"):
+    return os.path.join(folder_paths.models_dir, "LLM", _glimmer_tier(tier)["dir"])
+
+
+def _glimmer_tier_of_ids(model_ids):
+    """从 /v1/models 的 id 判当前是哪一档（serve 端 id = 配置里的 model_name）。
+
+    标准档 id 形如 glimmer-gsq-rco-iq3_s；最开放版形如 glimmer-gsq-rco-chips-iq3_s。
+    判不出来返回 None（外部自定义配置）。
+    """
+    for i in (model_ids or []):
+        s = str(i).strip().lower()
+        if "chips" in s or "nsfw" in s:
+            return "glimmer-nsfw"
+        if s.startswith("glimmer"):
+            return "glimmer"
+    return None
+
 
 def _glimmer_control_dir():
     """找带 serve/server.py 的 control bundle（优先完整 bundle + 版本号最高）。
@@ -4587,8 +4637,13 @@ def _local_strata_dir():
 _GLIMMER_PATH_FLAGS = ("--model", "--draft", "--mmproj")
 
 
-def _heal_glimmer_json_cfg(json_file):
-    """把旧 Glimmer run config 里的失效绝对路径重接到本机；返回改动说明列表（空=无需改）。"""
+def _heal_glimmer_json_cfg(json_file, model_dir=None):
+    """把 Glimmer run config 里的失效绝对路径重接到本机；返回改动说明列表（空=无需改）。
+
+    model_dir 为空时按标准档目录扫；最开放版传它自己的权重目录，两档各扫各的。
+    已经是相对路径的字段一律不动：管理器侧会把它们统一写成「相对 Strata/」的形式，
+    这里再改回绝对路径就会两边来回打架。
+    """
     if not os.path.isfile(json_file):
         return []
     try:
@@ -4598,20 +4653,41 @@ def _heal_glimmer_json_cfg(json_file):
         return []
 
     local = {}
-    if os.path.isdir(GLIMMER_MODEL_DIR):
-        for name in os.listdir(GLIMMER_MODEL_DIR):
-            p = os.path.join(GLIMMER_MODEL_DIR, name)
+    scan_dir = model_dir or GLIMMER_MODEL_DIR
+    if os.path.isdir(scan_dir):
+        for name in os.listdir(scan_dir):
+            p = os.path.join(scan_dir, name)
             if os.path.isfile(p):
                 local[name.lower()] = p
+
+    # run json 所在目录就是引擎 cwd，相对路径一律按它解析；改写后也按它写回相对路径，
+    # 保证本文件永远不会把相对配置改成绝对路径（否则整包换机必废）。
+    root = os.path.dirname(os.path.abspath(json_file))
+
+    def _as_rel(p):
+        try:
+            return os.path.relpath(p, root).replace(os.sep, "/")
+        except ValueError:      # Windows 跨盘符无公共前缀
+            return p
 
     def _remap(val):
         if not val or not isinstance(val, str) or val.startswith("component:"):
             return val, False
-        if os.path.isabs(val) and os.path.isfile(val):
-            return val, False
+        if os.path.isabs(val):
+            if os.path.isfile(val):
+                return val, False        # 本机有效绝对路径不动
+        else:
+            resolved = os.path.normpath(os.path.join(root, val.replace("/", os.sep)))
+            if os.path.isfile(resolved):
+                # 相对路径已能落到本档目录 → 原样保留，绝不动
+                if os.path.normcase(os.path.dirname(resolved)) == os.path.normcase(scan_dir):
+                    return val, False
+                base = os.path.basename(resolved).lower()
+                cand = local.get(base)
+                return (_as_rel(cand), True) if cand else (val, False)
         base = os.path.basename(val.replace("/", os.sep)).lower()
         cand = local.get(base)
-        return (cand, True) if cand else (val, False)
+        return (_as_rel(cand), True) if cand else (val, False)
 
     changed = []
 
@@ -4639,10 +4715,13 @@ def _heal_glimmer_json_cfg(json_file):
         cfg["cwd"] = "."
         changed.append('cwd = "."')
 
-    want_log = os.path.join(_PLUGIN_DIR, os.path.basename(json_file).replace(".json", ".log"))
+    # 日志落在插件内 Strata/ 目录，与管理器（bsai_model_manager.py）同一口径：
+    # 两边都按本机路径现算，不写死盘符；口径不同会导致每次启动互相改写这个字段。
+    want_log = os.path.join(_local_strata_dir() or _PLUGIN_DIR,
+                            os.path.basename(json_file).replace(".json", ".log"))
     if str(cfg.get("log") or "") != want_log:
         cfg["log"] = want_log
-        changed.append("log 改回插件根")
+        changed.append("log 改回插件内 Strata 目录")
 
     tok = cfg.get("tokenizer")
     if tok and isinstance(tok, str) and os.path.isabs(tok) and not os.path.isdir(tok):
@@ -5034,32 +5113,35 @@ class GlimmerManager:
     _proc = None
     _model_ids = []
     _active_build = None
+    _active_tier = None
 
     # ---------- discovery ----------
     @classmethod
-    def _scan(cls):
+    def _scan(cls, tier="glimmer"):
         """Return (build, gguf_path) for the main model GGUF; mmproj-/dflash-
         sidecars are ignored. (None, None) when no main model is on disk."""
-        if not os.path.isdir(GLIMMER_MODEL_DIR):
+        spec = _glimmer_tier(tier)
+        model_dir = _glimmer_tier_dir(tier)
+        if not os.path.isdir(model_dir):
             return None, None
         found = {}
         try:
-            names = os.listdir(GLIMMER_MODEL_DIR)
+            names = os.listdir(model_dir)
         except OSError:
             return None, None
         for f in names:
             low = f.lower()
             if low.startswith(GLIMMER_SIDECAR_PREFIXES) or not low.endswith(".gguf"):
                 continue
-            for build, fname in GLIMMER_BUILD_FILES.items():
+            for build, fname in spec["files"].items():
                 if f.lower() == fname.lower():
-                    found[build] = os.path.join(GLIMMER_MODEL_DIR, f)
+                    found[build] = os.path.join(model_dir, f)
                     break
         if not found:
             return None, None
-        if GLIMMER_DEFAULT_BUILD in found:
-            return GLIMMER_DEFAULT_BUILD, found[GLIMMER_DEFAULT_BUILD]
-        build = sorted(found, key=lambda b: GLIMMER_BUILD_GIB.get(b, 99))[0]
+        if spec["default"] in found:
+            return spec["default"], found[spec["default"]]
+        build = sorted(found, key=lambda b: spec["gib"].get(b, 99))[0]
         return build, found[build]
 
     # ---------- health ----------
@@ -5085,13 +5167,14 @@ class GlimmerManager:
 
     # ---------- config generation ----------
     @classmethod
-    def _ensure_config(cls, install, control, build):
+    def _ensure_config(cls, install, control, build, tier="glimmer"):
         """Ensure strata-glimmer-<build>.json exists in the install dir; if
         missing, generate it through the control bundle setup.py (runpy
         bootstrap, because the embedded Python is isolated .pth layout)."""
+        model_dir = _glimmer_tier_dir(tier)
         json_file = os.path.join(install, f"strata-glimmer-{build.lower()}.json")
         if os.path.isfile(json_file):
-            _heal_glimmer_json_cfg(json_file)
+            _heal_glimmer_json_cfg(json_file, model_dir)
             return json_file
 
         setup_py = os.path.join(control, "setup.py")
@@ -5113,7 +5196,7 @@ class GlimmerManager:
         cmd = [
             venv_py, "-c", bootstrap, setup_py,
             "--family", GLIMMER_FAMILY, "--model", build,
-            "--gguf-dir", GLIMMER_MODEL_DIR, "--models-dir", folder_paths.models_dir,
+            "--gguf-dir", model_dir, "--models-dir", folder_paths.models_dir,
             "--port", str(GLIMMER_PORT), "--no-browser", "--no-start", "--yes",
         ]
         env = os.environ.copy()
@@ -5139,23 +5222,34 @@ class GlimmerManager:
 
     # ---------- ensure running ----------
     @classmethod
-    def ensure_running(cls, wait_timeout=1800.0, poll_interval=3.0):
-        target, _gguf = cls._scan()
+    def ensure_running(cls, wait_timeout=1800.0, poll_interval=3.0, tier="glimmer"):
+        """tier: "glimmer" = 标准档；"glimmer-nsfw" = CHiPS-Abliterated 最开放版。
+
+        两档共用 8089 与同一颗 strata-glimmer 引擎，只能存在一个：端口上已经有健康服务
+        且记录的档位与本次请求不同时，先停掉再起（否则会把另一档的模型当成本档返回）。
+        """
+        tier = tier if tier in GLIMMER_TIERS else "glimmer"
+        target, _gguf = cls._scan(tier)
         _h = cls.health(timeout=1.0)
-        # 端口上已有健康且带模型的服务就认账，不论进程是不是本实例拉起的。
+        cur_tier = _glimmer_tier_of_ids(_h.get("models")) or cls._active_tier
+        # 端口上已有健康且带模型的服务就认账，不论进程是不是本实例拉起的；
+        # 但已在跑的是另一档时不能认（NSFW / 标准档会互相串），交给下面释放端口重起。
         if (_h.get("ok") and _h.get("models")
+                and cur_tier in (None, tier)
                 and not (cls._proc is not None and cls._proc.poll() is None
                          and cls._active_build not in (None, target))):
-            return True, f"already_running ({cls._active_build or target or '?'})"
+            return True, f"already_running ({cur_tier or '?'}/{cls._active_build or target or '?'})"
 
         if not target:
-            return False, ("No Muse-Glimmer 1.5 30B main GGUF found under models/LLM/glimmer/. "
-                            "Download the main GGUF plus mmproj- and dflash- sidecars there first.")
+            return False, (f"No {_glimmer_tier(tier)['label']} main GGUF found under "
+                           f"{_glimmer_tier_dir(tier)}{os.sep}. "
+                           "Download the main GGUF plus mmproj- and dflash- sidecars there first.")
 
         with cls._lock:
             _h2 = cls.health(timeout=1.0)
             if (cls._proc is not None and cls._proc.poll() is None
-                    and cls._active_build == target and _h2.get("ok") and _h2.get("models")):
+                    and cls._active_build == target and cls._active_tier == tier
+                    and _h2.get("ok") and _h2.get("models")):
                 return True, f"already_running ({target})"
 
             # install 只做 run json 落点与启动 cwd；引擎 exe 走 engines/shapes/glimmer 的
@@ -5169,20 +5263,29 @@ class GlimmerManager:
                 install = control
 
             try:
-                json_file = cls._ensure_config(install, control, target)
-                healed = _heal_glimmer_json_cfg(json_file)
+                json_file = cls._ensure_config(install, control, target, tier)
+                healed = _heal_glimmer_json_cfg(json_file, _glimmer_tier_dir(tier))
                 if healed:
-                    print("[BSAI-LLM-Strata] Glimmer 配置已按本机自愈:")
+                    print(f"[BSAI-LLM-Strata] Glimmer[{tier}] 配置已按本机自愈:")
                     for line in healed:
                         print(f"[BSAI-LLM-Strata]   · {line}")
             except Exception as e:
                 return False, f"Glimmer config generation failed: {type(e).__name__}: {e}"
 
-            # 切换 build 时先停旧实例，释放端口与显存。
-            if cls._proc is not None and cls._proc.poll() is None and cls._active_build != target:
-                print(f"[BSAI-LLM-Strata] Glimmer 切换模型: {cls._active_build} -> {target}")
+            # 切换档位/构建时先停旧实例，释放端口与显存。
+            if cls._proc is not None and cls._proc.poll() is None and (
+                    cls._active_build != target or cls._active_tier != tier):
+                print(f"[BSAI-LLM-Strata] Glimmer 切换: "
+                      f"{cls._active_tier or '?'}/{cls._active_build} -> {tier}/{target}")
                 cls._stop()
                 time.sleep(2)
+            # 8089 上还有别的实例（管理器起的同族服务 / 本插件上一轮遗留 / 另一档）也要先让位：
+            # 两个 30B 不能并存，端口被旧实例占着 serve/server.py 会直接退出。
+            _cur2 = _glimmer_tier_of_ids(_h2.get("models")) or cls._active_tier
+            if _pids_listening_on(GLIMMER_PORT):
+                print(f"[BSAI-LLM-Strata] 8089 上已有实例（{_cur2 or '未知'}，本次要 {tier}），"
+                      f"起新实例前先释放端口")
+                cls._release_port()
 
             server_py = os.path.join(control, "serve", "server.py")
             if not os.path.isfile(server_py):
@@ -5207,7 +5310,9 @@ class GlimmerManager:
                 h = cls.health(timeout=2.0)
                 if h.get("ok") and h.get("models"):
                     cls._active_build = target
-                    print(f"[BSAI-LLM-Strata] Glimmer 引擎就绪 @{GLIMMER_PORT}: {h.get('models')}")
+                    cls._active_tier = tier
+                    print(f"[BSAI-LLM-Strata] Glimmer[{tier}] 引擎就绪 "
+                          f"@{GLIMMER_PORT}: {h.get('models')}")
                     return True, f"started_and_ready @{GLIMMER_PORT}"
                 if cls._proc.poll() is not None:
                     return False, ("The Glimmer service process exited. "
@@ -5240,6 +5345,32 @@ class GlimmerManager:
     def stop(cls):
         cls._stop()
         return {"ok": True}
+
+    @classmethod
+    def _release_port(cls):
+        """收掉 8089 上不属于本实例的 Glimmer 服务（另一档 / 管理器起的同族服务）。
+
+        只认命令行里带 strata-glimmer / serve.server 的进程，避免误杀端口上的其它程序。
+        """
+        killed = []
+        for pid in _pids_listening_on(GLIMMER_PORT):
+            try:
+                import psutil  # type: ignore
+                cmd = " ".join(psutil.Process(pid).cmdline() or []).lower()
+            except Exception:
+                continue
+            if not ("strata-glimmer" in cmd or "serve.server" in cmd or "serve\\server.py" in cmd):
+                continue
+            try:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                               capture_output=True, timeout=15)
+                killed.append(pid)
+            except Exception:
+                pass
+        if killed:
+            print(f"[BSAI-LLM-Strata] 已释放 8089 旧实例: {killed}")
+            time.sleep(1.5)
+        return killed
 
 
 # ---------------------------------------------------------------------------
@@ -5403,14 +5534,28 @@ class _ShapeTierManager:
             names = os.listdir(cls.MODEL_DIR)
         except OSError:
             return None, None
-        for f in names:
-            for build, fname in cls.BUILD_FILES.items():
-                if f.lower() == fname.lower():
-                    # 多片 GGUF（Hy4 每档两片）两片齐了才算这一档完整。
-                    if all(x.lower() in {n.lower() for n in names}
-                           for x in cls.BUILD_EXTRA.get(build, ())):
-                        found[build] = os.path.join(cls.MODEL_DIR, f)
-                    break
+        lower = {n.lower(): n for n in names}
+
+        def _size(name):
+            try:
+                return os.path.getsize(os.path.join(cls.MODEL_DIR, lower[name.lower()]))
+            except (KeyError, OSError):
+                return -1
+
+        for build, fname in cls.BUILD_FILES.items():
+            if fname.lower() not in lower:
+                continue
+            # 多片 GGUF（Hy4 每档两片）两片齐了才算这一档完整。
+            extra = cls.BUILD_EXTRA.get(build, ())
+            if not all(x.lower() in lower for x in extra):
+                continue
+            # 体积闸门：半成品（0 字节占位 / 没下完）不给 ComfyUI 当可用档。
+            want_gib = float(cls.BUILD_GIB.get(build) or 0)
+            if want_gib:
+                total = _size(fname) + sum(_size(x) for x in extra)
+                if total < want_gib * 0.9 * (1024 ** 3):
+                    continue
+            found[build] = os.path.join(cls.MODEL_DIR, lower[fname.lower()])
         if not found:
             return None, None
         if cls.DEFAULT_BUILD in found:

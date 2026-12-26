@@ -274,6 +274,8 @@ MODELS = {
     "qwen4s": {"json": None, "desc": "Qwen4-35B-A3B .strata（strata-q4-lite 8086）"},
     "basalt": {"json": None, "desc": "Basalt（.basalt 包 · Blackwell 8087）"},
     "glimmer": {"json": None, "desc": "Meta Muse-Glimmer 1.5 30B（strata-glimmer 8089）"},
+    "glimmer-nsfw": {"json": None,
+                     "desc": "Meta Muse-Glimmer 1.5 30B NSFW 最开放版（CHiPS-Abliterated · strata-glimmer 8089）"},
     "hy4": {"json": None, "desc": "腾讯 Hy4.1-Flash 220B-A12B（strata-hy4 8090）"},
     "nemochonk": {"json": None, "desc": "Mistral 5 Nano NemoChonk 95B-A7B（strata-nemochonk 8091）"},
 }
@@ -311,6 +313,49 @@ GLIMMER_BUILD_GIB = {
 }
 GLIMMER_SIDECAR_PREFIXES = ("dflash-", "mmproj-")
 GLIMMER_ENGINE_EXES = ("strata-glimmer.exe", "strata-glimmer")
+
+#: 最开放版（NSFW · CHiPS-Abliterated）：权重单独一个目录，主模型文件名带 CHiPS-Abliterated，
+#: 规格对齐上游 glimmer_family.KUJIRACHAN_GSQ_BUILDS / KUJIRACHAN_GSQ_FILES。
+#: 引擎、端口、侧车（dflash-/mmproj-）与标准档完全同一套，只是主模型换成 ABLITERATED 对齐。
+GLIMMER_NSFW_MODEL_DIR = "Muse-Glimmer-1.5-30B NSFW"
+GLIMMER_NSFW_DEFAULT_BUILD = "GSQ-RCO-CHiPS-IQ3_S"
+GLIMMER_NSFW_BUILD_FILES = {
+    "GSQ-RCO-CHiPS-IQ2_XS":  "Muse-Glimmer-1.5-30B-GSQ-RCO-CHiPS-Abliterated-IQ2_XS.gguf",
+    "GSQ-RCO-CHiPS-IQ2_S":   "Muse-Glimmer-1.5-30B-GSQ-RCO-CHiPS-Abliterated-IQ2_S.gguf",
+    "GSQ-RCO-CHiPS-IQ3_XXS": "Muse-Glimmer-1.5-30B-GSQ-RCO-CHiPS-Abliterated-IQ3_XXS.gguf",
+    "GSQ-RCO-CHiPS-IQ3_S":   "Muse-Glimmer-1.5-30B-GSQ-RCO-CHiPS-Abliterated-IQ3_S.gguf",
+}
+GLIMMER_NSFW_BUILD_GIB = {
+    "GSQ-RCO-CHiPS-IQ2_XS": 10.23, "GSQ-RCO-CHiPS-IQ2_S": 10.99,
+    "GSQ-RCO-CHiPS-IQ3_XXS": 11.76, "GSQ-RCO-CHiPS-IQ3_S": 12.52,
+}
+GLIMMER_NSFW_LABEL = "Meta Muse-Glimmer 1.5 30B NSFW（最开放版）"
+GLIMMER_NSFW_HINT = ("CHiPS-Abliterated 最开放对齐：拒答/收敛层被削掉，内容尺度按模型原样输出；"
+                     "多模态编码 + DFlash-2 投机解码，引擎/端口/侧车与标准档同一套，"
+                     "默认 128K 上下文（最大 1M）")
+
+#: 档位 -> 变体描述。新增 Glimmer 家族档位只在这里加一项，其余代码全部按 key 取。
+GLIMMER_VARIANTS = {
+    "glimmer": {
+        "model_dir": GLIMMER_MODEL_DIR,
+        "default_build": GLIMMER_DEFAULT_BUILD,
+        "build_files": GLIMMER_BUILD_FILES,
+        "build_gib": GLIMMER_BUILD_GIB,
+        "label": "Meta Muse-Glimmer 1.5 30B",
+        "hint": ("多模态编码 + 投机解码：主模型 GGUF + mmproj 视觉侧车 + DFlash-2 草稿模型；"
+                 "默认 128K 上下文（最大 1M），Apache-2.0"),
+        "nsfw": False,
+    },
+    "glimmer-nsfw": {
+        "model_dir": GLIMMER_NSFW_MODEL_DIR,
+        "default_build": GLIMMER_NSFW_DEFAULT_BUILD,
+        "build_files": GLIMMER_NSFW_BUILD_FILES,
+        "build_gib": GLIMMER_NSFW_BUILD_GIB,
+        "label": GLIMMER_NSFW_LABEL,
+        "hint": GLIMMER_NSFW_HINT,
+        "nsfw": True,
+    },
+}
 
 # ------------------------------------------------------------------
 # Strata 0.2.43 / 0.2.44 新增的两条形状引擎档
@@ -407,8 +452,8 @@ SHAPE_TIERS = {
 
 # 这一份管理器该有的能力（旧版只有四个 Strata 量化档）。补丁没回写、上游重装退回旧文件时，
 # 靠这个清单在启动横幅和 Unknown model 报错里直接说出来，而不是留一句看不懂的异常。
-MANAGER_CAPABILITIES = ("basalt", "qwen4s", "qwen4", "deepseek", "glimmer", "hy4", "nemochonk",
-                        "switch-lock", "orphan-reap")
+MANAGER_CAPABILITIES = ("basalt", "qwen4s", "qwen4", "deepseek", "glimmer", "glimmer-nsfw",
+                        "hy4", "nemochonk", "switch-lock", "orphan-reap")
 
 
 def _manager_fingerprint() -> str:
@@ -1050,12 +1095,17 @@ def deepseek_variants(force=False):
 
 
 # ------------------------------------------------------------------ Glimmer 权重扫描
-_GLIMMER_CACHE = {"at": 0.0, "item": None}
+_GLIMMER_CACHE: dict = {}
 _GLIMMER_TTL = 30.0
 
 
-def _glimmer_dir():
-    return _find_models_base() / "LLM" / GLIMMER_MODEL_DIR
+def _glimmer_variant(key="glimmer"):
+    """档位 key -> 变体描述；未知 key 一律退回标准档，避免前端拼错就崩。"""
+    return GLIMMER_VARIANTS.get(str(key or "glimmer"), GLIMMER_VARIANTS["glimmer"])
+
+
+def _glimmer_dir(key="glimmer"):
+    return _find_models_base() / "LLM" / _glimmer_variant(key)["model_dir"]
 
 
 def _glimmer_sidecar_present(folder, prefix):
@@ -1068,17 +1118,20 @@ def _glimmer_sidecar_present(folder, prefix):
     return False
 
 
-def glimmer_model():
-    """扫 models/LLM/glimmer 下的 Muse-Glimmer 1.5 主模型 GGUF（忽略 mmproj-/dflash- 侧车）。
+def glimmer_model(key="glimmer"):
+    """扫 models/LLM/<变体目录> 下的 Muse-Glimmer 1.5 主模型 GGUF（忽略 mmproj-/dflash- 侧车）。
 
     只有主 GGUF 落地才算 ready；mmproj（视觉）与 DFlash-2（投机解码）作为侧车单独上报，
-    工作台据此提示缺哪些附件。缓存 30s，与 deepseek 变体一致。
+    工作台据此提示缺哪些附件。缓存 30s 按档位各存一份，与 deepseek 变体一致。
     """
+    key = key if key in GLIMMER_VARIANTS else "glimmer"
+    v = GLIMMER_VARIANTS[key]
     now = time.time()
-    if _GLIMMER_CACHE["item"] is not None and now - _GLIMMER_CACHE["at"] < _GLIMMER_TTL:
-        return _GLIMMER_CACHE["item"]
+    cached = _GLIMMER_CACHE.get(key) or {"at": 0.0, "item": None}
+    if cached["item"] is not None and now - cached["at"] < _GLIMMER_TTL:
+        return cached["item"]
 
-    folder = _glimmer_dir()
+    folder = _glimmer_dir(key)
     found = {}
     sidecars = {"mmproj": False, "dflash": False}
     if folder.is_dir():
@@ -1094,25 +1147,24 @@ def glimmer_model():
                 continue
             if not low.endswith(".gguf"):
                 continue
-            for build, fname in GLIMMER_BUILD_FILES.items():
+            for build, fname in v["build_files"].items():
                 if f.name.lower() == fname.lower():
                     found[build] = f
                     break
 
     ready_build = None
     # 默认档优先；否则取目录里出现的第一个主模型。
-    if GLIMMER_DEFAULT_BUILD in found:
-        ready_build = GLIMMER_DEFAULT_BUILD
+    if v["default_build"] in found:
+        ready_build = v["default_build"]
     elif found:
-        ready_build = sorted(found, key=lambda b: GLIMMER_BUILD_GIB.get(b, 99))[0]
+        ready_build = sorted(found, key=lambda b: v["build_gib"].get(b, 99))[0]
 
     model_file = found.get(ready_build) if ready_build else None
-    size_gb = GLIMMER_BUILD_GIB.get(ready_build) if ready_build else None
+    size_gb = v["build_gib"].get(ready_build) if ready_build else None
     item = {
-        "label": "Meta Muse-Glimmer 1.5 30B",
-        "desc": f"Meta Muse-Glimmer 1.5 30B · {ready_build or '未下载权重'} · strata-glimmer · {GLIMMER_PORT}",
-        "hint": ("多模态编码 + 投机解码：主模型 GGUF + mmproj 视觉侧车 + DFlash-2 草稿模型；"
-                 "默认 128K 上下文（最大 1M），Apache-2.0"),
+        "label": v["label"],
+        "desc": f"{v['label']} · {ready_build or '未下载权重'} · strata-glimmer · {GLIMMER_PORT}",
+        "hint": v["hint"],
         "ready": model_file is not None,
         "build": ready_build,
         "model_dir": str(folder) if folder.is_dir() else None,
@@ -1121,8 +1173,9 @@ def glimmer_model():
         "has_mmproj": sidecars["mmproj"],
         "has_dflash": sidecars["dflash"],
         "available_builds": sorted(found.keys()),
+        "nsfw": bool(v["nsfw"]),
     }
-    _GLIMMER_CACHE.update({"at": now, "item": item})
+    _GLIMMER_CACHE[key] = {"at": now, "item": item}
     return item
 
 
@@ -1161,8 +1214,16 @@ def shape_tier_model(key):
                 continue
             # 多片 GGUF（Hy4 每档两片）必须两片都在才算这一档可用，否则切档会在引擎侧报缺片。
             extra = spec.get("build_extra", {}).get(build, ())
-            if all(x.lower() in files for x in extra):
-                found[build] = hit
+            if not all(x.lower() in files for x in extra):
+                continue
+            # 半成品保护：下载中间态（hf 的 .incomplete、aria2 预分配的 0 字节占位）不能算 ready，
+            # 用「两片合计 ≥ 该档标称体积 90%」做便宜的体积闸门，50GB 级包不做哈希。
+            want_gib = float(spec["build_gib"].get(build) or 0)
+            if want_gib:
+                total = hit.stat().st_size + sum(files[x.lower()].stat().st_size for x in extra)
+                if total < want_gib * 0.9 * (1024 ** 3):
+                    continue
+            found[build] = hit
         for name, fname in spec["sidecars"].items():
             rel = fname.replace("\\", "/")
             if "/" in rel:
@@ -1218,18 +1279,21 @@ def all_models():
         else:
             models[v["key"]] = entry
 
-    # Glimmer 单档：权重目录扫到主 GGUF 才 ready，附件侧车单独上报。
-    try:
-        g = glimmer_model()
-        models["glimmer"].update({
-            "label": g["label"], "desc": g["desc"], "hint": g["hint"],
-            "ready": g["ready"], "model_dir": g["model_dir"],
-            "size_gb": g["size_gb"], "model_file": g["model_file"],
-            "build": g["build"], "has_mmproj": g["has_mmproj"],
-            "has_dflash": g["has_dflash"], "available_builds": g["available_builds"],
-        })
-    except Exception as e:
-        print(f"[BSAI Manager] Glimmer 权重扫描失败, 退回固定档: {e}")
+    # Glimmer 家族两档（标准 / NSFW 最开放版）：权重目录各自独立扫描，
+    # 扫到主 GGUF 才 ready，附件侧车单独上报。引擎与端口是同一套（8089 互斥复用）。
+    for gkey in GLIMMER_VARIANTS:
+        try:
+            g = glimmer_model(gkey)
+            models[gkey].update({
+                "label": g["label"], "desc": g["desc"], "hint": g["hint"],
+                "ready": g["ready"], "model_dir": g["model_dir"],
+                "size_gb": g["size_gb"], "model_file": g["model_file"],
+                "build": g["build"], "has_mmproj": g["has_mmproj"],
+                "has_dflash": g["has_dflash"], "available_builds": g["available_builds"],
+                "nsfw": g["nsfw"],
+            })
+        except Exception as e:
+            print(f"[BSAI Manager] Glimmer[{gkey}] 权重扫描失败, 退回固定档: {e}")
 
     # Hy4.1-Flash / NemoChonk：同一套形状档扫描，权重目录各自独立。
     for key in SHAPE_TIERS:
@@ -1256,7 +1320,11 @@ def _resolve_model_name(model):
     if model in live:
         return model
     norm = {k.replace(" ", "").lower(): k for k in live}
-    return norm.get(model.replace(" ", "").lower(), model)
+    key = model.replace(" ", "").lower()
+    # 同一颗引擎的两个 Glimmer 档：允许前端/节点用 glimmer:nsfw / glimmer_nsfw 这类写法。
+    alias = {"glimmer:nsfw": "glimmer-nsfw", "glimmer_nsfw": "glimmer-nsfw",
+             "glimmernsfw": "glimmer-nsfw", "nsfw": "glimmer-nsfw"}
+    return norm.get(key, alias.get(key, model))
 
 
 def _find_venv_python():
@@ -1276,7 +1344,7 @@ def _ensure_setup_json(model_name, json_file, role="main"):
     # glimmer 等新家族的安装器只在 control bundle 里；源码态 INSTALL_DIR 下的旧
     # setup.py 不认识这些家族，会报 `--family: invalid choice`。新档位走对应角色
     # 的 bundle setup.py；老档位（deepseek / 主档）维持源码 setup.py 不变。
-    if model_name == "glimmer":
+    if model_name in GLIMMER_VARIANTS:
         control_dir = _control_dir_for(role)
         setup_py = control_dir / "setup.py"
         if not setup_py.exists():
@@ -1291,10 +1359,11 @@ def _ensure_setup_json(model_name, json_file, role="main"):
     models_base = _find_models_base()
     log_path = INSTALL_DIR / f"setup-autogen-{model_name}.log"
 
-    if model_name == "glimmer":
-        entry = all_models().get("glimmer") or {}
-        target = entry.get("build") or GLIMMER_DEFAULT_BUILD
-        gguf_dir = str(models_base / "LLM" / GLIMMER_MODEL_DIR)
+    if model_name in GLIMMER_VARIANTS:
+        gv = GLIMMER_VARIANTS[model_name]
+        entry = all_models().get(model_name) or {}
+        target = entry.get("build") or gv["default_build"]
+        gguf_dir = str(models_base / "LLM" / gv["model_dir"])
         flags = [
             "--family", GLIMMER_FAMILY,
             "--model", target,
@@ -1305,7 +1374,8 @@ def _ensure_setup_json(model_name, json_file, role="main"):
             "--no-start", "--yes",
         ]
         use_bootstrap = True
-        print(f"[BSAI Manager] json 缺失, 自动调 setup.py 生成 Glimmer 配置 (build={target}) ...")
+        print(f"[BSAI Manager] json 缺失, 自动调 setup.py 生成 Glimmer 配置 "
+              f"(档={model_name}, build={target}) ...")
     elif model_name.startswith("deepseek"):
         # 多变体：优先用注册表里这个变体自己的目标 label，再退回自动探测
         entry = all_models().get(model_name) or {}
@@ -1546,8 +1616,13 @@ def _heal_shape_tier_json(json_file, spec):
 _GLIMMER_PATH_FLAGS = ("--model", "--draft", "--mmproj")
 
 
-def _heal_glimmer_json(json_file, control_dir=None):
-    """把旧 Glimmer run config 里的失效绝对路径重接到本机；返回改动说明列表（空=无需改）。"""
+def _heal_glimmer_json(json_file, control_dir=None, model_key="glimmer"):
+    """把 Glimmer run config 重接到本机并全部改成相对路径；返回改动说明列表（空=无需改）。
+
+    两步：① 失效的绝对路径按同名文件重映射到本档权重目录（换机/整包拷贝后）；
+    ② 所有承载路径的字段统一转成「相对 INSTALL_DIR 的正斜杠路径」——插件根跟着整包走，
+    换盘符、换电脑、换版本目录都不用改配置（与「插件内禁止写死盘符」同一口径）。
+    """
     if not json_file.is_file():
         return []
     try:
@@ -1555,7 +1630,7 @@ def _heal_glimmer_json(json_file, control_dir=None):
     except Exception:
         return []
 
-    glim_dir = _glimmer_dir()
+    glim_dir = _glimmer_dir(model_key)
     local: dict[str, Path] = {}
     if glim_dir.is_dir():
         for f in glim_dir.iterdir():
@@ -1566,6 +1641,19 @@ def _heal_glimmer_json(json_file, control_dir=None):
         """返回 (本机可用路径, 是否需要改)；找不到本地同名文件时保留原值并标记缺失。"""
         if not val or not isinstance(val, str) or val.startswith("component:"):
             return val, False
+        if not os.path.isabs(val):
+            # 相对路径按引擎 cwd（INSTALL_DIR）解析：落在本档目录就原样保留——否则
+            # 每次自愈都会「相对→绝对→相对」来回改写，报告永远非空、启动就写盘。
+            # 只有指向别档/别目录的同名文件时才重接到本档。
+            p = Path(INSTALL_DIR) / val.replace("/", os.sep)
+            if p.is_file():
+                # parent 里还留着 ..，必须 normpath 后才能和本档目录比较
+                pdir = os.path.normcase(os.path.normpath(str(p.parent)))
+                if pdir != os.path.normcase(os.path.normpath(str(glim_dir))):
+                    cand = local.get(p.name.lower())
+                    if cand is not None:
+                        return str(cand), True
+                return val, False
         if os.path.isabs(val) and Path(val).is_file():
             return val, False                      # 本机仍指得到，不动
         base = os.path.basename(val.replace("/", os.sep)).lower()
@@ -1573,6 +1661,48 @@ def _heal_glimmer_json(json_file, control_dir=None):
         if cand is not None:
             return str(cand), True
         return val, False                          # 本地缺权重：原值留给后续报错点名
+
+    def _via_models_base(val):
+        """把指向「另一块盘的 models 真实路径」换成 models 根下的等效路径。
+
+        本机 models/LLM 常是指到 G:/D: 的目录联接，引擎报回的 tokenizer / pack 路径是真实盘，
+        与 C 盘的 INSTALL_DIR 跨盘没法相对化；按 ".../models/<tail>" 的尾部在 models 根下重定位
+        后就能转成相对路径（junction 两边是同一份文件）。
+        """
+        s = str(val).replace("\\", "/")
+        i = s.lower().find("/models/")
+        if i < 0:
+            return None
+        try:
+            cand = _find_models_base() / s[i + len("/models/"):].replace("/", os.sep)
+        except Exception:
+            return None
+        return cand if cand.exists() else None
+
+    def _relative(val, want_dir=False):
+        """绝对路径 → 相对 INSTALL_DIR 的正斜杠路径（跨盘/不可达时原样保留）。
+
+        已经是相对路径的一律不动：相对路径本身就跟着整包走，不需要重算。
+        """
+        if not val or not isinstance(val, str) or val.startswith("component:"):
+            return val, False
+        if not os.path.isabs(val):
+            return val, False
+        p = Path(val)
+        ok = p.is_dir() if want_dir else p.is_file()
+        cand = _via_models_base(val)               # 跨盘的 models 真实路径 → junction 等效路径
+        if cand is not None:
+            p, ok = cand, True
+        elif not ok:
+            return val, False                      # 本机不存在：留给后续报错点名，别转成假相对
+        try:
+            rel = os.path.relpath(str(p), str(INSTALL_DIR))
+        except ValueError:                         # 跨盘符没法相对化（如 UNC / 另一块盘）
+            return val, False
+        if os.path.isabs(rel):
+            return val, False
+        rel = rel.replace(os.sep, "/")
+        return rel, (rel != val)
 
     changed: list[str] = []
 
@@ -1584,6 +1714,10 @@ def _heal_glimmer_json(json_file, control_dir=None):
                 if ok:
                     args[i] = nv
                     changed.append(f"{args[i-1]} → 本机 {os.path.basename(nv)}")
+                rv, rok = _relative(args[i])
+                if rok:
+                    args[i] = rv
+                    changed.append(f"{args[i-1]} → 相对 {rv}")
         return args
 
     cfg["args"] = _rewrite_args(cfg.get("args"))
@@ -1595,6 +1729,10 @@ def _heal_glimmer_json(json_file, control_dir=None):
         if ok:
             cfg[key] = nv
             changed.append(f"{key} → 本机 {os.path.basename(nv)}")
+        rv, rok = _relative(cfg.get(key))
+        if rok:
+            cfg[key] = rv
+            changed.append(f"{key} → 相对 {rv}")
 
     # cwd 固定回 "."：旧配置可能指到别的版本 bundle 目录，server 进程的 cwd 由 Popen 给定。
     if str(cfg.get("cwd") or ".") != ".":
@@ -1602,17 +1740,25 @@ def _heal_glimmer_json(json_file, control_dir=None):
         changed.append('cwd = "."')
 
     # 日志固定落在插件根，跟着包走，不写死上一台机的 Strata 目录。
+    # （路径由本机 INSTALL_DIR 现算，属于「运行时解析」而非写死盘符；serve 端要按
+    #  dirname 建目录，给相对名反而会被解析到引擎 cwd，所以这里保持绝对路径。）
     want_log = str(INSTALL_DIR / json_file.name.replace(".json", ".log"))
     if str(cfg.get("log") or "") != want_log:
         cfg["log"] = want_log
         changed.append("log 改回插件根")
 
-    # tokenizer：本机仍存在才保留；指向旧盘/旧目录的失效绝对路径清掉，交给服务端默认。
+    # tokenizer：本机存在的绝对路径转成相对路径（跟着整包走）；指向旧盘/旧目录的失效
+    # 绝对路径清掉，交给服务端默认。
     tok = cfg.get("tokenizer")
     if tok and isinstance(tok, str):
         if os.path.isabs(tok) and not Path(tok).is_dir():
             cfg["tokenizer"] = ""
             changed.append("tokenizer 失效绝对路径已清除")
+        else:
+            rv, rok = _relative(tok, want_dir=True)
+            if rok:
+                cfg["tokenizer"] = rv
+                changed.append(f"tokenizer → 相对 {rv}")
 
     # GPU 编号 / 视觉设备允许环境变量覆盖，避免写死 gpu0 / gpu 视觉绑死特定机型。
     env_gpu = os.environ.get("BSAI_GLIMMER_GPU", "").strip()
@@ -1769,6 +1915,7 @@ def _finish_switch(model_name, port):
         "qwen4": ("strata.exe", "strata-q4-lite.exe", "llama-server.exe"),
         "qwen4s": ("strata.exe", "strata-q4-lite.exe"),
         "glimmer": ("strata-glimmer.exe", "strata-glimmer"),
+        "glimmer-nsfw": ("strata-glimmer.exe", "strata-glimmer"),
         "hy4": ("strata-hy4.exe", "strata-hy4"),
         "nemochonk": ("strata-nemochonk.exe", "strata-nemochonk"),
     }.get(str(model_name).split(":")[0], ())
@@ -1900,6 +2047,7 @@ _ENGINE_PORTS = {
     "qwen4s": (QWEN4S_PORT,),
     "basalt": (BASALT_PORT, BASALT_PORT + 1),   # 8087 工作台代理 + 8088 引擎
     "glimmer": (GLIMMER_PORT,),
+    "glimmer-nsfw": (GLIMMER_PORT,),   # 与标准档同一颗引擎：30B 独占显存，两档互斥复用 8089
     "hy4": (HY4_PORT,),
     "nemochonk": (NEMOCHONK_PORT,),
 }
@@ -1912,6 +2060,7 @@ _TARGET_ENGINE_EXES = {
     "qwen4s": ("strata-q4-lite.exe", "strata-vision.exe"),
     "basalt": ("basalt.exe", "basalt-vision.exe"),
     "glimmer": ("strata-glimmer.exe", "strata-glimmer"),
+    "glimmer-nsfw": ("strata-glimmer.exe", "strata-glimmer"),
     "hy4": ("strata-hy4.exe", "strata-hy4"),
     "nemochonk": ("strata-nemochonk.exe", "strata-nemochonk"),
 }
@@ -1929,10 +2078,14 @@ def _unload_other_models(target):
     tier_target = str(target or "").split(":")[0]   # deepseek:<variant> 与 deepseek 同属一档
     if target not in all_models():
         return
-    for attr, tier in (("strata_process", "strata"), ("flint_process", "flint"),
-                       ("deepseek_process", "deepseek"), ("glimmer_process", "glimmer"),
-                       ("hy4_process", "hy4"), ("nemochonk_process", "nemochonk")):
-        if tier == tier_target:
+    # 同一颗引擎服务多个变体档的，按族归并：glimmer / glimmer-nsfw 共用 glimmer_process，
+    # 目标落在同一族里就不能"顺手"把它杀掉（那是自己）。
+    _PROC_TIER = (("strata_process", ("strata",)), ("flint_process", ("flint",)),
+                  ("deepseek_process", ("deepseek",)),
+                  ("glimmer_process", ("glimmer", "glimmer-nsfw")),
+                  ("hy4_process", ("hy4",)), ("nemochonk_process", ("nemochonk",)))
+    for attr, tiers in _PROC_TIER:
+        if tier_target in tiers:
             continue
         proc = globals().get(attr)
         if not proc:
@@ -2386,13 +2539,15 @@ def start_strata(model_name):
         return
 
     # --- Glimmer 1.5 30B：8089 strata-glimmer（GGUF + mmproj 视觉 + DFlash-2 投机解码）---
-    if model_name == "glimmer":
-        g = glimmer_model()
+    # 标准档 glimmer 与最开放档 glimmer-nsfw 共用同一套引擎/端口/侧车：30B 级独占显存，
+    # 两档互斥（切哪档就把另一档卸掉），所以端口都落在 8089，区别只有主模型权重目录。
+    if model_name in GLIMMER_VARIANTS:
+        g = glimmer_model(model_name)
         if not g["ready"]:
             raise FileNotFoundError(
-                f"未检测到 Muse-Glimmer 1.5 30B 主模型 GGUF：{_glimmer_dir()}。\n"
+                f"未检测到 {GLIMMER_VARIANTS[model_name]['label']} 主模型 GGUF：{_glimmer_dir(model_name)}。\n"
                 f"请先把主模型 GGUF、mmproj-* 视觉侧车、dflash-* 投机解码侧车放到该目录，再切档。")
-        build = g["build"] or GLIMMER_DEFAULT_BUILD
+        build = g["build"] or GLIMMER_VARIANTS[model_name]["default_build"]
         # 30B 级独占显存：先停掉 8084/8086/8087 常驻，再收掉 8080/8083/8082 旧进程。
         _stop_qwen4_engines()
         with lock:
@@ -2413,14 +2568,29 @@ def start_strata(model_name):
                 subprocess.run(["taskkill", "/f", "/im", "strata.exe"], capture_output=True)
             except Exception:
                 pass
+            # 同族另一档（标准 <-> 最开放版）跑在 glimmer_process 里，_unload 阶段会刻意跳过
+            # 同族，这里必须自己收掉，否则 8089 上会留两颗 30B 引擎抢显存。
+            _old_glm = globals().get("glimmer_process")
+            if _old_glm is not None:
+                try:
+                    subprocess.run(["taskkill", "/f", "/t", "/pid", str(_old_glm.pid)],
+                                   capture_output=True)
+                    _old_glm.wait(timeout=5)
+                except Exception:
+                    try:
+                        _old_glm.kill()
+                    except Exception:
+                        pass
+                globals()["glimmer_process"] = None
+                print("[BSAI Manager] 切换前收掉上一档 Glimmer 引擎（同族互斥）")
             time.sleep(3)
 
         free_port(GLIMMER_PORT)
         json_file = INSTALL_DIR / f"strata-glimmer-{build.lower()}.json"
         _ensure_setup_json(model_name, json_file, role="main")
-        _healed = _heal_glimmer_json(json_file, _control_dir_for("main"))
+        _healed = _heal_glimmer_json(json_file, _control_dir_for("main"), model_name)
         if _healed:
-            print("[BSAI Manager] Glimmer 配置已按本机自愈:")
+            print(f"[BSAI Manager] Glimmer[{model_name}] 配置已按本机自愈:")
             for line in _healed:
                 print(f"[BSAI Manager]   · {line}")
         server_py = _control_dir_for("main") / "serve" / "server.py"
@@ -2437,7 +2607,8 @@ def start_strata(model_name):
             cwd=str(INSTALL_DIR), env=_glm_env,
             creationflags=subprocess.CREATE_NEW_CONSOLE,
         )
-        print(f"[BSAI Manager] Started Muse-Glimmer 1.5 on port {GLIMMER_PORT} (build={build})")
+        print(f"[BSAI Manager] Started Muse-Glimmer 1.5 on port {GLIMMER_PORT} "
+              f"(tier={model_name}, build={build})")
         if not wait_for_engine(GLIMMER_PORT, timeout=1800):
             raise RuntimeError(
                 f"Glimmer 引擎在 {GLIMMER_PORT} 上 30 分钟没应答，切换中止（查 strata-glimmer-*.log）")
@@ -2791,7 +2962,7 @@ class ManagerHandler(http.server.BaseHTTPRequestHandler):
             wait_port = QWEN4S_PORT
         elif _tier == "basalt":
             wait_port = BASALT_PORT
-        elif _tier == "glimmer":
+        elif _tier in ("glimmer", "glimmer-nsfw"):
             wait_port = GLIMMER_PORT
         elif _tier == "hy4":
             wait_port = HY4_PORT
@@ -2916,7 +3087,7 @@ class ManagerHandler(http.server.BaseHTTPRequestHandler):
             # 回退成 images:false 而被误判为纯文本模型。
             _port = {"flint": FLINT_PORT, "deepseek": DEEPSEEK_PORT, "qwen4": QWEN4_PORT,
                      "qwen4s": QWEN4S_PORT, "basalt": BASALT_PORT,
-                     "glimmer": GLIMMER_PORT, "hy4": HY4_PORT,
+                     "glimmer": GLIMMER_PORT, "glimmer-nsfw": GLIMMER_PORT, "hy4": HY4_PORT,
                      "nemochonk": NEMOCHONK_PORT}.get(str(current_model or "").split(":")[0], STRATA_PORT)
             self._proxy_engine_get(_port, "/health")
         elif parsed.path == "/api/websearch":
