@@ -120,6 +120,9 @@ $boot = "import sys;sys.path.insert(0,r'<ninfer-convert>');from tools.convert.__
 
 本机实测：778 个对象，509 s，产物 6.71 GB，放进 `models/LLM/ninfer/` 即被 `find_model()` 选中。
 
+> **源料已清理（2026-12-27）**：上面命令里的 `G:\BSAI-LLM-Ninfer-Models\`（PQ2_0 源 GGUF 6.87 GB、mmproj 0.60 GB、muse_vision 分片 5.0 GB、转换日志，共 12.18 GB）已整目录删除，运行时从未引用它。
+> 要重转 Bonsai v3，得先按第 110–112 行的 SHA 重新下这两份 GGUF（ModelScope/hf-mirror 约 35–75 MB/s，各几分钟）；已转好的 `Ternary-Bonsai-2-27B-v3.ninfer`（6.71 GB）仍留在 `models/LLM/ninfer/`，不受影响。
+
 顺带修掉的两处：
 
 - **v3 容器头多 16 字节摘要**：`NINFER + 00 + 版本 + u64 json_len + 16 字节内容摘要 + JSON`，且组件写在 `{"components": {"text": {"config": ...}}}` 里而不是靠对象路径前缀推断。原 `artifact_info()` 按 v2 布局读，v3 文件会读出空 `components`、空 `model_id`，`model_family()` 因此落成 generic。现已按版本分支处理，并从 `components.text.config` 取 `model_type/architectures/is_moe`。
@@ -211,7 +214,10 @@ $boot = "import sys;sys.path.insert(0,r'<ninfer-convert>');from tools.convert.__
 - 落地：`ComfyUI/models/LLM/ninfer/Muse-Glimmer-1.5-30B-Q3Lynn.ninfer`（`models/LLM` 是指向 G 盘的 junction，权重不进 C 盘）
 
 为什么不本地转：官方转换工具 `gguf-ninfer-tool-2.2.zip`（release asset，181,558,071 B，digest `f77db938…`）经 GitHub 直连超时、经 gh-proxy 多连接下载两次都不一致（大小对、SHA 错：`f487b1ba…`），单连接只有 ~48 KB/s。ModelScope 直取现成 v4 产物 4 分钟到手，省掉一次 5 GB 视觉分片 + 本机 800 s 转换。
-另外：`meta-models/Muse-Glimmer-1.5-30B` 的视觉分片 `model-00012-of-00012.safetensors`（5,247,940,376 B，SHA256 `afabe749…eb43a`）已下到 `G:\BSAI-LLM-Ninfer-Models\muse_vision\`，将来要转"原版 Muse（非 Coder393）"时直接用，不必再拉。
+另外：`meta-models/Muse-Glimmer-1.5-30B` 的视觉分片 `model-00012-of-00012.safetensors`（5,247,940,376 B，SHA256 `afabe749…eb43a`）当时下到了 `G:\BSAI-LLM-Ninfer-Models\muse_vision\`，原计划将来转"原版 Muse（非 Coder393）"时直接用。
+
+> **已删除（2026-12-27）**：`G:\BSAI-LLM-Ninfer-Models` 整目录已清理（含这份 5.0 GB 视觉分片），回收 12.18 GB，G 盘可用 251.1 GB。
+> 将来真要转原版 Muse，需按上面的 SHA 重新拉这份分片；当前在用的 Muse 30B v4 产物（`Muse-Glimmer-1.5-30B-Q3Lynn.ninfer`，19.28 GB，text+vision+dflash2）不受影响。
 
 ### 11.4 启动档位（自动，不写死）
 
