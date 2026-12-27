@@ -52,3 +52,6 @@ _logs/*.bin
 _logs/env_profile.json
 _logs/env_bootstrap.json
 _logs/env_bootstrap.log
+
+# 一次性探针/基准脚本（tier_verify、gpu_idle_verify 等），用完即删，不入库
+_verify/
