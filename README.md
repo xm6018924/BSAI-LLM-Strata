@@ -8,6 +8,46 @@
 
 ## Latest release / 最新版本
 
+### Basalt 三家族自适应：50 / 40 / 30 系按本机算力自动换引擎（2026-12-27）/ Basalt picks its engine family from the GPU's compute capability
+
+**中文**：Basalt 以前只编了 Blackwell（sm_120），40 系 / 30 系机器装上能启动、一 alloc 就报 `no kernel image`。现在 `engines/` 里同时装三份引擎，管理器按**本机算力**挑：
+
+| 显卡 | 算力 | 引擎目录 | 上游 |
+|---|---|---|---|
+| RTX 50 系 / B200 | sm_120 / sm_121 / sm_100 | `engines/basalt-<ver>` | jesdga95/basalt |
+| RTX 40 系 | sm_89 | `engines/basalt-ada-<ver>` | KurrynDev13/Basalt-Ada |
+| RTX 30 系 / A100 | sm_80 / sm_86 / sm_87 | `engines/basalt-ampere-<ver>` | dunkman/Basalt-Ampere |
+
+三份都是 **0.11.0** 血统，`.basalt` 包格式、`serve` 参数、config v2 完全一致，只有编进去的 CUDA 架构不同（实测二进制里的架构串：上游 `sm_120×206`、Ada `sm_89×210`、Ampere `sm_86×211`）。所以**模型包不用重下**，换机只换引擎目录。
+
+选家族的规则：`nvidia-smi --query-gpu=compute_cap` 取算力（老驱动没有这一列就按卡名兜底，再不行 torch 兜底），多卡机器取**算力最高的那张**；`BSAI_BASALT_FAMILY=ada|ampere|blackwell` 可强制指定，`BSAI_BASALT_ENGINE` 直接指目录（优先级最高）。家族目录里有多份时取版本最新的。
+
+0.11 带来的四个兼容坑，都在代码里处理掉了，不需要人工干预：
+
+1. **serve 会拿引擎目录的 `uv.lock` 卡依赖版本**（pillow 必须 13.0.0，0.7.3 的 venv 是 12.3.0）→ 随包固定一份对齐过的运行时 `engines/_basalt_runtime/python`（py3.12，pillow 13.0.0），`python()` 依次找“本家族自带 → 这份公共运行时 → 别的 basalt venv → 本进程 python”，换机解压即可用，不用 `uv sync`。
+2. **engine 段的未知 flag 会被拒**（`fit-max-tokens` / `video-max-tokens` 在 0.11 里不再是引擎 flag）→ config 只按 `basalt.exe --list-flags` 实际清单生成，这两项改由 serve 命令行传（0.7 / 0.11 的 serve 都认）。
+3. **发行包 bin 不带 FFmpeg 库** → 启动前从别的 basalt bin 或整合包 llama.cpp 目录借 `av*/sw*.dll`；目标 bin 是“本机选中那份引擎”，不再按目录名排序（否则会补到 ada/ampere 上去）。
+4. **家族装错/没装** 不再静默 → 报错直接写明“本机什么卡、什么算力、该用哪个家族、该装到哪个目录、release 链接”。
+
+**实测**（本机 RTX 5090 Laptop 24 GB + Ultra 9 275HX，Qwen4-35B-A3B-NVFP4 包）：
+
+| 项 | 0.7.3（旧） | 0.11.0 上游（新，sm_120） |
+|---|---|---|
+| 权重装载 | 19.6 GiB / 73.0 s | 22.4 GiB / 65.9 s（3.3 GiB 自动落 RAM） |
+| 引擎就绪 | 8088 + 8087 工作台 | 8088 + 8087 工作台，config_check `ok: true` |
+| 出字 | 221 t/s（长回复） | 129.6 t/s（`max_tokens=64` 短回复，含 16 token thinking 预算） |
+| FFmpeg | 自带 | 从 0.7.3 bin 借 `avformat-63.dll`，`video on, FFmpeg 9` |
+
+Ada / Ampere 两份在 5090 上只能验证到“目录解析 + 各自 `config_check` 通过”（算力不对，起不来是预期的）；真机验收请在 4090 / 3060 机器上跑 `python tools/basalt_family_selftest.py --run`。
+
+**English**: Basalt used to be Blackwell-only (sm_120): on a 40- or 30-series card it started fine and then died on the first allocation with `no kernel image`. Three engine builds now sit in `engines/` and the manager picks one from the **GPU's compute capability**: upstream `basalt-<ver>` for sm_120/121/100 (RTX 50 / B200), `basalt-ada-<ver>` for sm_89 (RTX 40), `basalt-ampere-<ver>` for sm_80/86/87 (RTX 30 / A100). All three are 0.11.0 lineage with the same `.basalt` pack format, the same `serve` options and config v2, differing only in the CUDA architectures compiled in (measured arch strings: upstream `sm_120×206`, Ada `sm_89×210`, Ampere `sm_86×211`) — **no pack re-download, only the engine directory changes**.
+
+Selection reads `nvidia-smi --query-gpu=compute_cap`, falls back to a card-name table and then to torch, and takes the **highest-capability card** on multi-GPU boxes. `BSAI_BASALT_FAMILY=ada|ampere|blackwell` forces a family, `BSAI_BASALT_ENGINE` points straight at a directory (highest priority), and the newest version wins inside a family.
+
+Four 0.11 compatibility traps are handled in code: the serve checks dependency versions against the engine's `uv.lock` (pillow 13.0.0 vs 12.3.0 in the 0.7.3 venv), so a pinned `engines/_basalt_runtime/python` (3.12, pillow 13.0.0) ships with the package and `python()` prefers it; unknown engine flags are refused at start, so the config is generated only from `basalt.exe --list-flags` and `--fit-max-tokens` / `--video-max-tokens` move to the serve command line; the release bins carry no FFmpeg libraries, so `av*/sw*.dll` are borrowed into the bin the manager actually selected; and a missing or wrong family now fails with the card, its capability, the family to install and the release URL instead of dying silently.
+
+Measured here (RTX 5090 Laptop 24 GB, Ultra 9 275HX, Qwen4-35B-A3B-NVFP4): weights 22.4 GiB in 65.9 s with 3.3 GiB spilled to RAM, `config_check ok: true`, 8088 + 8087 workbench up, 129.6 t/s on a 64-token answer, and `video on, FFmpeg 9` from the borrowed DLL. Ada and Ampere are only verified to resolve and pass their own `config_check` on this box (their arch cannot run here by design) — run `python tools/basalt_family_selftest.py --run` on a 4090 / 3060 machine for real acceptance.
+
 ### Hy4.1-Flash / NemoChonk 两档看图接通（2026-12-26）/ pictures on Hy4.1-Flash and NemoChonk — both engines read images now
 
 **中文**：两档发动机其实都自带原生视觉，卡住的是服务层。Hy4 0.1.95 的二进制里已经有完整的 SigLIP2 编码器（`--vision-shard mmproj-Hy4.1-flash-bf16.gguf`、`GENI` 图片包、`DSI1` 格式，运行日志会打 `HY4_FLASH_VISION encoded pictures=1 rows=27 encode_s=11.359 format=gguf backend=gpu`），control 也早就写好了 `serve/hy4_flash_pictures.py` 并在 run config 带 `--vision-shard` 时把 `svc.vision` 挂成 `Hy4FlashPictures`；但发图路径被 `if images and (self.hy4 or …)` 整段拦进了"in-process 引擎自己读图"分支，而那个分支要求引擎 `--info` 的 kv 行写 `images=1`——0.1.95 的 `--info` 还只有人类可读表格（没有 `arch=…` 这一行），probe 取不到 `images`，于是不管有没有视觉包都回 `this Hy4-Flash engine does not read images yet`。

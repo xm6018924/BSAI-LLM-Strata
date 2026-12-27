@@ -23,7 +23,7 @@ FLINT_PORT = 8082    # Flint 40B 独立 llama.cpp 引擎（与 Strata 并行，�
 DEEPSEEK_PORT = 8083 # DeepSeek V4.1 独立 strata-dsv41 引擎（与 Strata 并行，互不占用端口）
 QWEN4_PORT = 8084    # Qwen4-35B-A3B GGUF，llama.cpp（llama-server）
 QWEN4S_PORT = 8086   # Qwen4-35B-A3B .strata，strata-q4-lite 引擎（Strata Control 拉起）
-BASALT_PORT = 8087   # Basalt 0.7.x（Blackwell 专属），读自有 .basalt 包
+BASALT_PORT = 8087   # Basalt（50/40/30 系自适应引擎家族），读自有 .basalt 包
 GLIMMER_PORT = 8089  # Meta Muse-Glimmer 1.5 30B（strata-glimmer 引擎，GGUF + mmproj + DFlash-2）；8085 已归 Nemotron
 HY4_PORT = 8090      # 腾讯 Hy4.1-Flash 220B-A12B（strata-hy4 引擎，.strata + Engram + Vision + DFly2.1）
 NEMOCHONK_PORT = 8091  # Mistral 5 Nano NemoChonk-95B-A7B（strata-nemochonk 引擎，.strata + DMTP5 + Vision）
@@ -272,7 +272,7 @@ MODELS = {
                  "desc": "DeepSeek V4.1-Flash 1214 推理 / reasoning"},
     "qwen4": {"json": None, "desc": "Qwen4-35B-A3B GGUF（llama.cpp 8084）"},
     "qwen4s": {"json": None, "desc": "Qwen4-35B-A3B .strata（strata-q4-lite 8086）"},
-    "basalt": {"json": None, "desc": "Basalt（.basalt 包 · Blackwell 8087）"},
+    "basalt": {"json": None, "desc": "Basalt（.basalt 包 · 50/40/30 系自适应 8087）"},
     "glimmer": {"json": None, "desc": "Meta Muse-Glimmer 1.5 30B（strata-glimmer 8089）"},
     "glimmer-nsfw": {"json": None,
                      "desc": "Meta Muse-Glimmer 1.5 30B NSFW 最开放版（CHiPS-Abliterated · strata-glimmer 8089）"},
@@ -590,33 +590,20 @@ def _engines_dir():
 def _ensure_basalt_ffmpeg_dlls():
     """Basalt 读视频要的是 FFmpeg 共享库（avformat-63.dll 等），不是 ffmpeg.exe。
 
-    0.7.1 的归档里带这些 DLL，0.7.3 的 bin 目录只有 exe；引擎启动时按 exe 同级目录加载，
-    缺库就会在请求时报 "this server cannot read video: no FFmpeg libraries found"。
-    这里在拉起引擎前把任意一份 basalt-*/bin 里的 av*.dll 补齐到当前引擎 bin。
+    0.7.1 的归档里带这些 DLL，0.7.3 / 0.11 三家族的 bin 目录只有 exe；引擎启动时按
+    exe 同级目录加载，缺库就会在请求时报 "this server cannot read video: no FFmpeg
+    libraries found"。目标 bin 必须是“本机算力选中的那份引擎”，不能按目录名排
+    （basalt-ada-* / basalt-ampere-* 会排到 basalt-0.x 前面），所以直接问
+    BasaltManager 当前解析出来的工程。
     """
-    engines = _engines_dir()
-    if not engines:
+    try:
+        sm = _import_strata_manager()
+        n = sm.BasaltManager.ensure_bin_dlls()
+    except Exception as e:
+        print(f"[BSAI Manager] basalt ffmpeg dll check skipped: {e}")
         return
-    bins = [p / "bin" for p in engines.glob("basalt-*") if (p / "bin").is_dir()]
-    if not bins:
-        return
-    # 当前引擎 = 版本号最大的那个；源 = 任意一个已经带 avformat 的 bin
-    bins.sort(key=lambda p: p.parent.name, reverse=True)
-    target = bins[0]
-    if list(target.glob("avformat-*.dll")):
-        return
-    for src in bins[1:]:
-        dlls = list(src.glob("av*.dll")) + list(src.glob("sw*.dll"))
-        if not any(d.name.startswith("avformat-") for d in dlls):
-            continue
-        for d in dlls:
-            try:
-                shutil.copy2(d, target / d.name)
-            except Exception as e:
-                print(f"[BSAI Manager] ffmpeg dll copy failed {d.name}: {e}")
-        print(f"[BSAI Manager] basalt ffmpeg dlls <- {src} ({len(dlls)} files)")
-        return
-    print("[BSAI Manager] basalt ffmpeg dlls: none found, video input will be refused")
+    if n:
+        print(f"[BSAI Manager] basalt ffmpeg dlls +{n}")
 
 
 # ---------------------------------------------------------------- local ASR
@@ -2957,7 +2944,7 @@ def start_strata(model_name):
         _start_shape_tier(model_name)
         return
 
-    # --- Basalt（Blackwell 专属，8087）：独立引擎，自己一套 .basalt 包 ---
+    # --- Basalt（50/40/30 系自适应，8087）：独立引擎，自己一套 .basalt 包 ---
     if model_name == "basalt":
         with lock:
             for proc_attr in ("strata_process", "deepseek_process", "flint_process"):
@@ -3009,6 +2996,15 @@ def start_strata(model_name):
         _vision_arg = _vision_env if _want_vision else False
         _ensure_basalt_ffmpeg_dlls()
         print(f"[BSAI Manager] basalt vision={_vision_arg} (ffmpeg={shutil.which('ffmpeg')})")
+        # 三家族自适应：这里把“按哪块卡选了哪个家族、用的哪个引擎目录”打出来，
+        # 换机后看服务窗口就知道是不是选对了，不用翻 basalt-startup.log。
+        try:
+            _st = sm.BasaltManager.engine_status()
+            print(f"[BSAI Manager] basalt {sm.BasaltManager.family_hint()} "
+                  f"engine={(os.path.basename(_st.get('engine_root') or '') or '未安装')} "
+                  f"ver={_st.get('version')} 已装家族={_st.get('installed_families')}")
+        except Exception as e:
+            print(f"[BSAI Manager] basalt family probe failed: {e}")
         # 上下文：8192 装不下任何一段视频（引擎默认视频预算就是 8192 image tokens），
         # 用户发视频会直接撞 "leaves no room to answer"。默认 16384，可用 BSAI_BASALT_CTX 调；
         # KV 池不够时 BasaltManager 会自动减半重试并把上限记进 _kv_ceiling。

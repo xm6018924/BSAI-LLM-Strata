@@ -6515,6 +6515,38 @@ _BASALT_FAMILIES = (
 )
 
 
+# ---------------------------------------------------------------------------
+# Basalt 引擎家族：同一份 .basalt 包，按 N 卡算力换引擎二进制
+#
+#   50 系 Blackwell sm_120/121（含 B200 sm_100）-> engines/basalt-<ver>         jesdga95/basalt
+#   40 系 Ada       sm_89                      -> engines/basalt-ada-<ver>     KurrynDev13/Basalt-Ada
+#   30 系 Ampere    sm_80/86/87                -> engines/basalt-ampere-<ver>  dunkman/Basalt-Ampere
+#
+# 三者的 .basalt 包格式、serve 参数、config v2 完全一致，差别只在编译进去的 CUDA
+# 架构：装错家族时引擎照样能启动，但一 alloc 就报 no kernel image / invalid device
+# function，用户只会看到“点了没反应”。所以家族必须按本机算力挑，不能按版本号挑。
+# BASALT_FAMILY_ENV 可以强制指定（auto 是默认），排查时用得上。
+# ---------------------------------------------------------------------------
+BASALT_FAMILY_ENV = "BSAI_BASALT_FAMILY"
+BASALT_FAMILIES = (
+    {"id": "blackwell", "prefix": "basalt-", "caps": (10.0, 12.0, 12.1),
+     "label": "Basalt 上游（Blackwell sm_120）", "repo": "jesdga95/basalt",
+     "cards": "RTX 50 系 / B200"},
+    {"id": "ada", "prefix": "basalt-ada-", "caps": (8.9,),
+     "label": "Basalt-Ada（Ada sm_89）", "repo": "KurrynDev13/Basalt-Ada",
+     "cards": "RTX 40 系"},
+    {"id": "ampere", "prefix": "basalt-ampere-", "caps": (8.0, 8.6, 8.7),
+     "label": "Basalt-Ampere（Ampere sm_86）", "repo": "dunkman/Basalt-Ampere",
+     "cards": "RTX 30 系 / A100"},
+)
+# nvidia-smi 太老、查不到 compute_cap 时按卡名兜底（只用于家族判定）
+_BASALT_NAME_CAPS = (
+    (("rtx 50", "5090", "5080", "5070", "5060", "5050"), 12.0),
+    (("b200", "b100", "gb200"), 10.0),
+    (("rtx 40", "rtx 40", "4090", "4080", "4070", "4060", "l40", "rtx ada"), 8.9),
+    (("rtx 30", "3090", "3080", "3070", "3060", "a100", "a40", "a10", "a6000"), 8.6),
+)
+
 # 本整合包自带/托管的本地 LLM 引擎二进制（小写）。兜底清理只在这些镜像名上做，
 # 绝不误杀用户自己起的服务。
 BSAI_ENGINE_EXES = (
@@ -6697,8 +6729,69 @@ def clear_orphan_engines(wait=True, need_free_mib=12000, timeout=90, exclude_nam
     return killed
 
 
+def _basalt_gpus():
+    """可见 N 卡的 [{index, name, cc}]。nvidia-smi 优先，torch 兜底，都没有返回 []。
+
+    cc 拿不到（老驱动 nvidia-smi 没有 compute_cap 列、或者机器只有 torch）时按卡名兜底，
+    仍然拿不到就留 None，交给上层按“未知 → 上游 Blackwell”处理。
+    """
+    out = []
+    try:
+        run = subprocess.run(["nvidia-smi", "--query-gpu=index,name,compute_cap",
+                              "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=20)
+        for line in (run.stdout or "").splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) < 3:
+                continue
+            try:
+                cc = float(parts[2])
+            except (TypeError, ValueError):
+                cc = None
+            out.append({"index": int(parts[0]) if parts[0].isdigit() else len(out),
+                        "name": parts[1], "cc": cc})
+    except Exception:
+        out = []
+    if not out:
+        try:
+            import torch as _torch
+            if _torch.cuda.is_available():
+                for i in range(_torch.cuda.device_count()):
+                    major, minor = _torch.cuda.get_device_capability(i)
+                    out.append({"index": i, "name": _torch.cuda.get_device_name(i),
+                                "cc": float(f"{major}.{minor}")})
+        except Exception:
+            out = []
+    for g in out:
+        if g.get("cc") is None:
+            g["cc"] = _basalt_cc_from_name(g.get("name") or "")
+    return out
+
+
+def _basalt_cc_from_name(name):
+    low = str(name or "").lower()
+    for keys, cc in _BASALT_NAME_CAPS:
+        if any(k in low for k in keys):
+            return cc
+    return None
+
+
+def _fmt_cc(cc):
+    try:
+        return f"sm_{int(round(float(cc) * 10))}"
+    except (TypeError, ValueError):
+        return "sm_?"
+
+
+def _basalt_version_key(dirname, prefix):
+    """basalt-0.11.0 / basalt-ada-0.11.0 → (0, 11, 0)，用于“同家族里取最新”。"""
+    tail = str(dirname)[len(prefix):] if str(dirname).lower().startswith(prefix.lower()) else str(dirname)
+    nums = [int(n) for n in re.findall(r"\d+", tail)]
+    return tuple(nums)
+
+
 class BasaltManager:
-    """Basalt（Blackwell 专属）引擎：找引擎 / 找 .basalt 包 / 写 config / 起服务。"""
+    """Basalt 引擎（50/40/30 系自适应）：找引擎 / 找 .basalt 包 / 写 config / 起服务。"""
 
     _lock = threading.Lock()
     _proc = None
@@ -6708,6 +6801,104 @@ class BasaltManager:
     # pack -> 实测能装下的最大上下文：KV 池被权重挤小后（ComfyUI 还占着显存），
     # 16384 会直接拒载；把降级结果记住，后续直接按这个值启动，不再白等一次失败。
     _kv_ceiling = {}
+    # 探测缓存：本机显卡、解析出来的家族、每个 exe 自己列的 --flag
+    _gpu_cache = None
+    _family_cache = None
+    _flags_cache = {}
+
+    # ---------- GPU / engine family ----------
+    @classmethod
+    def gpu(cls):
+        """本机拿来跑 Basalt 的那块卡：{"index", "name", "cc", "sm"}。
+
+        多卡时取算力最高的那块：引擎默认 --gpu 0，但家族必须按“能跑这张”的算力选，
+        否则双卡机器（5090 + 3060）会按 0 号卡编好的家族去跑，另一张卡直接报
+        no kernel image。
+        """
+        if cls._gpu_cache is None:
+            gpus = _basalt_gpus()
+            if gpus:
+                best = max(gpus, key=lambda g: (g.get("cc") or 0))
+                cls._gpu_cache = {"index": best.get("index", 0), "name": best.get("name") or "",
+                                  "cc": best.get("cc"), "sm": _fmt_cc(best.get("cc")),
+                                  "count": len(gpus)}
+            else:
+                cls._gpu_cache = {"index": 0, "name": "", "cc": None, "sm": "sm_?", "count": 0}
+        return dict(cls._gpu_cache)
+
+    @classmethod
+    def family(cls):
+        """本机该用哪个家族：环境变量 BSAI_BASALT_FAMILY 优先，否则按算力推。"""
+        if cls._family_cache is not None:
+            return cls._family_cache
+        want = (os.environ.get(BASALT_FAMILY_ENV, "auto") or "auto").strip().lower()
+        fam = None
+        if want and want != "auto":
+            for f in BASALT_FAMILIES:
+                if want in (f["id"], f["prefix"].strip("-"), f["label"].lower()):
+                    fam = f
+                    break
+            if fam is None:
+                print(f"[BSAI-LLM-Strata] {BASALT_FAMILY_ENV}={want} 不认识，"
+                      f"可选 {[f['id'] for f in BASALT_FAMILIES]}；改回自动选择")
+        if fam is None:
+            cc = cls.gpu().get("cc")
+            if cc is None:
+                # 探测不到算力：按上游跑，至少不会静默换到别的家族
+                fam = BASALT_FAMILIES[0]
+            else:
+                for f in BASALT_FAMILIES:
+                    if any(abs(float(cc) - c) < 0.05 for c in f["caps"]):
+                        fam = f
+                        break
+        cls._family_cache = fam
+        return fam
+
+    @classmethod
+    def engine_families_installed(cls):
+        """engines/ 里已装的家族 id（排掉 .updates / shapes / engine 这些非引擎目录）。"""
+        base = cls.engines_dir()
+        found = []
+        if not os.path.isdir(base):
+            return found
+        for f in BASALT_FAMILIES:
+            if cls.family_dirs(f):
+                found.append(f["id"])
+        return found
+
+    @classmethod
+    def family_dirs(cls, family):
+        """某家族已装的引擎目录名，按版本从新到旧。
+
+        blackwell 的前缀是 basalt-，必须先排掉 basalt-ada- / basalt-ampere-，
+        否则 40/30 系的包会被当成上游版本号更大的那一份。
+        """
+        base = cls.engines_dir()
+        if not os.path.isdir(base) or not family:
+            return []
+        pref = family["prefix"].lower()
+        out = []
+        for name in os.listdir(base):
+            low = name.lower()
+            if not low.startswith(pref) or not os.path.isdir(os.path.join(base, name)):
+                continue
+            if family["id"] == "blackwell" and (
+                    low.startswith("basalt-ada-") or low.startswith("basalt-ampere-")):
+                continue
+            out.append(name)
+        out.sort(key=lambda n: _basalt_version_key(n, family["prefix"]), reverse=True)
+        return out
+
+    @classmethod
+    def family_hint(cls, family=None):
+        """家族 + 本机显卡的一行说明，日志和报错都用它。"""
+        fam = family or cls.family()
+        g = cls.gpu()
+        if fam is None:
+            return (f"本机显卡 {g['name'] or '?'} 算力 {g['sm']} 不在 Basalt 支持的家族里"
+                    f"（50 系 sm_120 / 40 系 sm_89 / 30 系 sm_86）")
+        return (f"{fam['label']} <- {g['name'] or '未知显卡'} ({g['sm']})"
+                + (f" [强制 {os.environ.get(BASALT_FAMILY_ENV)}]" if (os.environ.get(BASALT_FAMILY_ENV, "auto") or "auto").strip().lower() not in ("", "auto") else ""))
 
     # ---------- discovery ----------
     @classmethod
@@ -6715,25 +6906,15 @@ class BasaltManager:
         return os.path.join(_PLUGIN_DIR, "engines")
 
     @classmethod
-    def engine_root(cls):
+    def engine_root(cls, family=None):
         env = os.environ.get(BASALT_ENGINE_ENV, "").strip()
         if env:
             return _bsai_engine_dir(env) if os.path.isdir(env) else env
-        base = cls.engines_dir()
-        if not os.path.isdir(base):
+        fam = family or cls.family()
+        names = cls.family_dirs(fam) if fam else []
+        if not names:
             return None
-        cands = [d for d in os.listdir(base)
-                 if d.lower().startswith("basalt-") and os.path.isdir(os.path.join(base, d))]
-        if not cands:
-            return None
-
-        def _ver(name):
-            out = []
-            for part in name.split("-", 1)[-1].split("."):
-                out.append(int(part) if part.isdigit() else 0)
-            return out
-        cands.sort(key=_ver, reverse=True)
-        return os.path.join(base, cands[0])
+        return os.path.join(cls.engines_dir(), names[0])
 
     @classmethod
     def engine_exe(cls):
@@ -6751,6 +6932,31 @@ class BasaltManager:
         return cls.engine_exe()
 
     @classmethod
+    def engine_flags(cls):
+        """引擎自己认的 --flag 集合（`basalt.exe --list-flags`，不碰 GPU）。
+
+        0.11 起 serve 启动时会拿这份清单校验 config 的 engine 段，写进去一个它不认的
+        flag（比如 0.7 时代的 fit-max-tokens / video-max-tokens）会直接拒绝启动，
+        所以 config 只按这个集合生成。查询失败返回 None（旧引擎，按老口径全写）。
+        """
+        exe = cls.engine_exe()
+        if not exe:
+            return None
+        if exe in cls._flags_cache:
+            return cls._flags_cache[exe]
+        flags = None
+        try:
+            out = subprocess.run([exe, "--list-flags"], capture_output=True, text=True,
+                                 timeout=30, encoding="utf-8", errors="replace")
+            got = {ln.strip() for ln in (out.stdout or "").splitlines()
+                   if ln.strip().startswith("--")}
+            flags = got or None
+        except Exception:
+            flags = None
+        cls._flags_cache[exe] = flags
+        return flags
+
+    @classmethod
     def server_py(cls):
         root = cls.engine_root()
         if not root:
@@ -6760,15 +6966,40 @@ class BasaltManager:
 
     @classmethod
     def python(cls):
-        """Basalt 的 HTTP 服务端是 Python 3.12+，用引擎自带的 venv。"""
+        """Basalt 的 HTTP 服务端是 Python 3.12+，用引擎自带的 venv。
+
+        0.11 的发行包不再随包带 venv（只给 pyproject.toml + uv.lock），所以按
+        “本家族自带 → 别的 basalt 引擎自带（0.7.3 那份 venv 依赖齐全）→ 本进程 python”
+        的顺序找，换机解压后不用手工 uv sync 也能起。
+        """
         root = cls.engine_root()
+        cands = []
         if root:
             for rel in (os.path.join("python", "Scripts", "python.exe"),
                         os.path.join("python", "python.exe"),
-                        os.path.join("python", "bin", "python")):
-                p = os.path.join(root, rel)
-                if os.path.isfile(p):
-                    return p
+                        os.path.join("python", "bin", "python"),
+                        os.path.join(".venv", "Scripts", "python.exe"),
+                        os.path.join(".venv", "bin", "python")):
+                cands.append(os.path.join(root, rel))
+        # 0.11 的 serve 会拿引擎目录里的 uv.lock 卡版本（pillow 必须是 13.0.0），
+        # 随包固定一份对齐过的运行时，换机解压即用，不用手工 uv sync。
+        base = cls.engines_dir()
+        for rel in (os.path.join("_basalt_runtime", "python", "Scripts", "python.exe"),
+                    os.path.join("_basalt_runtime", "python", "bin", "python")):
+            cands.append(os.path.join(base, rel))
+        if os.path.isdir(base):
+            for name in sorted(os.listdir(base), reverse=True):
+                if not name.lower().startswith("basalt-"):
+                    continue
+                p = os.path.join(base, name)
+                if not os.path.isdir(p):
+                    continue
+                for rel in (os.path.join("python", "Scripts", "python.exe"),
+                            os.path.join(".venv", "Scripts", "python.exe")):
+                    cands.append(os.path.join(p, rel))
+        for p in cands:
+            if os.path.isfile(p):
+                return p
         return sys.executable
 
     @classmethod
@@ -6866,25 +7097,35 @@ class BasaltManager:
             entry["kv"] = str(kv_val)
         elif fam_kv:
             entry["kv"] = fam_kv
+        # 引擎段的 flag 必须是这个二进制自己认的：0.11 起 serve 会拿 --list-flags
+        # 校一遍，塞进去它不认的键（0.7 时代的 fit-max-tokens / video-max-tokens）
+        # 会直接拒绝启动。所以先按清单过滤，被刷掉的口径改由 serve 命令行传
+        # （见 serve_extra_args，0.7 / 0.11 两个 serve 都认这两个服务器级参数）。
+        engine_cfg = {
+            "max-context": int(ctx),
+            "expert-cache": "auto",
+            # 700 MiB 的保留在 24 GB 卡上会把 KV 池挤到 751 MiB，
+            # 16K 上下文需要 938 MiB 而直接拒载；降到 256 MiB 让 KV 池够用
+            "vram-reserve-mib": 256,
+            # 引擎按 slot 预留 KV：max-running=2 时 16384 ctx 要 ~2466 MiB，
+            # 24 GB 卡被权重占掉后常常只剩 3 GB 可借，直接拒载；
+            # 单 slot 只需一半，配合 ctx 自适应基本不会起不来。
+            "max-running": max(1, int(max_running or 1)),
+            "fit-max-tokens": True,
+            # 视频预算：引擎默认给 8192 image tokens，正好等于原来的 8192 上下文，
+            # 一帧视频就把回复空间挤没了。按上下文的 55% 封顶，剩下的留给提示词和回答。
+            "video-max-tokens": max(1024, min(262144, int(int(ctx) * 0.55))),
+        }
+        known = cls.engine_flags()
+        dropped = []
+        if known:
+            dropped = [k for k in engine_cfg if f"--{k}" not in known]
+            for k in dropped:
+                engine_cfg.pop(k)
         cfg = {
             "version": 2,
             "models": [entry],
-            "engine": {
-                "max-context": int(ctx),
-                "expert-cache": "auto",
-                # 700 MiB 的保留在 24 GB 卡上会把 KV 池挤到 751 MiB，
-                # 16K 上下文需要 938 MiB 而直接拒载；降到 256 MiB 让 KV 池够用
-                "vram-reserve-mib": 256,
-                # 引擎按 slot 预留 KV：max-running=2 时 16384 ctx 要 ~2466 MiB，
-                # 24 GB 卡被权重占掉后常常只剩 3 GB 可借，直接拒载；
-                # 单 slot 只需一半，配合 ctx 自适应基本不会起不来。
-                "max-running": max(1, int(max_running or 1)),
-                "fit-max-tokens": True,
-                # 视频预算：引擎默认给 8192 image tokens，正好等于原来的 8192 上下文，
-                # 一帧视频就把回复空间挤没了。按上下文的 55% 封顶，剩下的留给提示词和回答。
-                # 放在 engine 级而不是模型条目里：不支持视频的包会被引擎自动忽略，不会拒载。
-                "video-max-tokens": max(1024, min(262144, int(int(ctx) * 0.55))),
-            },
+            "engine": engine_cfg,
             "server": {"host": BASALT_HOST, "port": int(BASALT_ENGINE_PORT)},
         }
         # 视觉：basalt 0.7.x 只认配置里的 vision（off/dynamic/cpu/GPU 序号），
@@ -6892,8 +7133,96 @@ class BasaltManager:
         # dynamic：编码器按请求临时借 expert cache，静止时不占显存。
         _vis = str(vision or "off").strip()
         if _vis.lower() not in ("", "off", "0", "false", "none"):
-            cfg["engine"]["vision"] = _vis
+            if known and "--vision" not in known:
+                print("[BSAI-LLM-Strata] Basalt 这版引擎不认 --vision，视觉通道关闭")
+            else:
+                cfg["engine"]["vision"] = _vis
         return cfg, None
+
+    @classmethod
+    def serve_extra_args(cls, ctx):
+        """serve 命令行上的服务器级参数（0.7 / 0.11 的 serve 都认）。
+
+        视频预算和“把 max_tokens 夹到剩余上下文”在 0.11 里不再是引擎 flag，
+        写进 config 的 engine 段会被校验拒绝，所以统一走命令行。
+        """
+        budget = max(1024, min(262144, int(int(ctx) * 0.55)))
+        return ["--fit-max-tokens", "--video-max-tokens", str(budget)]
+
+    @classmethod
+    def ensure_bin_dlls(cls):
+        """给当前引擎 bin 补齐 FFmpeg 共享库（av*/sw*.dll）。
+
+        0.11 的三个家族发行包 bin 里只有 exe：读图片/视频要的 libav* 得从别的
+        basalt bin（0.7.1/0.7.3 那份）或整合包的 llama.cpp 目录借。缺库时引擎能起，
+        但一发图片就报 "no FFmpeg libraries found"，所以启动前先补。
+        返回补齐的文件数（0 表示本来就齐或没源可借）。
+        """
+        root = cls.engine_root()
+        if not root:
+            return 0
+        target = os.path.join(root, "bin")
+        if not os.path.isdir(target):
+            return 0
+        if any(f.lower().startswith("avformat-") for f in os.listdir(target)):
+            return 0
+        sources = []
+        base = cls.engines_dir()
+        if os.path.isdir(base):
+            for name in sorted(os.listdir(base), reverse=True):
+                p = os.path.join(base, name, "bin")
+                if os.path.isdir(p) and os.path.normcase(p) != os.path.normcase(target):
+                    sources.append(p)
+        try:
+            integration_root = os.path.dirname(os.path.dirname(os.path.dirname(_PLUGIN_DIR)))
+            for rel in ("BSAI-llama.cpp", "llama.cpp"):
+                p = os.path.join(integration_root, rel)
+                if os.path.isdir(p):
+                    sources.append(p)
+                    sources.append(os.path.join(p, "bin"))
+        except Exception:
+            pass
+        for src in sources:
+            try:
+                dlls = [f for f in os.listdir(src)
+                        if f.lower().endswith(".dll")
+                        and f.lower().startswith(("avcodec", "avformat", "avutil",
+                                                  "swresample", "swscale"))]
+            except OSError:
+                continue
+            if not any(f.lower().startswith("avformat") for f in dlls):
+                continue
+            copied = 0
+            for f in dlls:
+                dst = os.path.join(target, f)
+                if os.path.isfile(dst):
+                    continue
+                try:
+                    shutil.copy2(os.path.join(src, f), dst)
+                    copied += 1
+                except OSError:
+                    pass
+            if copied:
+                print(f"[BSAI-LLM-Strata] Basalt bin 补齐 FFmpeg 库 {copied} 个 <- {src}")
+            return copied
+        return 0
+
+    @classmethod
+    def engine_status(cls):
+        """一行自检：显卡 / 家族 / 引擎目录 / 版本 / 包数。给启动器、节点和排障脚本用。"""
+        fam = cls.family()
+        root = cls.engine_root()
+        g = cls.gpu()
+        return {
+            "gpu": g.get("name"), "sm": g.get("sm"), "cc": g.get("cc"), "gpu_count": g.get("count"),
+            "family": (fam or {}).get("id"), "family_label": (fam or {}).get("label"),
+            "family_forced": (os.environ.get(BASALT_FAMILY_ENV, "auto") or "auto").strip(),
+            "engine_root": root,
+            "engine_exe": cls.engine_exe(),
+            "version": cls.version() if cls.engine_exe() else None,
+            "installed_families": cls.engine_families_installed(),
+            "packs": len(cls.list_packs()),
+        }
 
     # ---------- process control ----------
     @staticmethod
@@ -6980,8 +7309,15 @@ class BasaltManager:
                                "ComfyUI/models/LLM/<any subdirectory>/.")
             exe = cls.engine_exe()
             if not exe:
-                return False, ("basalt engine not found. Expected engines/basalt-<version>/bin/basalt.exe"
-                               "(or set BSAI_BASALT_ENGINE to the unpacked directory).")
+                fam = cls.family()
+                if fam is None:
+                    return False, ("basalt: " + cls.family_hint(None) +
+                                   "；换成 50/40/30 系显卡，或装一份能跑的家族。")
+                pref = fam["prefix"]
+                return False, (f"basalt engine not found for this GPU: {cls.family_hint(fam)}. "
+                               f"Expected engines/{pref}<version>/bin/basalt.exe "
+                               f"(or set {BASALT_ENGINE_ENV} to the unpacked engine directory). "
+                               f"Release: https://github.com/{fam['repo']}/releases")
             if mock:
                 cfg = {"version": 2,
                        "models": [{"model": "mock.basalt", "alias": "mock"}],
@@ -7011,8 +7347,11 @@ class BasaltManager:
             # 27B 包要 ~19 GB 显存：先让同机空闲的 ComfyUI 把模型缓存吐出来，
             # 否则 KV 池只剩两三百 MiB，引擎一定拒载（队列有任务时不会动它）。
             _free_comfyui_vram()
+            # 0.11 的发行包 bin 不带 FFmpeg 库，先把 av*/sw*.dll 借齐再起（缺库只影响图片/视频）
+            cls.ensure_bin_dlls()
             root = cls.engine_root()
             args = [exe, "serve", "--config", cfg_path, "--python", cls.python()]
+            args += cls.serve_extra_args(want_ctx)
             # 视觉开关走 config 的 engine.vision，不再往命令行塞 --vision <值>
             # （0.7.x 的 serve 只把 --vision 当布尔，值会被丢弃，引擎端仍是 images=off）。
             if mock:
@@ -7022,7 +7361,8 @@ class BasaltManager:
                 with open(log_path, "a", encoding="utf-8") as lf:
                     lf.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} BSAI Basalt start "
                              f"@{BASALT_PORT} pack={os.path.basename(pack or "mock")} ctx={want_ctx} "
-                             f"kv={kv} vision={vision_val} ---\n")
+                             f"kv={kv} vision={vision_val} family={(cls.family() or {}).get('id')} "
+                             f"engine={os.path.basename(root or '')} gpu={cls.gpu().get('name')} ---\n")
                     cls._proc = subprocess.Popen(args, cwd=root, stdout=lf,
                                                  stderr=subprocess.STDOUT)
             except Exception as e:
@@ -7079,7 +7419,8 @@ class BasaltManager:
                                                   model_label=model_label, ctx=new_ctx,
                                                   kv=kv, gpu=gpu, vision=vision, max_running=max_running)
                     return False, ("basalt process exited. Log tail:\n" + "\n".join(tail)
-                                   + "\n(common causes: GPU is not Blackwell sm_120 / venv missing dependencies / incomplete pack)")
+                                   + f"\n(engine={os.path.basename(root or '')}, 本机 {cls.family_hint()};"
+                                   + " 常见原因：引擎家族和显卡算力对不上 / venv 缺依赖 / 包不完整)")
             if not engine_ready:
                 return False, (f"timed out waiting for Basalt to start ({wait_timeout:.0f}s); see basalt-startup.log.")
 
@@ -7091,7 +7432,8 @@ class BasaltManager:
                 time.sleep(1.0)
                 if cls.health(timeout=3.0).get("ok"):
                     print(f"[BSAI-LLM-Strata] Basalt 就绪 @{BASALT_PORT}（BSAI 工作台页）: "
-                          f"{cls._model_ids} ({os.path.basename(pack or 'mock')}, ctx={want_ctx})")
+                          f"{cls._model_ids} ({os.path.basename(pack or 'mock')}, ctx={want_ctx}, "
+                          f"{cls.family_hint()})")
                     return True, f"started_and_ready @{BASALT_PORT}"
             return False, "the BSAI workbench proxy was not ready within 60 s (see basalt-ui.log)"
 
