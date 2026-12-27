@@ -33,6 +33,10 @@ strata-q4-run-*.json
 *.totals.json
 *.log.err
 
+# 本机代理/运行状态产物（每台机器网络与配置不同，不入库）
+clash.db
+current-config.json
+
 # Nemotron llama.cpp runtime binaries (huge, user-specific)
 Nemotron/
 
