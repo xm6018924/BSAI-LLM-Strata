@@ -928,6 +928,48 @@ python tools/upstream_sync.py verify                                            
 
 ---
 
+## Basalt engine families — 50/40/30 series auto-adapt / Basalt 引擎家族 · 全系显卡自适应
+
+**English — how to use it**
+
+1. **You do not choose anything.** Put the three engine folders under `ComfyUI/custom_nodes/BSAI-LLM-Strata/engines/` once, then just launch Basalt as usual (double-click `BSAI_Basalt服务.bat`, or `python Strata/bsai_model_manager.py basalt`). On start the manager reads the GPU's compute capability and picks the matching build.
+2. **The matching table** — sm_120 / sm_121 / sm_100 → `basalt-<ver>` (upstream, RTX 50 / B200); sm_89 → `basalt-ada-<ver>` (RTX 40); sm_80 / sm_86 / sm_87 → `basalt-ampere-<ver>` (RTX 30 / A100). All three are 0.11.0 lineage: same `.basalt` pack, same `serve` options, same config v2 — **the model pack is never re-downloaded when you change cards**.
+3. **Multi-GPU**: the family is chosen from the *highest-capability* card, because a second, older card cannot host the newer build's kernels.
+4. **Ports are unchanged**: engine `http://127.0.0.1:8088/v1` (OpenAI + Anthropic compatible), BSAI workbench `http://127.0.0.1:8087/`.
+5. **Confirm what got picked** — any one of these:
+   - manager window: `[BSAI Manager] basalt Basalt-Ampere（Ampere sm_86） <- NVIDIA GeForce RTX 3060 (sm_86) engine=basalt-ampere-0.11.0 ver=... 已装家族=[...]`
+   - `python tools/basalt_family_selftest.py` (read-only, no VRAM): card, capability, family, engine path, version, FFmpeg libs, config validation;
+   - `python tools/basalt_family_selftest.py --run` also starts the engine once, sends one sentence and stops it;
+   - workbench About panel or `http://127.0.0.1:8088/metrics` → `build.version`.
+6. **Force a family** (troubleshooting, or a box whose driver reports no `compute_cap`): `set BSAI_BASALT_FAMILY=ada|ampere|blackwell` before launching; `set BSAI_BASALT_ENGINE=<unpacked engine dir>` points straight at one directory and wins over everything.
+7. **If the family is missing**, the start-up error names the card, its capability, the family to install, the expected directory and the release URL — it never dies silently. `engines/` is git-ignored, so on a new machine you copy the three folders (≈300 MB) or unpack the three releases:
+   - `https://github.com/jesdga95/basalt/releases` (upstream, Blackwell)
+   - `https://github.com/KurrynDev13/Basalt-Ada/releases` (Ada)
+   - `https://github.com/dunkman/Basalt-Ampere/releases` (Ampere)
+   plus the pinned interpreter `engines/_basalt_runtime/python` (3.12, pillow 13.0.0 — the 0.11 serve checks dependency versions against its `uv.lock`).
+8. **Symptom → cause**: engine exits immediately with `no kernel image` / `invalid device function` = wrong family; `has pillow 12.3.0 (uv.lock: 13.0.0)` = the runtime interpreter is missing; `no FFmpeg libraries found` when sending a picture = the `av*/sw*.dll` borrow did not happen (the manager re-copies them at every start from any other basalt bin or the bundled llama.cpp).
+
+**中文 —— 使用说明**
+
+1. **不用选**。三份引擎目录放进 `ComfyUI/custom_nodes/BSAI-LLM-Strata/engines/` 一次，之后照常启动 Basalt（双击 `BSAI_Basalt服务.bat`，或 `python Strata/bsai_model_manager.py basalt`）。管理器启动时读本机显卡算力，自己挑对应那份。
+2. **对应关系**：sm_120 / 121 / 100 → `basalt-<ver>`（上游，50 系 / B200）；sm_89 → `basalt-ada-<ver>`（40 系）；sm_80 / 86 / 87 → `basalt-ampere-<ver>`（30 系 / A100）。三份同 0.11.0 血统：`.basalt` 包、`serve` 参数、config v2 完全一致，**换卡换机都不用重下模型包**。
+3. **多卡机器**按**算力最高**那张卡选家族——老卡跑不了新架构的内核。
+4. **端口不变**：引擎 `http://127.0.0.1:8088/v1`（OpenAI + Anthropic 兼容），BSAI 工作台 `http://127.0.0.1:8087/`。
+5. **确认选了哪份**（任选其一）：
+   - 管理器窗口那行 `[BSAI Manager] basalt Basalt-Ampere（Ampere sm_86） <- … engine=basalt-ampere-0.11.0`；
+   - `python tools\basalt_family_selftest.py`：不占显存、不起服务，只报显卡算力 / 家族 / 引擎目录 / 版本 / FFmpeg 库 / config 校验；
+   - `python tools\basalt_family_selftest.py --run`：额外真起一次、发一句话、自动停；
+   - 工作台 About 面板，或 `http://127.0.0.1:8088/metrics` 里的 `build.version`。
+6. **强制家族**（排障，或驱动太老查不到 `compute_cap`）：启动前 `set BSAI_BASALT_FAMILY=ada|ampere|blackwell`；`set BSAI_BASALT_ENGINE=<解压后的引擎目录>` 直接指定目录，优先级最高。
+7. **家族没装**时启动报错会写明显卡、算力、该装哪个家族、目录和 release 链接，不会静默失败。`engines/` 不进 git，换机时把这几个目录（约 300 MB）拷过去，或解压三个 release：
+   - `https://github.com/jesdga95/basalt/releases`（上游 Blackwell）
+   - `https://github.com/KurrynDev13/Basalt-Ada/releases`（Ada）
+   - `https://github.com/dunkman/Basalt-Ampere/releases`（Ampere）
+   外加固定解释器 `engines/_basalt_runtime/python`（3.12 + pillow 13.0.0，0.11 的 serve 会按 `uv.lock` 校验依赖版本）。
+8. **现象 → 原因**：启动即退 + `no kernel image` / `invalid device function` = 家族装错；`has pillow 12.3.0 (uv.lock: 13.0.0)` = 缺固定运行时；发图片报 `no FFmpeg libraries found` = `av*/sw*.dll` 没借到（管理器每次启动会从别的 basalt bin 或整合包 llama.cpp 再补一遍）。
+
+---
+
 ## Model weights & packs — download separately / 权重与 pack —— 必须单独下载
 
 **English**: Git carries the plugin code, the run-json templates and the UI patches, but **never the weights**. A fresh clone on another PC gets identical behaviour only after you drop these files in place. As of **2026-12-24** only the **1214** build family ships: one weight directory (**265.3 GB**) plus two pack directories (**18.6 MB**). The 1017 build (its `deepseek-v4.1-flash-IST-DAS-2.00bpw/` + `deepseek-v4.1-flash-shared/` weights, its pack and its run json) has been **retired** and no longer needs to be downloaded.
