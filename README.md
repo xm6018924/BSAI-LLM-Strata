@@ -24,7 +24,7 @@
 
 0.11 带来的四个兼容坑，都在代码里处理掉了，不需要人工干预：
 
-1. **serve 会拿引擎目录的 `uv.lock` 卡依赖版本**（pillow 必须 13.0.0，0.7.3 的 venv 是 12.3.0）→ 随包固定一份对齐过的运行时 `engines/_basalt_runtime/python`（py3.12，pillow 13.0.0），`python()` 依次找“本家族自带 → 这份公共运行时 → 别的 basalt venv → 本进程 python”，换机解压即可用，不用 `uv sync`。
+1. **serve 会拿引擎目录的 `uv.lock` 卡依赖版本**（pillow 必须 13.0.0，0.7.3 的 venv 是 12.3.0）→ 随包固定一份对齐过的运行时 `engines/_basalt_runtime/python`：**便携版 Python 3.12.16 自包含解释器**（不是 venv，不绑本机用户目录），依赖按 `uv.lock` 钉齐；`python()` 依次找“本家族自带 → 这份公共运行时 → 别的 basalt venv → 本进程 python”，换机解压即可用，不用 `uv sync`。
 2. **engine 段的未知 flag 会被拒**（`fit-max-tokens` / `video-max-tokens` 在 0.11 里不再是引擎 flag）→ config 只按 `basalt.exe --list-flags` 实际清单生成，这两项改由 serve 命令行传（0.7 / 0.11 的 serve 都认）。
 3. **发行包 bin 不带 FFmpeg 库** → 启动前从别的 basalt bin 或整合包 llama.cpp 目录借 `av*/sw*.dll`；目标 bin 是“本机选中那份引擎”，不再按目录名排序（否则会补到 ada/ampere 上去）。
 4. **家族装错/没装** 不再静默 → 报错直接写明“本机什么卡、什么算力、该用哪个家族、该装到哪个目录、release 链接”。
@@ -44,7 +44,7 @@ Ada / Ampere 两份在 5090 上只能验证到“目录解析 + 各自 `config_c
 
 Selection reads `nvidia-smi --query-gpu=compute_cap`, falls back to a card-name table and then to torch, and takes the **highest-capability card** on multi-GPU boxes. `BSAI_BASALT_FAMILY=ada|ampere|blackwell` forces a family, `BSAI_BASALT_ENGINE` points straight at a directory (highest priority), and the newest version wins inside a family.
 
-Four 0.11 compatibility traps are handled in code: the serve checks dependency versions against the engine's `uv.lock` (pillow 13.0.0 vs 12.3.0 in the 0.7.3 venv), so a pinned `engines/_basalt_runtime/python` (3.12, pillow 13.0.0) ships with the package and `python()` prefers it; unknown engine flags are refused at start, so the config is generated only from `basalt.exe --list-flags` and `--fit-max-tokens` / `--video-max-tokens` move to the serve command line; the release bins carry no FFmpeg libraries, so `av*/sw*.dll` are borrowed into the bin the manager actually selected; and a missing or wrong family now fails with the card, its capability, the family to install and the release URL instead of dying silently.
+Four 0.11 compatibility traps are handled in code: the serve checks dependency versions against the engine's `uv.lock` (pillow 13.0.0 vs 12.3.0 in the 0.7.3 venv), so a pinned `engines/_basalt_runtime/python` ships with the package — a **portable, self-contained Python 3.12.16 build, not a venv**, so it is not tied to any machine's user profile, with every dependency pinned to `uv.lock` — and `python()` prefers it; unknown engine flags are refused at start, so the config is generated only from `basalt.exe --list-flags` and `--fit-max-tokens` / `--video-max-tokens` move to the serve command line; the release bins carry no FFmpeg libraries, so `av*/sw*.dll` are borrowed into the bin the manager actually selected; and a missing or wrong family now fails with the card, its capability, the family to install and the release URL instead of dying silently.
 
 Measured here (RTX 5090 Laptop 24 GB, Ultra 9 275HX, Qwen4-35B-A3B-NVFP4): weights 22.4 GiB in 65.9 s with 3.3 GiB spilled to RAM, `config_check ok: true`, 8088 + 8087 workbench up, 129.6 t/s on a 64-token answer, and `video on, FFmpeg 9` from the borrowed DLL. Ada and Ampere are only verified to resolve and pass their own `config_check` on this box (their arch cannot run here by design) — run `python tools/basalt_family_selftest.py --run` on a 4090 / 3060 machine for real acceptance.
 
@@ -946,7 +946,7 @@ python tools/upstream_sync.py verify                                            
    - `https://github.com/jesdga95/basalt/releases` (upstream, Blackwell)
    - `https://github.com/KurrynDev13/Basalt-Ada/releases` (Ada)
    - `https://github.com/dunkman/Basalt-Ampere/releases` (Ampere)
-   plus the pinned interpreter `engines/_basalt_runtime/python` (3.12, pillow 13.0.0 — the 0.11 serve checks dependency versions against its `uv.lock`).
+   plus the pinned interpreter `engines/_basalt_runtime/python` (Python 3.12.16 *portable* build — a self-contained interpreter, **not** a venv, so it carries no dependency on any machine's user profile; all deps pinned to the engine's `uv.lock` — pillow 13.0.0, numpy 2.5.3, jinja2 3.1.6, markupsafe 3.0.3, regex 2026.9.10, pyyaml 6.0.3, tqdm 4.70.1, pypdf 7.0.1, psutil 7.2.2, safetensors 0.8.0). Drag the whole `engines/` folder to another PC and it still starts; no `uv sync`, no Python installed on that PC required.
 8. **Symptom → cause**: engine exits immediately with `no kernel image` / `invalid device function` = wrong family; `has pillow 12.3.0 (uv.lock: 13.0.0)` = the runtime interpreter is missing; `no FFmpeg libraries found` when sending a picture = the `av*/sw*.dll` borrow did not happen (the manager re-copies them at every start from any other basalt bin or the bundled llama.cpp).
 
 **中文 —— 使用说明**
@@ -965,7 +965,7 @@ python tools/upstream_sync.py verify                                            
    - `https://github.com/jesdga95/basalt/releases`（上游 Blackwell）
    - `https://github.com/KurrynDev13/Basalt-Ada/releases`（Ada）
    - `https://github.com/dunkman/Basalt-Ampere/releases`（Ampere）
-   外加固定解释器 `engines/_basalt_runtime/python`（3.12 + pillow 13.0.0，0.11 的 serve 会按 `uv.lock` 校验依赖版本）。
+   外加固定解释器 `engines/_basalt_runtime/python`（Python 3.12.16 **便携版**自包含解释器，不是 venv、不指向任何电脑的用户目录；依赖全部按引擎 `uv.lock` 钉死：pillow 13.0.0 / numpy 2.5.3 / jinja2 3.1.6 / markupsafe 3.0.3 / regex 2026.9.10 / pyyaml 6.0.3 / tqdm 4.70.1 / pypdf 7.0.1 / psutil 7.2.2 / safetensors 0.8.0）。整个 `engines/` 目录搬到别的电脑照样能起，不用 `uv sync`，那台电脑也不用装 Python。
 8. **现象 → 原因**：启动即退 + `no kernel image` / `invalid device function` = 家族装错；`has pillow 12.3.0 (uv.lock: 13.0.0)` = 缺固定运行时；发图片报 `no FFmpeg libraries found` = `av*/sw*.dll` 没借到（管理器每次启动会从别的 basalt bin 或整合包 llama.cpp 再补一遍）。
 
 ---

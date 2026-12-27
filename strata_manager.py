@@ -6983,9 +6983,12 @@ class BasaltManager:
                 cands.append(os.path.join(root, rel))
         # 0.11 的 serve 会拿引擎目录里的 uv.lock 卡版本（pillow 必须是 13.0.0），
         # 随包固定一份对齐过的运行时，换机解压即用，不用手工 uv sync。
+        # 该运行时是 python-build-standalone 便携解释器（不是 venv），
+        # 不指向任何机器上的用户目录，整包搬盘/换机都能直接用。
         base = cls.engines_dir()
-        for rel in (os.path.join("_basalt_runtime", "python", "Scripts", "python.exe"),
-                    os.path.join("_basalt_runtime", "python", "bin", "python")):
+        for rel in (os.path.join("_basalt_runtime", "python", "python.exe"),
+                    os.path.join("_basalt_runtime", "python", "bin", "python"),
+                    os.path.join("_basalt_runtime", "python", "Scripts", "python.exe")):
             cands.append(os.path.join(base, rel))
         if os.path.isdir(base):
             for name in sorted(os.listdir(base), reverse=True):
