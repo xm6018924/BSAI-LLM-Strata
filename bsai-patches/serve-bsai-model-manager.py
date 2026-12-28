@@ -27,6 +27,8 @@ BASALT_PORT = 8087   # Basalt（50/40/30 系自适应引擎家族），读自有
 GLIMMER_PORT = 8089  # Meta Muse-Glimmer 1.5 30B（strata-glimmer 引擎，GGUF + mmproj + DFlash-2）；8085 已归 Nemotron
 HY4_PORT = 8090      # 腾讯 Hy4.1-Flash 220B-A12B（strata-hy4 引擎，.strata + Engram + Vision + DFly2.1）
 NEMOCHONK_PORT = 8091  # Mistral 5 Nano NemoChonk-95B-A7B（strata-nemochonk 引擎，.strata + DMTP5 + Vision）
+SEPPIA_UI_PORT = 8093  # BSAI 工作台（seppia_ui_proxy.py，复用 Strata\serve\web 皮肤，/v1 反代到引擎）
+SEPPIA_PORT = 8094     # Seppia 引擎本体（C++/CUDA 单二进制，直读 Qwen4 GGUF）
 INSTALL_DIR = Path(__file__).parent
 PYTHON_EXE = sys.executable
 # 上游组件的角色映射（tools/upstream_sync.py 写）：哪个 control 目录服务哪一档。
@@ -237,6 +239,8 @@ def _env_bootstrap_for(model_name) -> None:
         shape = "nemochonk"               # Mistral 5 Nano：strata-nemochonk 形状引擎
     elif low.startswith("deepseek"):
         shape = "dsv41"                   # 引擎在 Strata\engine-dsv41 下，按 dsv41 包补
+    elif low.startswith(("seppia", "sfumato")):
+        shape = None                      # Seppia 自带 C++ 单二进制，不吃 Strata 引擎
     elif low.startswith(("iq", "q2", "q3", "q4_0", "q5", "q6", "q8", "auto", "q2_0", "q3_")):
         shape = "main"                    # 主档量化标签：IQ2_XS / IQ3_S / Q2_0 …
     else:
@@ -278,6 +282,8 @@ MODELS = {
                      "desc": "Meta Muse-Glimmer 1.5 30B NSFW 最开放版（CHiPS-Abliterated · strata-glimmer 8089）"},
     "hy4": {"json": None, "desc": "腾讯 Hy4.1-Flash 220B-A12B（strata-hy4 8090）"},
     "nemochonk": {"json": None, "desc": "Mistral 5 Nano NemoChonk 95B-A7B（strata-nemochonk 8091）"},
+    "seppia": {"json": None,
+               "desc": "Qwen4-35B-A3B GGUF（Seppia 引擎 · 8093 工作台 / 8094 引擎）"},
     "ninfer": {"json": None,
                "desc": "⚡ NInfer 2.0 · KVMem（ninfer-actkv-2.0 · 多架构单包 · 只认 v3 产物）"},
 }
@@ -464,7 +470,7 @@ SHAPE_TIERS = {
 # 这一份管理器该有的能力（旧版只有四个 Strata 量化档）。补丁没回写、上游重装退回旧文件时，
 # 靠这个清单在启动横幅和 Unknown model 报错里直接说出来，而不是留一句看不懂的异常。
 MANAGER_CAPABILITIES = ("basalt", "qwen4s", "qwen4", "deepseek", "glimmer", "glimmer-nsfw",
-                        "hy4", "nemochonk", "switch-lock", "orphan-reap")
+                        "hy4", "nemochonk", "seppia", "switch-lock", "orphan-reap")
 
 
 def _manager_fingerprint() -> str:
@@ -507,6 +513,8 @@ def _missing_capabilities() -> list:
         missing.append("hy4")
     if "nemochonk" not in text:
         missing.append("nemochonk")
+    if "seppia" not in text:
+        missing.append("seppia")
     if "dspark" not in text:
         missing.append("deepseek")
     return missing
@@ -1301,6 +1309,39 @@ def ninfer_model():
     }
 
 
+def seppia_model():
+    """Seppia 档位：exe / GGUF 主分片 / 草稿模型 / 端口全部问 SeppiaManager。
+
+    ready=False 时 reason 直接给人看（缺引擎 / 缺主分片）；live=True 说明 8094 已经在听。
+    参数表只在插件侧维护一份，管理器不复制。
+    """
+    sm = _import_strata_manager()
+    prof = sm.SeppiaManager.profile()
+    ready = bool(prof.get("ready"))
+    live = bool(prof.get("live"))
+    if live:
+        desc = f"运行中 @{SEPPIA_PORT} · {prof.get('quant') or 'GGUF'}"
+    elif ready:
+        desc = (f"{prof.get('quant') or 'GGUF'} · {prof.get('size_gb') or '?'} GB · "
+                f"kv={prof.get('kv')} · drafter={prof.get('drafter')}")
+    else:
+        desc = f"Seppia · 不可用：{prof.get('reason') or '未知原因'}"
+    argv = list(prof.get("argv") or [])
+    return {
+        "label": "🐚 Seppia · Qwen4-35B-A3B",
+        "desc": desc,
+        "hint": ("引擎 {0} · 端口 {1}（工作台 {2}）· 上下文 {3} · KV {4}\n{5}".format(
+            prof.get("engine_version") or "?", SEPPIA_PORT, SEPPIA_UI_PORT,
+            prof.get("ctx"), prof.get("kv"), " ".join(argv))),
+        "ready": ready, "live": live,
+        "model_dir": prof.get("model_dir"), "model_file": prof.get("model_file"),
+        "size_gb": prof.get("size_gb"), "quant": prof.get("quant"),
+        "drafter": prof.get("drafter"), "engine_version": prof.get("engine_version"),
+        "port": SEPPIA_PORT, "ui_port": SEPPIA_UI_PORT,
+        "reason": prof.get("reason"), "argv": argv,
+    }
+
+
 def all_models():
     """MODELS + 动态发现的 DeepSeek 变体，结构保持一致，前端直接渲染。"""
     models = {k: dict(v) for k, v in MODELS.items()}
@@ -1359,6 +1400,14 @@ def all_models():
         print(f"[BSAI Manager] NInfer 档位扫描失败, 退回固定档: {e}")
         models["ninfer"].update({"label": NINFER_LABEL, "ready": False,
                                  "reason": f"{type(e).__name__}: {e}"})
+
+    # Seppia：C++/CUDA 单二进制直读 Qwen4 GGUF。同理，探测失败只降级这一档。
+    try:
+        models["seppia"].update(seppia_model())
+    except Exception as e:
+        print(f"[BSAI Manager] Seppia 档位扫描失败, 退回固定档: {e}")
+        models["seppia"].update({"label": "🐚 Seppia · Qwen4-35B-A3B", "ready": False,
+                                 "reason": f"{type(e).__name__}: {e}"})
     return models
 
 
@@ -1373,7 +1422,10 @@ def _resolve_model_name(model):
     key = model.replace(" ", "").lower()
     # 同一颗引擎的两个 Glimmer 档：允许前端/节点用 glimmer:nsfw / glimmer_nsfw 这类写法。
     alias = {"glimmer:nsfw": "glimmer-nsfw", "glimmer_nsfw": "glimmer-nsfw",
-             "glimmernsfw": "glimmer-nsfw", "nsfw": "glimmer-nsfw"}
+             "glimmernsfw": "glimmer-nsfw", "nsfw": "glimmer-nsfw",
+             # Seppia 的几种写法：sfumato（引擎仓库名）/ seppia:qwen4 / seppia_gguf
+             "sfumato": "seppia", "sfumato-ai": "seppia", "seppia:qwen4": "seppia",
+             "seppia_gguf": "seppia", "seppiagguf": "seppia"}
     return norm.get(key, alias.get(key, model))
 
 
@@ -2095,6 +2147,7 @@ def _finish_switch(model_name, port):
         "glimmer-nsfw": ("strata-glimmer.exe", "strata-glimmer"),
         "hy4": ("strata-hy4.exe", "strata-hy4"),
         "nemochonk": ("strata-nemochonk.exe", "strata-nemochonk"),
+        "seppia": ("seppia.exe", "seppia"),
         "ninfer": ("ninfer-serve.exe",),
     }.get(str(model_name).split(":")[0], ())
     current_model = model_name
@@ -2117,7 +2170,9 @@ def _current_engine_port():
     return {"flint": FLINT_PORT, "deepseek": DEEPSEEK_PORT, "qwen4": QWEN4_PORT,
             "qwen4s": QWEN4S_PORT, "basalt": BASALT_PORT,
             "glimmer": GLIMMER_PORT, "glimmer-nsfw": GLIMMER_PORT,
-            "hy4": HY4_PORT, "nemochonk": NEMOCHONK_PORT}.get(tier, STRATA_PORT)
+            "hy4": HY4_PORT, "nemochonk": NEMOCHONK_PORT,
+            # Seppia：对外是 8093 的 BSAI 工作台（/v1 反代到 8094），与 Basalt 的 8087 同构
+            "seppia": SEPPIA_UI_PORT}.get(tier, STRATA_PORT)
 
 
 def _pids_listening_on(port):
@@ -2218,6 +2273,109 @@ def _free_ram_mib():
         return -1
 
 
+def stop_idle_comfyui():
+    """DeepSeek-1214 要独占 RAM 与 VRAM（专家池与显存驻留直接决定 tok/s）。
+
+    ComfyUI 常态占 15–30 GB RAM + 十几 GB 显存，留给 DeepSeek 的池子会被压到 20 GB 上下、
+    VRAM 只剩 3 GB，tok/s 直接掉一半。这里在切到 DeepSeek 前停掉**空闲**的 ComfyUI：
+    先查它的 /queue，有任务在跑就不动（只打印提示），空闲才 taskkill。
+    返回被停掉的端口列表。
+    """
+    import re as _re
+    import urllib.request as _url
+
+    try:
+        ps = ("Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
+              "Where-Object { $_.CommandLine -like '*ComfyUI\\main.py*' } | "
+              "ForEach-Object { \"{0}|{1}\" -f $_.ProcessId, $_.CommandLine }")
+        out = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                             capture_output=True, text=True, timeout=40).stdout
+    except Exception:
+        return []
+    stopped = []
+    for line in out.splitlines():
+        if "|" not in line:
+            continue
+        pid_s, cmd = line.split("|", 1)
+        pid_s = pid_s.strip()
+        if not pid_s.isdigit():
+            continue
+        m = _re.search(r"--port\s+(\d+)", cmd)
+        port = int(m.group(1)) if m else 8188
+        busy = True
+        try:
+            with _url.urlopen(f"http://127.0.0.1:{port}/queue", timeout=4) as resp:
+                q = json.loads(resp.read().decode("utf-8", "replace"))
+            busy = bool(q.get("queue_running") or q.get("queue_pending"))
+        except Exception:
+            busy = True  # 查不到状态就当在忙，绝不误杀
+        if busy:
+            print(f"[BSAI Manager] ComfyUI@{port} 有任务在跑，不停它（DeepSeek 会慢，建议空闲时再切）")
+            continue
+        subprocess.run(["taskkill", "/f", "/t", "/pid", pid_s], capture_output=True)
+        stopped.append(port)
+    return stopped
+
+
+def trim_idle_ram(min_mib=2048):
+    """把空闲大内存进程的工作集压回 standby，给专家池腾物理内存（进程不停、仍可继续用）。
+
+    DeepSeek-1214 的 157 GB 专家只有一小部分能驻留 RAM，其余每 token 从盘上现读；
+    本机 63.5 GB 内存里 ComfyUI 常白占 30 GB+，直接决定 tok/s。
+    EmptyWorkingSet 只把页挪到 standby/页文件，ComfyUI 下次用模型时再从 standby 拉回，
+    不做任何功能性改动，也不会触发 kano 的自动重启（与直接 kill 不同）。
+
+    返回 (释放前可用 MiB, 释放后可用 MiB, 处理进程数)。
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    class _PMC(ctypes.Structure):
+        _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
+
+    psapi = ctypes.WinDLL("psapi")
+    kernel32 = ctypes.WinDLL("kernel32")
+    before = _free_ram_mib()
+    touched = 0
+    try:
+        out = subprocess.run(["tasklist", "/fo", "csv", "/nh"], capture_output=True,
+                             text=True, timeout=15).stdout
+    except Exception:
+        return before, before, 0
+    skip = {os.getpid()}
+    for line in out.splitlines():
+        parts = [p.strip('"') for p in line.split('","')]
+        if len(parts) < 5:
+            continue
+        name, pid_s, mem_s = parts[0], parts[1], parts[4].replace(",", "").replace(" K", "")
+        if not (name.lower().startswith(("python", "comfy", "node"))):
+            continue
+        try:
+            pid, worked = int(pid_s), int(mem_s)
+        except ValueError:
+            continue
+        if pid in skip or worked < min_mib * 1024:
+            continue
+        h = kernel32.OpenProcess(0x1F0FFF, False, pid)
+        if not h:
+            continue
+        try:
+            pmc = _PMC()
+            pmc.cb = ctypes.sizeof(_PMC)
+            if psapi.GetProcessMemoryInfo(h, ctypes.byref(pmc), pmc.cb):
+                if psapi.EmptyWorkingSet(h):
+                    touched += 1
+        finally:
+            kernel32.CloseHandle(h)
+    if touched:
+        time.sleep(2)
+    return before, _free_ram_mib(), touched
+
+
 def _wait_free_ram(target_mib=6144, timeout=30):
     """轮询等待可用物理内存回升到 target_mib 以上；超时返回 False。"""
     deadline = time.time() + timeout
@@ -2268,6 +2426,7 @@ _ENGINE_PORTS = {
     "glimmer-nsfw": (GLIMMER_PORT,),   # 与标准档同一颗引擎：30B 独占显存，两档互斥复用 8089
     "hy4": (HY4_PORT,),
     "nemochonk": (NEMOCHONK_PORT,),
+    "seppia": (SEPPIA_UI_PORT, SEPPIA_PORT),   # 8093 工作台代理 + 8094 引擎
 }
 # 目标引擎自己的镜像名：兜底清理时不能把马上要启动/正在启动的自家引擎一起清掉。
 _TARGET_ENGINE_EXES = {
@@ -2281,6 +2440,7 @@ _TARGET_ENGINE_EXES = {
     "glimmer-nsfw": ("strata-glimmer.exe", "strata-glimmer"),
     "hy4": ("strata-hy4.exe", "strata-hy4"),
     "nemochonk": ("strata-nemochonk.exe", "strata-nemochonk"),
+    "seppia": ("seppia.exe", "seppia"),
     "ninfer": ("ninfer-serve.exe",),
 }
 
@@ -2307,6 +2467,18 @@ def _unload_other_models(target):
                 print("[BSAI Manager] 切换前卸载旧模型: ninfer-serve")
         except Exception as e:
             print(f"[BSAI Manager] NInfer 卸载跳过: {e}")
+    # Seppia 的进程句柄同样在插件侧（SeppiaManager._proc / _proxy_proc），占着 8093+8094
+    # 和一份 PLE 的主机内存；切去别的档要显式停，端口清理只能看到监听、杀不掉它的代理壳。
+    if tier_target != "seppia":
+        try:
+            _SP = _import_strata_manager().SeppiaManager
+            if (getattr(_SP, "_proc", None) is not None
+                    or getattr(_SP, "_proxy_proc", None) is not None
+                    or _SP.health(timeout=0.3).get("ok")):
+                _SP.stop()
+                print("[BSAI Manager] 切换前卸载旧模型: seppia")
+        except Exception as e:
+            print(f"[BSAI Manager] Seppia 卸载跳过: {e}")
     # 同一颗引擎服务多个变体档的，按族归并：glimmer / glimmer-nsfw 共用 glimmer_process，
     # 目标落在同一族里就不能"顺手"把它杀掉（那是自己）。
     _PROC_TIER = (("strata_process", ("strata",)), ("flint_process", ("flint",)),
@@ -2353,7 +2525,9 @@ def _unload_other_models(target):
                 return
         except Exception:
             pass
-    if tier_target == "basalt":
+    if tier_target in ("basalt", "seppia"):
+        # Seppia 的 PLE 表用 --embed-host 挂在主机内存上（Qwen4 两片装第二片 ~10.7 GB），
+        # 和 Basalt 一样要先等到可用内存，否则引擎会按“内存不够”直接拒载。
         _wait_free_ram(6144, timeout=60)
     else:
         _wait_free_vram(7000, timeout=90)
@@ -2794,6 +2968,16 @@ def start_strata(model_name):
             # 启动前先释放端口: 杀掉上一实例/孤儿进程(可能不是本管理器启动的), 否则 server.py 报 port already in use
             free_port(DEEPSEEK_PORT)
 
+            # DeepSeek-1214 的 tok/s 由「能驻留多少专家」决定：先把空闲的 ComfyUI 停掉
+            # （它占十几 GB 显存 + 十几 GB 内存），再把剩余空闲进程的工作集压回 standby，
+            # 专家池才能按真实空闲内存撑满。ComfyUI 空闲才停，有任务在跑就不动。
+            _stopped = stop_idle_comfyui()
+            if _stopped:
+                print(f"[BSAI Manager] 已停空闲 ComfyUI（端口 {_stopped}），释放 RAM+VRAM 给 DeepSeek")
+            _b, _a, _n = trim_idle_ram()
+            if _n:
+                print(f"[BSAI Manager] 已压缩 {_n} 个空闲进程工作集：可用 RAM {_b} MiB -> {_a} MiB")
+
             server_py = _control_dir_for("deepseek") / "serve" / "server.py"
             _vp = _find_venv_python()
             deepseek_process = subprocess.Popen(
@@ -2860,6 +3044,26 @@ def start_strata(model_name):
         if not wait_for_engine(port, timeout=1800):
             raise RuntimeError(f"{model_name} 引擎在 {port} 上 30 分钟没应答，切换中止")
         _finish_switch(model_name, port)
+        return
+
+    # --- Seppia：8093 BSAI 工作台 + 8094 引擎（C++/CUDA 单二进制，直读 Qwen4 GGUF）---
+    # 与 Basalt 同构：代理在前、引擎在后。参数只在插件侧 SeppiaManager 里维护一份，
+    # 这里只负责「先确认权重在、再让它起来、再等端口应答」。
+    if model_name == "seppia":
+        info = seppia_model()
+        if not info.get("ready"):
+            raise FileNotFoundError(
+                f"Seppia 不可用：{info.get('reason') or '未知原因'}。\n"
+                f"需要两件东西：engines/seppia-<ver>/seppia.exe（发布包解压到插件 engines/ 下）"
+                f"与 models/LLM/Qwen4-35B-A3B-Seppia/ 里的 GGUF 主分片（-00001-of-00002）。")
+        print(f"[BSAI Manager] Seppia 档: {info.get('desc')}")
+        ok, msg = _import_strata_manager().SeppiaManager.ensure_running(wait_timeout=1800)
+        print(f"[BSAI Manager] seppia -> {ok} / {msg}")
+        if not ok:
+            raise RuntimeError(f"seppia 启动失败: {msg}")
+        if not wait_for_engine(SEPPIA_PORT, timeout=1800):
+            raise RuntimeError(f"seppia 引擎在 {SEPPIA_PORT} 上没应答，切换中止（查 _logs/seppia-*.log）")
+        _finish_switch(model_name, SEPPIA_UI_PORT)
         return
 
     # --- Glimmer 1.5 30B：8089 strata-glimmer（GGUF + mmproj 视觉 + DFlash-2 投机解码）---

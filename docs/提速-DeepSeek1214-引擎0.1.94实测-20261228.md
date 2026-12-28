@@ -69,7 +69,40 @@ exp4-stream（`DS4_STREAM=1`）、池 29.3 GB → 0.45；exp4-stream 关流式 �
 - 换机后不必再手工找包：`upstream_sync.py verify` 现在会直接报 dsv41 版本对齐，
   `bsai_env_bootstrap.py` 也能从 `shape_engines` 里自取最新 dsv41。
 
-## 五、下一步建议
+## 五、最快速度配置（管理器侧，2026-12-28 实测收敛）
+
+本机 tok/s 与引擎版本几乎无关，**只由「专家池多大 + 显存驻留多少」决定**
+（池 40 GB→1.48、34.3 GB→1.0–2.0、28 GB→1.13、21.7 GB→0.54、16 GB→0.54）。
+所以「最快配置」不是改引擎参数，而是**切换前把 RAM 与 VRAM 腾干净**。
+
+`Strata\bsai_model_manager.py` 的 DeepSeek 分支在 `free_port()` 之后新增两步（每次切到 DeepSeek 都自动跑）：
+
+1. `stop_idle_comfyui()` —— 找 `python.exe … ComfyUI\main.py` 进程、解析其 `--port`，先 `GET /queue`：
+   - `queue_running` / `queue_pending` 非空 → **不停**，只打印「有任务在跑，不停它（DeepSeek 会慢，建议空闲时再切）」；
+   - 空闲（或端口连不上不确认）→ 只在确认空闲时 `taskkill /f /t /pid`，把 15–30 GB RAM + 十几 GB 显存还给 DeepSeek。
+2. `trim_idle_ram(min_mib=2048)` —— `psapi.EmptyWorkingSet` 把空闲大内存进程工作集压回 standby
+   （实测可用 RAM 29,942→41,882 MiB、43,768→47,416 MiB）。
+
+实测对比（同一份 0.1.59 配置、同 pack、22 threads）：
+
+| 条件 | 池 | 显存在 VRAM 的专家 | 预填 | 解码 |
+|---|---|---|---|---|
+| ComfyUI 常驻（未腾） | 21.7 GB | 187 / 15360 | 0.4 tok/s（34 tok / 91.8 s） | **0.54** |
+| 停 ComfyUI + trim | 34.3 GB | 1045 / 15360 | 0.5–0.6（38 tok / 65–73 s） | **0.59 / 0.80 / 1.00** |
+| 同上，命中前缀（70 tok 复用） | 34.3 GB | 1045 | 0.8–2.2（17–49 tok / 22–38 s） | **1.64–1.99** |
+| 探针（关 ComfyUI、钉池 40 GB） | 40.0 GB | 952 | 0.9–1.2 | **1.48（短样本 1.65）** |
+
+**看数方法**：客户端墙钟 `/v1/chat/completions` 的 tok/s 会被预填吃掉
+（38 tok 预填要 65–73 s，64 tok 总墙钟 130–174 s ⇒ 墙钟只有 0.37–0.49），
+**解码速度只认引擎日志的 `... N generated in X ms (Y tok/s); CPU lane Z%` 这一行**。
+
+**静态钉池已否决**：`DS4_STORE_GB=40/34` 在 ComfyUI 占 15–30 GB RAM 时会让空闲 RAM 只剩 1.7 GB、
+显存 0 MiB 空闲，表现为请求 230 s 超时；恢复引擎自适配（日志 `store sized 34.3 GB, not 40.9` 即为其 clamp）。
+
+**口径**：DeepSeek-1214 与 ComfyUI 在本机不能并行——并行时池被压到 21.7 GB、解码腰斩一半以上。
+要聊天先切 DeepSeek（管理器自动腾），要出片先切回 ComfyUI。
+
+## 六、下一步建议
 
 1. 本机要把 DeepSeek 用到能对话的速度，唯一有效手段是**加内存**（把 157 GB 专家的驻留比例抬上去），
    或换 4090/5090 桌面机；引擎版本不是瓶颈。
