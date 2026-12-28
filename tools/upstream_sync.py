@@ -372,8 +372,14 @@ def feed_versions(feed: dict) -> dict:
         "engine": next((p.get("version") for p in (feed.get("engine") or {}).get("packages") or []
                         if str(p.get("platform", "")) == PLATFORM and p.get("variant") == VARIANT), None),
         "shapes": shapes,
-        "dsv41": next((p.get("version") for p in (feed.get("dsv41") or {}).get("packages") or []
-                       if str(p.get("platform", "")) == PLATFORM and p.get("variant") == VARIANT), None),
+        # dsv41 有两个来源：顶层 dsv41（老格式，停在 0.1.59，随 v0.2.13 冻结）与
+        # shape_engines[shape=dsv41]（0.2.39 起 DeepSeek 并到共享引擎线，0.1.91→0.1.94）。
+        # 只看顶层会把 8083 永远钉在 0.1.59、也永远报"已是最新"，所以取两者最大值。
+        "dsv41": max([v for v in (
+            shapes.get("dsv41"),
+            next((p.get("version") for p in (feed.get("dsv41") or {}).get("packages") or []
+                  if str(p.get("platform", "")) == PLATFORM and p.get("variant") == VARIANT), None),
+        ) if v], key=ver_tuple, default=None),
     }
 
 
@@ -711,8 +717,10 @@ def cmd_apply(args) -> int:
             actions.append("主档引擎绑定: " + note)
 
     # 4) dsv41（默认不动：DeepSeek 档由旧 control 托管，引擎升不升都可能影响 8083）
+    #    0.2.39 起 DeepSeek 引擎走 shape_engines[shape=dsv41]（0.1.91→0.1.94），
+    #    顶层 dsv41 只剩 0.1.59 的老包，所以先认 shape，再退回老段。
     if args.dsv41 or "dsv41" in targets:
-        pkg = pick_package(feed, "dsv41")
+        pkg = pick_package(feed, "shape_engines", shape="dsv41") or pick_package(feed, "dsv41")
         if pkg:
             ver = pkg.get("version")
             dest = ROOT / "Strata" / "engine-dsv41" / f"{ver}-{PLATFORM}-{BACKEND}-{VARIANT}"
@@ -836,6 +844,17 @@ def cmd_verify(args) -> int:
             continue
         checks.append((f"{shape} 形状引擎对齐 feed", bool(want_s) and ver_tuple(got[-1]) >= ver_tuple(want_s),
                        f"本地 {got[-1]} / feed {want_s or '-'}"))
+
+    # 3.25) dsv41（DeepSeek 8083）：0.2.39 起包挪到 shape_engines[shape=dsv41]，
+    #       只盯顶层老段会把 0.1.59 当"最新"，所以单独按 f["dsv41"] 核一遍。
+    ds = sorted({e["version"] for e in eng if e["id"] == "strata-dsv41"}, key=ver_tuple)
+    want_ds = f["dsv41"] or ""
+    if not ds:
+        checks.append(("dsv41 引擎（可选）", True,
+                       f"本机未装 / feed {want_ds or '-'}；要用 8083 再 apply --dsv41"))
+    else:
+        checks.append(("dsv41 引擎对齐 feed", bool(want_ds) and ver_tuple(ds[-1]) >= ver_tuple(want_ds),
+                       f"本地 {ds[-1]} / feed {want_ds or '-'}"))
 
     # 3.5) 换卡/换机最硬的一条：本机算力必须在引擎 fatbin 的 archs 里，驱动不能低于 min_driver
     caps_raw = nvsmi("compute_cap")

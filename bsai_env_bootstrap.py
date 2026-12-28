@@ -329,11 +329,27 @@ def engine_root(shape: str) -> Path:
     return ROOT / "engines" / "shapes" / shape / "engine"
 
 
-SECTION_OF = {"main": "engine", "dsv41": "dsv41"}
+#: 0.2.39 起 DeepSeek 并到共享引擎线，包放在 shape_engines[shape=dsv41]（0.1.91→0.1.94）；
+#: 顶层 dsv41 只剩 0.1.59 的冻结老包。先认 shape，再退回老段（见 ensure_engine 的 fallback）。
+SECTION_OF = {"main": "engine", "dsv41": "shape_engines"}
 
 
 def section_for(shape: str) -> str:
     return SECTION_OF.get(shape, "shape_engines")
+
+
+def shape_filter(shape: str) -> str | None:
+    """main 走 engine 段不分形状；其余（含 dsv41）按 shape 字段筛。"""
+    return None if shape == "main" else shape
+
+
+def choose_engine_package(feed: dict, shape: str, env: dict) -> tuple[dict | None, str]:
+    """按形状挑引擎包；dsv41 优先 shape_engines，实在没有才退回顶层 dsv41 老段。"""
+    pkg, why = choose_package(feed, section_for(shape), shape_filter(shape), env)
+    if pkg or shape != "dsv41":
+        return pkg, why
+    legacy, why_legacy = choose_package(feed, "dsv41", None, env)
+    return legacy, why_legacy if legacy else why + f"；顶层 dsv41 段也挑不到（{why_legacy}）"
 
 
 def engine_dir_for(pkg: dict, shape: str) -> Path:
@@ -380,11 +396,10 @@ def ensure_engine(shape: str, feed: dict, env: dict, allow_download: bool,
         tag = f"{shape} 引擎 {newest['version']}（{newest['path'].name}）"
         if not upgrade:
             return {"shape": shape, "action": "ok", "detail": tag, "path": str(newest["path"])}
-        pkg, why = choose_package(feed, section_for(shape), None if shape in ("main", "dsv41") else shape, env)
+        pkg, why = choose_engine_package(feed, shape, env)
         if pkg and _ver(pkg.get("version")) <= _ver(newest.get("version")):
             return {"shape": shape, "action": "ok", "detail": tag + " 已是 feed 最新", "path": str(newest["path"])}
-    pkg, why = choose_package(feed, section_for(shape),
-                              None if shape in ("main", "dsv41") else shape, env)
+    pkg, why = choose_engine_package(feed, shape, env)
     if not pkg:
         return {"shape": shape, "action": "no-package", "detail": f"{shape}: {why}"}
     dest = engine_dir_for(pkg, shape)

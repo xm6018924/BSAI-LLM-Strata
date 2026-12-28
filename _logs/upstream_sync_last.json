@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "checked_at": "2026-12-26 11:28:16",
+  "checked_at": "2026-12-28 19:49:36",
   "feed": {
     "app": "0.2.44",
     "control": "0.1.96",
@@ -14,7 +14,7 @@
       "nemochonk": "0.1.96",
       "q4_lite": "0.1.94"
     },
-    "dsv41": "0.1.59"
+    "dsv41": "0.1.94"
   },
   "roles": {
     "main": {
@@ -34,8 +34,9 @@
     }
   },
   "actions": [
-    "hy4 引擎 0.1.95 → engines\\shapes\\hy4\\engine\\0.1.95-windows-x86_64-cuda-cuda13",
-    "nemochonk 引擎 0.1.96 → engines\\shapes\\nemochonk\\engine\\0.1.96-windows-x86_64-cuda-cuda13",
+    "主档引擎绑定: strata-iq2_xs.json → ..\\engines\\engine\\0.1.94-windows-x86_64-cuda-cuda13\\strata.exe",
+    "主档引擎绑定: strata-iq3_xxs.json → ..\\engines\\engine\\0.1.94-windows-x86_64-cuda-cuda13\\strata.exe",
+    "dsv41 0.1.94 → Strata\\engine-dsv41\\0.1.94-windows-x86_64-cuda-cuda13",
     "补丁 Strata-0.1.89: server.py 视觉上报: 已打过",
     "补丁 Strata-0.1.92: server.py 视觉上报: 已打过",
     "补丁 Strata-0.1.93: server.py 视觉上报: 已打过",
