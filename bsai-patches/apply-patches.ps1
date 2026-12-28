@@ -20,6 +20,7 @@ $root = Split-Path -Parent $here
 $map = @(
     @{ Patch = 'plugin-strata_manager.py';     Live = 'strata_manager.py' },
     @{ Patch = 'plugin-basalt_ui_proxy.py';    Live = 'basalt_ui_proxy.py' },
+    @{ Patch = 'plugin-seppia_ui_proxy.py';    Live = 'seppia_ui_proxy.py' },
     @{ Patch = 'serve-bsai-model-manager.py';  Live = 'Strata\bsai_model_manager.py' },
     @{ Patch = 'serve-webfiles.py';            Live = 'Strata-0.1.82\serve\webfiles.py' },
     @{ Patch = 'tools-qwen4_tokenizer.py';    Live = 'Strata-0.1.82\tools\qwen4_tokenizer.py' },
@@ -78,9 +79,10 @@ if (Test-Path -LiteralPath $mgr) {
     if ($mt -notmatch '"hy4"')      { $miss += 'hy4' }
     if ($mt -notmatch '"nemochonk"') { $miss += 'nemochonk' }
     if ($mt -notmatch '"ninfer"')    { $miss += 'ninfer' }
+    if ($mt -notmatch '"seppia"')    { $miss += 'seppia' }
     if ($mt -notmatch '_SWITCH_LOCK') { $miss += 'switch-lock' }
     if ($mt -notmatch '_finish_switch') { $miss += 'orphan-reap' }
-    if ($miss.Count -eq 0) { "管理器能力: basalt/qwen4s/glimmer/hy4/nemochonk/ninfer/switch-lock/orphan-reap 全在" }
+    if ($miss.Count -eq 0) { "管理器能力: basalt/qwen4s/glimmer/hy4/nemochonk/ninfer/seppia/switch-lock/orphan-reap 全在" }
     else { "管理器缺能力: $($miss -join ', ') —— 跑一次不带 -Check 的本脚本回写"; $drift++ }
 }
 

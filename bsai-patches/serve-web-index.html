@@ -215,6 +215,11 @@
         border-radius: 6px; padding: 6px 8px; color: #67e8f9; font-size: 11px;
         cursor: pointer; text-align: center; grid-column: 1 / -1;
       ">🐋 Mistral 5 Nano · 95B</button>
+      <button class="bsai-quick-model" data-model="seppia" style="
+        background: rgba(251,146,60,0.12); border: 1px solid rgba(251,146,60,0.35);
+        border-radius: 6px; padding: 6px 8px; color: #fdba74; font-size: 11px;
+        cursor: pointer; text-align: center; grid-column: 1 / -1;
+      ">🐚 Seppia · Qwen4 GGUF · 最快</button>
     </div>
   </div>
 </aside>
@@ -781,6 +786,10 @@
           <div style="padding:12px;background:rgba(34,211,238,0.10);border-radius:8px;cursor:pointer;" class="model-item" data-model="nemochonk">
             <div style="font-weight:bold;margin-bottom:4px;">🐋 Mistral 5 Nano · NemoChonk 95B-A7B</div>
             <div class="muted small">95.2B-A6.7B MoE · .strata Ultra / Compact + DMTP-5 草稿分片 + Vision 视觉 + tokenizer/ · strata-nemochonk 引擎 · 8091 · 默认 128K（最大 1M）</div>
+          </div>
+          <div style="padding:12px;background:rgba(251,146,60,0.10);border-radius:8px;cursor:pointer;" class="model-item" data-model="seppia">
+            <div style="font-weight:bold;margin-bottom:4px;">🐚 Seppia · Qwen4-35B-A3B GGUF（最快档）</div>
+            <div class="muted small">sfumato-ai/seppia · C++20 + CUDA 单二进制直读 GGUF（不走 Python 服务层）· UD-IQ4_XS 两片 + DFlash2 草稿投机解码 · -kv + PLE 挂主机内存 · 引擎 8094 / 工作台 8093 · 默认 128K</div>
           </div>
         </div>
         <div id="model-status" class="muted small" style="margin-top:12px;"></div>

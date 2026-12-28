@@ -6552,12 +6552,14 @@ _BASALT_NAME_CAPS = (
 BSAI_ENGINE_EXES = (
     "strata.exe", "strata-vision.exe", "strata-q4-lite.exe", "strata-dsv41.exe",
     "llama-server.exe", "ninfer-serve.exe", "basalt.exe", "basalt-vision.exe",
-    "strata-glimmer.exe", "strata-hy4.exe", "strata-nemochonk.exe",
+    "strata-glimmer.exe", "strata-hy4.exe", "strata-nemochonk.exe", "seppia.exe",
 )
 # BSAI 本地 LLM 占用端口：8080 Strata GGUF / 8082 Flint / 8083 DeepSeek /
 # 8084 Qwen4 GGUF / 8085 Nemotron / 8086 Qwen4 .strata / 8087 Basalt 代理 / 8088 Basalt 引擎 /
-# 8089 Muse-Glimmer / 8090 Hy4.1-Flash / 8091 NemoChonk。
-BSAI_LLM_PORTS = (8080, 8082, 8083, 8084, 8085, 8086, 8087, 8088, 8089, 8090, 8091)
+# 8089 Muse-Glimmer / 8090 Hy4.1-Flash / 8091 NemoChonk /
+# 8093 Seppia 工作台代理 / 8094 Seppia 引擎。
+BSAI_LLM_PORTS = (8080, 8082, 8083, 8084, 8085, 8086, 8087, 8088, 8089, 8090, 8091,
+                  8093, 8094)
 
 
 def _ourside_exe(exe):
@@ -7541,6 +7543,589 @@ class BasaltManager:
 
 
 # ---------------------------------------------------------------------------
+# Seppia（sfumato-ai/seppia · C++20 + CUDA 单二进制 · 直读 Qwen4 GGUF）
+#
+# 与其它档的结构差异：它没有 Python 服务层、没有 control bundle、没有
+# .strata / .basalt 包 —— `seppia.exe serve <第 1 片 gguf>` 一个进程就把
+# OpenAI 兼容 API（/v1）和内置页面全给了。Qwen4 的 GGUF 是两片装，两片必须
+# 放同一目录、启动只传第 1 片；PLE 表用 --embed-host 挂主机内存（不占显存）。
+#
+# 端口：8093 = BSAI 工作台（seppia_ui_proxy.py 复用 Strata\serve\web 皮肤，
+#             /v1、/health 反代到引擎）
+#       8094 = 引擎本体
+# 与 Basalt 一样「代理在前、引擎在后」：浏览器看到的始终是 BSAI 那套界面。
+#
+# 权重：models/LLM/Qwen4-35B-A3B-Seppia（UD-IQ4_XS 两片 + DFlash2/ 草稿模型），
+#      没有该目录时回落到 models/LLM/UD-Q4_K_S（本机已有的 Qwen4 两片装）。
+#      权重只放 models/LLM（本机已联接到 G 盘），不进 C 盘。
+# ---------------------------------------------------------------------------
+SEPPIA_HOST = "127.0.0.1"
+SEPPIA_UI_PORT = int(os.environ.get("BSAI_SEPPIA_UI_PORT", "8093"))
+SEPPIA_PORT = int(os.environ.get("BSAI_SEPPIA_PORT", "8094"))
+SEPPIA_ENGINE_ENV = "BSAI_SEPPIA_ENGINE"
+SEPPIA_ENGINE_URL = f"http://{SEPPIA_HOST}:{SEPPIA_PORT}/v1"
+SEPPIA_BASE_URL = f"http://{SEPPIA_HOST}:{SEPPIA_UI_PORT}/v1"
+SEPPIA_LLM_DIR = os.path.join(folder_paths.models_dir, "LLM")
+SEPPIA_MODEL_DIRNAME = "Qwen4-35B-A3B-Seppia"
+#: 权重目录候选：先 Seppia 专属目录（UD-IQ4_XS + DFlash2），再本机已有的 UD-Q4_K_S。
+SEPPIA_MODEL_DIRS = (SEPPIA_MODEL_DIRNAME, "UD-Q4_K_S")
+#: 默认上下文：24 GB 卡上实测 32768 能把专家全驻留 VRAM（~187 tok/s），
+#: 131072 只能驻留 73/256 槽、专家每步翻页（~35 tok/s）。长文档要 128K 时用
+#: BSAI_SEPPIA_CTX=131072 显式抬高，别改这里。
+SEPPIA_DEFAULT_CTX = int(os.environ.get("BSAI_SEPPIA_CTX", "32768") or 32768)
+SEPPIA_MAX_CTX = 1048576
+SEPPIA_KV_QUANT = (os.environ.get("BSAI_SEPPIA_KV", "seal2") or "seal2").strip()
+SEPPIA_DRAFTER = (os.environ.get("BSAI_SEPPIA_DRAFTER", "auto") or "auto").strip()
+SEPPIA_DEFAULT_ALIAS = "qwen4-35b-a3b"
+SEPPIA_ENGINE_EXES = ("seppia.exe", "seppia")
+
+
+def _seppia_cache_root():
+    r"""引擎派生缓存（KV 停放 / 量化权重 qcache）的落点：默认不放 C 盘。
+
+    和权重一样守「不进系统盘」这条线：BSAI_SEPPIA_CACHE 显式指定优先，
+    否则 G:\seppia-cache → D:\seppia-cache，最后才回落到插件的 _cache。
+    """
+    env = (os.environ.get("BSAI_SEPPIA_CACHE") or "").strip()
+    if env:
+        return env
+    for drv in ("G:\\", "D:\\"):
+        try:
+            if os.path.isdir(drv):
+                return os.path.join(drv, "seppia-cache")
+        except OSError:
+            pass
+    return os.path.join(_PLUGIN_DIR, "_cache", "seppia")
+
+
+SEPPIA_CACHE_ROOT = _seppia_cache_root()
+
+
+def _seppia_tcp_open(port, timeout=0.5):
+    """端口是否在听（不依赖 psutil，代理刚起时也能立刻判断）。"""
+    try:
+        with _socket.create_connection((SEPPIA_HOST, int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+class SeppiaManager:
+    """Seppia 引擎：找 exe / 找 GGUF / 拼 argv / 起引擎 + 工作台代理 / 健康探针。"""
+
+    _lock = threading.Lock()
+    _proc = None
+    _proxy_proc = None
+    _last_error = ""
+    _model_ids = []
+    _log_path = ""
+    _active_quant = ""
+
+    # ---------- 引擎发现 ----------
+    @classmethod
+    def engines_dir(cls):
+        return os.path.join(_PLUGIN_DIR, "engines")
+
+    @classmethod
+    def engine_versions(cls):
+        base = cls.engines_dir()
+        out = []
+        if os.path.isdir(base):
+            for name in os.listdir(base):
+                if name.lower().startswith("seppia") and os.path.isdir(os.path.join(base, name)):
+                    out.append(name)
+        out.sort(key=lambda n: [int(x) for x in re.findall(r"\d+", n)], reverse=True)
+        return out
+
+    @classmethod
+    def engine_exe(cls):
+        env = (os.environ.get(SEPPIA_ENGINE_ENV) or "").strip()
+        if env:
+            if os.path.isfile(env):
+                return env
+            if os.path.isdir(env):
+                for rel in ("seppia.exe", os.path.join("bin", "seppia.exe"), "seppia"):
+                    p = os.path.join(env, rel)
+                    if os.path.isfile(p):
+                        return p
+            return None
+        base = cls.engines_dir()
+        for ver in cls.engine_versions():
+            root = os.path.join(base, ver)
+            for rel in ("seppia.exe", os.path.join("bin", "seppia.exe"), "seppia"):
+                p = os.path.join(root, rel)
+                if os.path.isfile(p):
+                    return p
+        return None
+
+    @classmethod
+    def engine_version(cls):
+        exe = cls.engine_exe()
+        if not exe:
+            return None
+        for cand in (os.path.dirname(exe), os.path.dirname(os.path.dirname(exe))):
+            m = re.search(r"(\d+\.\d+\.\d+)", cand)
+            if m:
+                return m.group(1)
+        return None
+
+    # ---------- 权重发现 ----------
+    @classmethod
+    def model_dir(cls):
+        env = (os.environ.get("BSAI_SEPPIA_MODEL_DIR") or "").strip()
+        if env and os.path.isdir(env):
+            return env
+        for name in SEPPIA_MODEL_DIRS:
+            d = os.path.join(SEPPIA_LLM_DIR, name)
+            if cls.main_gguf(d):
+                return d
+        return os.path.join(SEPPIA_LLM_DIR, SEPPIA_MODEL_DIRNAME)
+
+    @classmethod
+    def main_gguf(cls, d=None):
+        """主分片：只认 -00001-of-；单文件包退而取第一个；侧车（mmproj/dflash/mtp-）一律排除。"""
+        d = d or cls.model_dir()
+        if not os.path.isdir(d):
+            return None
+        others = []
+        singles = []
+        for name in sorted(os.listdir(d)):
+            low = name.lower()
+            if not low.endswith(".gguf"):
+                continue
+            if "mmproj" in low or "dflash" in low or "draft" in low or low.startswith("mtp"):
+                continue
+            p = os.path.join(d, name)
+            m = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", low)
+            if m:
+                if m.group(1) == "00001":
+                    return p
+                others.append(p)
+                continue
+            singles.append(p)
+        return singles[0] if singles else (others[0] if others else None)
+
+    @classmethod
+    def drafter_dir(cls):
+        """DFlash2 草稿模型目录（config.json + model.safetensors 缺一不可）。"""
+        for d in (cls.model_dir(), os.path.join(SEPPIA_LLM_DIR, SEPPIA_MODEL_DIRNAME)):
+            cand = os.path.join(d, "DFlash2")
+            if os.path.isfile(os.path.join(cand, "config.json")):
+                return cand
+        return None
+
+    @classmethod
+    def quant_label(cls, path=None):
+        p = path or cls.main_gguf()
+        if not p:
+            return ""
+        base = os.path.basename(p).upper()
+        for key in ("UD-IQ4_XS", "UD-IQ3_XXS", "UD-IQ2_M", "UD-Q4_K_S", "UD-Q4_K_XL",
+                    "UD-Q5_K_XL", "UD-Q6_K_XL", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S",
+                    "Q4_K_S", "Q8_0", "BF16"):
+            if key in base:
+                return key
+        return re.sub(r"-\d{5}-OF-\d{5}", "", base).replace(".GGUF", "")[-12:]
+
+    # ---------- 启动参数 ----------
+    @classmethod
+    def build_argv(cls, ctx=None, port=None, vram_budget_mib=None):
+        exe = cls.engine_exe()
+        gguf = cls.main_gguf()
+        if not exe or not gguf:
+            return []
+        try:
+            ctx = int(ctx or SEPPIA_DEFAULT_CTX)
+        except (TypeError, ValueError):
+            ctx = SEPPIA_DEFAULT_CTX
+        ctx = max(2048, min(ctx, SEPPIA_MAX_CTX))
+        port = int(port or SEPPIA_PORT)
+        args = [exe, "serve", gguf,
+                "--host", SEPPIA_HOST,
+                "--port", str(port),
+                "--embed-host",
+                "--quant", f"kv={SEPPIA_KV_QUANT}",
+                "--ctx", str(ctx),
+                "--max-queue", "32"]
+        if SEPPIA_CACHE_ROOT:
+            # 量化权重缓存跟着 Cache Root 走（本机 G 盘），别默认落 C:\Users\...\.cache
+            args += ["--qcache-dir", os.path.join(SEPPIA_CACHE_ROOT, "qcache")]
+        # 显存预算必须显式给：引擎按「当前空闲」自己规划专家槽时，会把 22.6 GB 全部吃满，
+        # 到 admission 检查时自己差 18 MB 被拒（本机 2026-12-28 23:03 现场：
+        # owned=21.97 GB, free=1.458 GB, floor=1.476 GB）。留出 floor + ComfyUI 余量就不会。
+        budget_mib = vram_budget_mib
+        if budget_mib is None:
+            raw = (os.environ.get("BSAI_SEPPIA_VRAM_BUDGET") or "").strip().lower()
+            if raw in ("off", "none", "0"):
+                budget_mib = 0
+            elif raw.isdigit():
+                budget_mib = int(raw)
+            else:
+                free = cls._gpu_free_mib()
+                reserve = int(os.environ.get("BSAI_SEPPIA_VRAM_RESERVE_MIB", "2048") or 2048)
+                budget_mib = (free - reserve) if free else None
+        try:
+            budget_mib = int(budget_mib or 0)
+        except (TypeError, ValueError):
+            budget_mib = 0
+        if budget_mib >= 8 * 1024:
+            args += ["--vram-budget", f"{budget_mib // 1024}gb"]
+        want = (SEPPIA_DRAFTER or "auto").lower()
+        dft = cls.drafter_dir()
+        if want == "none":
+            args += ["--drafter", "none"]
+        elif want == "mtp":
+            args += ["--drafter", "mtp"]
+        elif dft:
+            args += ["--drafter", "dflash2", "--drafter-path", dft]
+        return args
+
+    @classmethod
+    def drafter_label(cls):
+        want = (SEPPIA_DRAFTER or "auto").lower()
+        if want == "none":
+            return "none"
+        if want == "mtp":
+            return "mtp"
+        return "dflash2" if cls.drafter_dir() else "none"
+
+    # ---------- 探针 ----------
+    @classmethod
+    def health(cls, timeout=2.0):
+        """引擎端口优先；引擎没起时再看工作台代理（代理会把 /health 反代回去）。"""
+        for base in (f"http://{SEPPIA_HOST}:{SEPPIA_PORT}", f"http://{SEPPIA_HOST}:{SEPPIA_UI_PORT}"):
+            for path in ("/health", "/healthz"):
+                try:
+                    status, body = _blocking_get_json(base + path, timeout=timeout)
+                    if 200 <= int(status) < 300:
+                        return {"ok": True, "status": int(status), "body": body}
+                except Exception:
+                    continue
+        return {"ok": False}
+
+    @classmethod
+    def models(cls):
+        if cls._model_ids:
+            return list(cls._model_ids)
+        for base in (f"http://{SEPPIA_HOST}:{SEPPIA_PORT}", f"http://{SEPPIA_HOST}:{SEPPIA_UI_PORT}"):
+            try:
+                status, body = _blocking_get_json(base + "/v1/models", timeout=2.5)
+                if int(status) != 200:
+                    continue
+                data = json.loads(body)
+                ids = [d.get("id") for d in (data.get("data") or []) if d.get("id")]
+                if ids:
+                    cls._model_ids = ids
+                    return ids
+            except Exception:
+                continue
+        return []
+
+    @classmethod
+    def base_url(cls):
+        """节点/客户端统一指向 8093（BSAI 工作台代理），与其它档的“用户端口”一致。"""
+        return SEPPIA_BASE_URL
+
+    @classmethod
+    def engine_base_url(cls):
+        return SEPPIA_ENGINE_URL
+
+    @classmethod
+    def profile(cls):
+        """这一档「现在点下去会发生什么」：工作台卡片与节点报错共用。"""
+        exe = cls.engine_exe()
+        gguf = cls.main_gguf()
+        dft = cls.drafter_dir()
+        size_gb = None
+        if gguf:
+            try:
+                size_gb = round(os.path.getsize(gguf) / (1024 ** 3), 2)
+            except OSError:
+                size_gb = None
+        live = bool(cls.health(timeout=0.6).get("ok"))
+        info = {
+            "ready": bool(exe and gguf),
+            "engine": exe,
+            "engine_version": cls.engine_version(),
+            "model_path": gguf,
+            "model_dir": cls.model_dir(),
+            "model_file": os.path.basename(gguf) if gguf else None,
+            "quant": cls.quant_label(gguf),
+            "size_gb": size_gb,
+            "drafter": cls.drafter_label(),
+            "drafter_dir": dft,
+            "ctx": SEPPIA_DEFAULT_CTX,
+            "kv": SEPPIA_KV_QUANT,
+            "port": SEPPIA_PORT,
+            "ui_port": SEPPIA_UI_PORT,
+            "live": live,
+            "model_ids": cls.models() if live else [],
+            "argv": cls.build_argv(),
+            "log": cls._log_path,
+            "reason": None,
+        }
+        if not exe:
+            info["reason"] = (f"engines/seppia-<ver>/ 里没有 seppia.exe"
+                              f"（{cls.engines_dir()}）")
+        elif not gguf:
+            info["reason"] = (f"没找到 Qwen4 GGUF 主分片：{cls.model_dir()}"
+                              f"（两片 -00001/-00002 必须同目录）")
+        elif not live and cls._last_error:
+            info["reason"] = cls._last_error
+        return info
+
+    # ---------- 进程 ----------
+    @classmethod
+    def _tail_log(cls, lines=14):
+        p = cls._log_path
+        if not p or not os.path.isfile(p):
+            return ""
+        try:
+            with open(p, "r", encoding="utf-8", errors="replace") as fh:
+                return "".join(fh.readlines()[-lines:]).strip()
+        except OSError:
+            return ""
+
+    @classmethod
+    def _kill_ports(cls):
+        for port in (SEPPIA_UI_PORT, SEPPIA_PORT):
+            try:
+                _stop_port_orphan(port)
+            except Exception:
+                pass
+
+    @classmethod
+    def _ensure_proxy(cls):
+        """8093 的 BSAI 工作台代理：复用 Strata\\serve\\web 皮肤，/v1 反代引擎。"""
+        if cls._proxy_proc is not None and cls._proxy_proc.poll() is None:
+            return True
+        if _seppia_tcp_open(SEPPIA_UI_PORT):
+            # 管理器重启前起的代理还在听：直接用，别抢端口
+            try:
+                status, _b = _blocking_get_json(
+                    f"http://{SEPPIA_HOST}:{SEPPIA_UI_PORT}/health", timeout=1.5)
+                if 200 <= int(status) < 300:
+                    return True
+            except Exception:
+                pass
+            cls._kill_ports()
+        proxy = os.path.join(_PLUGIN_DIR, "seppia_ui_proxy.py")
+        if not os.path.isfile(proxy):
+            print("[BSAI-LLM-Strata] seppia_ui_proxy.py 缺失，工作台页面不可用（/v1 仍可用）")
+            return False
+        env = os.environ.copy()
+        env["BSAI_SEPPIA_ENGINE_PORT"] = str(SEPPIA_PORT)
+        env["BSAI_SEPPIA_UI_PORT"] = str(SEPPIA_UI_PORT)
+        try:
+            cls._proxy_proc = subprocess.Popen(
+                [sys.executable, proxy], cwd=_PLUGIN_DIR, env=env,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except Exception as e:
+            print(f"[BSAI-LLM-Strata] seppia 工作台代理启动失败: {e}")
+            return False
+        for _ in range(40):
+            if _seppia_tcp_open(SEPPIA_UI_PORT):
+                print(f"[BSAI-LLM-Strata] Seppia 工作台已挂上: http://{SEPPIA_HOST}:{SEPPIA_UI_PORT}")
+                return True
+            time.sleep(0.4)
+        return _seppia_tcp_open(SEPPIA_UI_PORT)
+
+    @classmethod
+    def _gpu_free_mib(cls):
+        """当前显卡空闲显存（MiB）。拿不到就返回 None，不猜。"""
+        try:
+            r = subprocess.run(["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+                               capture_output=True, timeout=10)
+            line = (r.stdout or b"").decode("utf-8", "replace").strip().splitlines()
+            return int(float(line[0])) if line else None
+        except Exception:
+            return None
+
+    @classmethod
+    def _wait_gpu_free(cls, want_mib=None, timeout=240.0):
+        """等显存真的回收再加载；等不到就明确说不够。
+
+        两个坑合并在这里：
+        1. WDDM 下进程被杀之后显存是异步释放的（可能几分钟）：上一档引擎刚退出就
+           起 seppia，它会按「只剩 1 GB 空闲」去规划专家槽，最后走到
+           `memory admission denied` 直接退出。
+        2. ComfyUI 正在渲染时也占着几 GB：这时硬起 seppia 会把对面顶掉。
+           两件事都只该给一句人话，而不是让引擎崩在日志里。
+        """
+        want = int(want_mib or os.environ.get("BSAI_SEPPIA_MIN_FREE_MIB", "20000") or 20000)
+        deadline = time.time() + timeout
+        last = None
+        while time.time() < deadline:
+            free = cls._gpu_free_mib()
+            if free is None:
+                return None
+            last = free
+            if free >= want:
+                return free
+            time.sleep(5)
+        return last
+
+    @classmethod
+    def ensure_running(cls, ctx=None, wait_timeout=1800):
+        exe = cls.engine_exe()
+        gguf = cls.main_gguf()
+        if not exe:
+            return False, f"seppia 引擎缺失：{cls.engines_dir()}\\seppia-<ver>\\seppia.exe"
+        if not gguf:
+            return False, f"没找到 Qwen4 GGUF 主分片：{cls.model_dir()}"
+
+        if cls.health(timeout=1.2).get("ok"):
+            ids = ",".join(cls.models()) or "no ids"
+            print(f"[BSAI-LLM-Strata] Seppia 已在 {SEPPIA_PORT} 上运行（{ids}），复用")
+            cls._ensure_proxy()
+            return True, f"seppia already running @{SEPPIA_PORT}"
+
+        cls._last_error = ""
+        cls._model_ids = []
+        cwd = os.path.dirname(exe)
+        with cls._lock:
+            cls._kill_ports()
+            log_dir = os.path.join(_PLUGIN_DIR, "_logs")
+            try:
+                os.makedirs(log_dir, exist_ok=True)
+            except OSError:
+                log_dir = _PLUGIN_DIR
+            cls._active_quant = cls.quant_label(gguf) or "qwen4"
+            cls._log_path = os.path.join(log_dir, f"seppia-{cls._active_quant.lower()}.log")
+
+        ok = False
+        detail = ""
+        for attempt in (1, 2):
+            free = cls._wait_gpu_free(timeout=240.0 if attempt == 1 else 120.0)
+            want = int(os.environ.get("BSAI_SEPPIA_MIN_FREE_MIB", "20000") or 20000)
+            if attempt == 1 and free is not None and free < want:
+                return False, (f"显存不够：当前只有 {free} MiB 空闲，Seppia 至少要 {want} MiB。"
+                               f"先停掉正在渲染的 ComfyUI 或其它引擎，再切这一档。")
+            args = cls.build_argv(ctx=ctx)
+            with cls._lock:
+                print(f"[BSAI-LLM-Strata] Seppia 启动（第 {attempt} 次）: {' '.join(args)}")
+                print(f"[BSAI-LLM-Strata] Seppia 日志: {cls._log_path}")
+                env = os.environ.copy()
+                env["BSAI_SEPPIA_ENGINE_PORT"] = str(SEPPIA_PORT)
+                if SEPPIA_CACHE_ROOT:
+                    kv_dir = os.path.join(SEPPIA_CACHE_ROOT, "kv")
+                    try:
+                        os.makedirs(kv_dir, exist_ok=True)
+                        os.makedirs(os.path.join(SEPPIA_CACHE_ROOT, "qcache"), exist_ok=True)
+                        env["SEPPIA_KV_DISK_DIR"] = kv_dir
+                    except OSError as e:
+                        print(f"[BSAI-LLM-Strata] Seppia 缓存目录不可写，回落默认：{e}")
+                try:
+                    logf = open(cls._log_path, "ab", buffering=0)
+                    logf.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n".encode("utf-8"))
+                    cls._proc = subprocess.Popen(
+                        args, cwd=cwd, stdout=logf, stderr=logf, stdin=subprocess.DEVNULL,
+                        env=env,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                except Exception as e:
+                    cls._last_error = f"seppia 进程拉不起来：{e}"
+                    return False, cls._last_error
+
+            deadline = time.time() + wait_timeout
+            while time.time() < deadline:
+                if cls._proc is not None and cls._proc.poll() is not None:
+                    cls._last_error = cls._tail_log(16)
+                    detail = f"seppia 启动后立即退出：{cls._last_error[:500]}"
+                    break
+                if cls.health(timeout=2.0).get("ok"):
+                    ok = True
+                    break
+                time.sleep(3)
+            if ok:
+                break
+            if not detail:
+                cls._last_error = cls._tail_log(16)
+                detail = f"seppia {wait_timeout}s 内未就绪：{cls._last_error[:500]}"
+            # 显存没回收干净会以「memory admission denied / insufficient VRAM」收场：
+            # 停掉残骸、等回收、再来一次，这正是这台机器上最常见的失败形态。
+            retryable = ("memory admission denied" in cls._last_error
+                         or "insufficient VRAM" in cls._last_error)
+            if attempt == 1 and retryable:
+                print("[BSAI-LLM-Strata] 显存准入被拒，等回收后重试一次…")
+                try:
+                    cls._proc.terminate()
+                except Exception:
+                    pass
+                cls._kill_ports()
+                time.sleep(5)
+                detail = ""
+                continue
+            break
+
+        if not ok:
+            return False, detail or cls._last_error or "seppia 未就绪"
+        cls.models()
+        cls._ensure_proxy()
+        return True, (f"seppia 就绪 @{SEPPIA_PORT}"
+                      f"（quant={cls._active_quant}, kv={SEPPIA_KV_QUANT},"
+                      f" drafter={cls.drafter_label()}）")
+
+    @classmethod
+    def stop(cls):
+        proc, cls._proc = cls._proc, None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(20)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+            if proc.poll() is None:
+                try:
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                                   capture_output=True, timeout=15)
+                except Exception:
+                    pass
+        proxy, cls._proxy_proc = cls._proxy_proc, None
+        if proxy is not None and proxy.poll() is None:
+            try:
+                proxy.terminate()
+                proxy.wait(8)
+            except Exception:
+                pass
+        cls._kill_ports()
+        cls._model_ids = []
+        return {"ok": True}
+
+    # ---------- HTTP call ----------
+    @staticmethod
+    def chat(messages, model=None, max_tokens=4096, temperature=0.7, timeout=1800,
+             enable_thinking=False):
+        if not model:
+            mids = SeppiaManager.models()
+            model = mids[0] if mids else SEPPIA_DEFAULT_ALIAS
+        payload = {
+            "model": model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "stream": False,
+        }
+        if not enable_thinking:
+            # Qwen4 默认思考模式：工作流里要的是直接答案，关掉能省掉几千个思考 token
+            payload["reasoning_effort"] = "off"
+        body = json.dumps(payload).encode("utf-8")
+        status, raw = _blocking_post_json(SEPPIA_ENGINE_URL + "/chat/completions", body,
+                                          timeout=timeout)
+        if status >= 400 and not enable_thinking and "reasoning_effort" in raw:
+            payload.pop("reasoning_effort", None)
+            status, raw = _blocking_post_json(SEPPIA_ENGINE_URL + "/chat/completions",
+                                              json.dumps(payload).encode("utf-8"),
+                                              timeout=timeout)
+        if status >= 400:
+            raise RuntimeError(f"Seppia HTTP {status}: {raw[:300]}")
+        return json.loads(raw)
+
+
+# ---------------------------------------------------------------------------
 # 公共卸载：停掉所有在运行的本地 HTTP LLM 引擎 + 清 ComfyUI 缓存
 # 供各提示词增强节点 / 电影工厂在推理输出后、进入渲染前统一调用。
 # ---------------------------------------------------------------------------
@@ -7587,6 +8172,7 @@ def stop_all_running_engines(except_label=None, release_cache=True, verbose=True
     # (标签, Manager 类, 兜底端口常量)
     targets = [
         ("BSAI Basalt", getattr(sys.modules[__name__], "BasaltManager", None), BASALT_PORT),
+        ("BSAI Seppia", getattr(sys.modules[__name__], "SeppiaManager", None), SEPPIA_PORT),
         ("BSAI Strata Qwen4", getattr(sys.modules[__name__], "StrataQ4Manager", None), QWEN4S_PORT),
         ("BSAI Strata", StrataManager, DEFAULT_STRATA_PORT),
         ("BSAI NInfer", NInferManager, NINFER_PORT),

@@ -9,6 +9,7 @@ Strata 升级或重装会把现网文件覆盖回官方版，覆盖后跑一次 
 | --- | --- |
 | `plugin-strata_manager.py` | `strata_manager.py` |
 | `plugin-basalt_ui_proxy.py` | `basalt_ui_proxy.py` |
+| `plugin-seppia_ui_proxy.py` | `seppia_ui_proxy.py`（Seppia 的 BSAI 工作台代理，8093 → 引擎 8094） |
 | `serve-bsai-model-manager.py` | `Strata\bsai_model_manager.py` |
 | `serve-server.py` | `Strata\serve\server.py` |
 | `serve-server-0175.py` | `Strata-0.1.78\serve\server.py`（Qwen4 `.strata` 独立运行时，8086） |
@@ -18,6 +19,57 @@ Strata 升级或重装会把现网文件覆盖回官方版，覆盖后跑一次 
 | `serve-web-index.html` | `Strata\serve\web\index.html` |
 | `serve-web-bsai-logo.png` | `Strata\serve\web\bsai-logo.png` |
 | `Strata-setup.py` / `Strata-requirements.txt` / `Strata-tools-ddg_websearch_mcp.py` | `Strata\` 下同名文件 |
+
+## 2026-12-28 Seppia 0.8.6 新引擎接入（引擎 8094 / 工作台 8093）
+
+sfumato-ai `seppia`（C++20/CUDA 单二进制，**不是 llama.cpp 系**）作为独立引擎档位接入，档位键 `seppia`，别名 `sfumato` / `sfumato-ai` / `seppia:qwen4` / `seppia_gguf`。它直读 Qwen4 GGUF 两片装，MoE 专家从 pinned host RAM 翻页，KV 量化 seal2，DFlash2 投机草稿，自带 OpenAI `/v1` 与聊天页。
+
+端口：**引擎 8094**（`/v1`、`/health`、自带页）、**工作台 8093**（`seppia_ui_proxy.py`：复用 Strata 皮肤 + 反代 8094 + 合成 `/metrics` JSON）。默认 `ctx=32768`（24 GB 卡实测口径见下）、`kv=seal2`、`drafter=dflash2`，可用 `BSAI_SEPPIA_CTX` / `BSAI_SEPPIA_KV` / `BSAI_SEPPIA_DRAFTER` / `BSAI_SEPPIA_MODEL_DIR` / `BSAI_SEPPIA_ENGINE` / `BSAI_SEPPIA_CACHE` / `BSAI_SEPPIA_MIN_FREE_MIB` 覆盖。派生缓存（KV 停放 / qcache）默认落 `G:\seppia-cache`，不进 C 盘。
+
+### 改动落点
+
+| 文件 | 改动 |
+| --- | --- |
+| `plugin-strata_manager.py` → `strata_manager.py` | 引擎白名单补 `seppia.exe`；端口表补 8093/8094；新增 `SeppiaManager`（engine_versions / engine_exe / model_dir / main_gguf / drafter_dir / quant_label / build_argv / health / models / chat / profile / ensure_running / stop / _ensure_proxy / _kill_ports）；`stop_all_running_engines` 加 `("BSAI Seppia", SeppiaManager, 8094)` |
+| `serve-bsai-model-manager.py` → `Strata\bsai_model_manager.py` | `MODELS["seppia"]`、`seppia_model()`、能力自检、别名、`_ENGINE_PORTS` / `_TARGET_ENGINE_EXES` / `_current_engine_port`、切走时显式 `SeppiaManager.stop()`、`start_strata` 的 seppia 分支（ready → ensure_running → 等 8094 → `_finish_switch(..., 8093)`）、`_wait_free_ram(6144)` |
+| `plugin-seppia_ui_proxy.py`（新） → `seppia_ui_proxy.py` | 8093 站：皮肤静态页、`/v1/*` 与 `/health` 反代（SSE chunked 透传）、`/metrics` 合成 JSON（工作台 app.js 要 JSON；GPU 走 nvidia-smi 九字段、CPU 走 psutil、t/s 用真实 usage 与耗时现算） |
+| `serve-web-app.js` → `Strata\serve\web\app.js` | `MODEL_PORTS` / `MODEL_LAND` 补 `seppia: 8093`；`BS_MODELS` 补 `🐚 Seppia · Qwen4-35B-A3B GGUF`；“未下载权重”名单补 seppia |
+| `serve-web-index.html` → `Strata\serve\web\index.html` | 快捷按钮 `data-model="seppia"`（橙色）+ About 卡片 |
+| `apply-patches.ps1` | 补丁映射 + 能力自检 `"seppia"` |
+
+### 引擎与权重
+
+- 引擎：release `sfumato-ai/seppia` **v0.8.6**，资产 `seppia-windows-x86_64-cu134.zip`（848,696,483 B），解压到 `engines\seppia-0.8.6\`，产物 `bin\seppia.exe`（836 MB，随包 `cublasLt64_13.dll` / `cudart64_13.dll` / MSVC 运行库）。`seppia.exe --version` → `seppia v0.8.6`。
+- 权重：默认用本机已有 `ComfyUI\models\LLM\UD-Q4_K_S\Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf`（21.1 GB 两片装，第二片 PLE 走主机内存）；也可把单文件 IQ4_XS 或两片装放进 `models\LLM\Qwen4-35B-A3B-Seppia\`（扫描优先）。
+- 草稿：DFlash2 放 `models\LLM\Qwen4-35B-A3B-Seppia\DFlash2\`（`model.safetensors` + `config.json`，790 MB，来源魔搭 `RadixArk/Qwen4-35B-A3B-Dflash2`），argv 里显式 `--drafter dflash2 --drafter-path`。
+
+### CLI 口径（以 `serve --help-all` 为准）
+
+`MODEL` 是位置参数（`seppia serve <gguf>`，不是 `--model`）；`--embed-host` 裸写即 on；`--quant kv=seal2`、`--ctx`、`--max-queue` 独立；`--drafter` 可取 `auto/none/dspark/dflash2/mtp/suffix/hybrid`。最终 argv：
+
+```
+seppia.exe serve <...-00001-of-00002.gguf> --host 127.0.0.1 --port 8094
+  --embed-host --quant kv=seal2 --ctx 131072 --max-queue 32
+  --drafter dflash2 --drafter-path <models>\LLM\Qwen4-35B-A3B-Seppia\DFlash2
+```
+
+### 全家桶同步
+
+- `BSAI_ComfyUI_Nodes\BSAI_QwenNodes.py`：backend 下拉加 `BSAI Seppia HTTP (... @127.0.0.1:8093)`；`_BSAI_SeppiaHTTPBackend`；形状档循环注册 `("BSAI Seppia", SeppiaManager, ..., "Qwen4-35B-A3B-Seppia")`。
+- `BSAI-ComfyUI-Magi-2\magi2_constants.py`：`LLM_PRESETS` 加 `"Seppia · Qwen4 (8093)": "http://127.0.0.1:8093/v1"`。
+- 整合包根 `BSAI_Seppia服务.bat`（ASCII/CRLF/无 BOM、相对路径）：起 8081 管理器并把 `seppia` 作为初始档。
+
+### 自检与口径
+
+`py_compile` / `node --check` / `apply-patches.ps1 -Check` 无漂移，管理器能力自检 `seppia` 在。静态+真机取证：
+
+- `seppia doctor`：`RTX 5090 Laptop GPU (sm_120a) | 22.6 GB free | untested | 896 GB/s`，`CUDA 13.4 / driver 13.5 / sm120a`。
+- **引擎 8094 真跑（Q4_K_S + kv=seal2 + DFlash2）**：`ctx=32768` → 专家 222/256 槽全驻留，`186–188 tok/s`（620 tok / 3.3 s），显存 21.8–22.6 GiB，`ready_s≈92`；`ctx=131072` → 73/256 槽、专家翻页，`34.9–35.0 tok/s`，显存 11.3 GiB。t/s 用 `usage.completion_tokens / 墙钟` 现算，非估值。
+- 管理器 `GET /api/models`：`seppia` = `ready:true`，`port:8094 / ui_port:8093`，`desc="UD-Q4_K_S · 21.1 GB · kv=seal2 · drafter=dflash2"`，argv 与上表一致；`/api/ready?model=seppia` 在引擎没起时如实回 `ready:false`。
+- 8093 代理：`GET /` 200（60 KB BSAI 皮肤）、`/metrics` 返回工作台要的字段、引擎没起时 `/health` 与 `/v1` 如实 502，不伪造数据。
+- **四个坑**：① WDDM 显存异步回收——上一档刚退出就起 seppia 会 `memory admission denied`，现在先等 ≥20 GB 空闲（240 s）并自动重试一次；② ComfyUI 在渲染时切档会互相顶掉，现在直接回「显存不够：当前只有 X MiB 空闲」，不动别人的显存；③ 引擎不给 `--vram-budget` 时会按「当前空闲」把卡吃满，然后在 admission 检查上自己差十几 MB 被拒（本机 23:03 现场：`owned=21.97 GB / free=1.458 GB / floor=1.476 GB`），所以启动前一律按 `空闲 − 2 GB` 下发 `--vram-budget <N>gb`；④ 只有 `_logs\seppia-<quant>.log` 里出现 `seppia serve: ready model=qwen4-35b-a3b ready_s=…` 才算起来。
+
+来源：B 站教程 BV11hStzbEKv（2026-12-27）+ 上游 release 与 `serve --help-all` 实测口径；`engines/`、权重、DFlash2 均在 `.gitignore`，换机需重新落地。
 
 ## 2026-12-24 Muse-Glimmer 1.5 30B 新档接入（端口 8089）
 

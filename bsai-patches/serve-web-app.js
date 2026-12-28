@@ -1665,8 +1665,8 @@ const MANAGER_URL = "http://127.0.0.1:8081";
 // 浏览器却可能先一步落到新端口 —— 于是界面一直显示上一档（例如明明已切到 1214 普通档，
 // 标题还写着 dspark），看着就像「切不过去」。现在改为轮询 + 严格按档位比对。
 const MODEL_STATE = {current: null, at: 0, busy: false};
-const MODEL_PORTS = {flint: 8082, deepseek: 8083, qwen4: 8084, qwen4s: 8086, basalt: 8088, glimmer: 8089, "glimmer-nsfw": 8089, hy4: 8090, nemochonk: 8091, ninfer: 8092};
-const MODEL_LAND = {basalt: 8087};   // basalt 引擎在 8088，8087 是就绪后才挂上的代理页
+const MODEL_PORTS = {flint: 8082, deepseek: 8083, qwen4: 8084, qwen4s: 8086, basalt: 8088, glimmer: 8089, "glimmer-nsfw": 8089, hy4: 8090, nemochonk: 8091, ninfer: 8092, seppia: 8093};
+const MODEL_LAND = {basalt: 8087, seppia: 8093};   // basalt 引擎在 8088，8087 是就绪后才挂上的代理页；seppia 对外统一走 8093 工作台代理（引擎 8094 在内网）
 
 function modelPortOf(model) {
   const key = String(model || "").split(":")[0];
@@ -1859,6 +1859,7 @@ const BS_MODELS = {
   "ninfer": "⚡ NInfer 2.0 · Muse 30B · 512K · 视觉+视频",
   "hy4": "🔥 腾讯 Hy4.1-Flash · 220B-A12B",
   "nemochonk": "🐋 Mistral 5 Nano · NemoChonk 95B-A7B",
+  "seppia": "🐚 Seppia · Qwen4-35B-A3B GGUF",
 };
 
 // 模型清单以 8081 的 /api/models 为准：多套 DeepSeek 构建（models/LLM/DeepSeek 下）
@@ -1880,7 +1881,7 @@ async function fetchLiveModels(force) {
 function labelOf(key, models) {
   const info = (models || LIVE_MODELS || {})[key] || {};
   const tail = info.ready === false
-    ? (["hy4", "nemochonk"].includes(String(key).split(":")[0]) ? " · 未下载权重" : " · 未建包")
+    ? (["hy4", "nemochonk", "seppia"].includes(String(key).split(":")[0]) ? " · 未下载权重" : " · 未建包")
     : "";
   if (String(key).indexOf("deepseek:") === 0) {
     return `🧠 ${info.label || info.desc || String(key).slice(9)}${tail}`;
