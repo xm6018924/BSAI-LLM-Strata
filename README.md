@@ -8,6 +8,48 @@
 
 ## Latest release / 最新版本
 
+### Strata 0.2.45 全线升级：control / 主引擎 / 六个形状引擎全到 0.1.97（2026-12-29）/ every Strata component lands on 0.1.97
+
+**中文**：上游 `v0.2.45`（app `0.2.45`，control / engine / 各形状引擎 `0.1.97`）是一次"全家桶"发版：Hy4.1-Flash 四厂商（NVIDIA / AMD / Intel / Apple）全引擎重写并默认开 Q8 `DFly2.1` 无损草稿、全新桌面端 + Harness `0.4.0`、内置四阶段 Benchmark 与离线 Share Cards、下载镜像故障转移、WinGet 包、CPU Vision 70% 上限（桌面不再卡死）。本插件按 feed 全量落地，**桌面端 / Benchmark 属于上游自带 app，本仓库不装**，工作台仍由 control 的 `serve/web` 提供。
+
+| 组件 | 旧 | 新（0.1.97） | 装完体积 | build |
+|---|---|---|---|---|
+| control（工作台 / 主控） | 0.1.96 | **0.1.97** `Strata-0.1.97` | 62 MB 包 | — |
+| 主引擎 `strata.exe` | 0.1.94 | **0.1.97** `engines/engine/0.1.97-windows-x86_64-cuda-cuda13` | 1.03 GB | `233fe3b3d560+cuda13.0` |
+| q4_lite（Qwen4-35B-A3B） | 0.1.94 | **0.1.97** | 1.08 GB | 同上 |
+| glimmer（Muse-Glimmer 1.5） | 0.1.94 | **0.1.97** | 0.69 GB | 同上 |
+| hy4（Hy4.1-Flash） | 0.1.95 | **0.1.97** | 1.08 GB | `f3e4f21b32+cuda13.0-win-x86_64` |
+| nemochonk（Mistral 5 Nano） | 0.1.96 | **0.1.97** | 0.68 GB | `233fe3b3d560+cuda13.0-win-x86_64` |
+| dsv41（DeepSeek-V4.1） | 0.1.94 | **0.1.97** `Strata/engine-dsv41/…` | 0.67 GB | 同上 |
+
+**关于视频里说的"加入 ada 40 系显卡引擎"**：上游并没有单独发 `ada` 包（feed 里 windows-x86_64 只有 `cuda12 / cuda13 / hip / sycl` 四个变体），Ada（40 系，sm_89）一直编在同一个 cuda13 包里。0.1.97 真正扩的是**形状引擎**的架构覆盖：glimmer / hy4 / nemochonk 从 `[75,86,89,120]` 扩到 `[75,80,86,89,90,120]`（多出 A100 sm_80 与 Hopper sm_90），主引擎与 q4_lite 仍是 `[75,86,89,120]`。所以 40 系机器照旧用 cuda13 包，不用换变体。
+
+升级是加法式的：新版本全部落在新目录，旧目录（0.1.94 / 0.1.95 / 0.1.96 / control 0.1.89…0.1.96）原样保留，可随时回滚；主档四份 run config（`strata-iq2_xs / iq3_s / iq3_xxs / q2_0.json`）的 `exe` 已由 `bind_main_engine()` 重写到 0.1.97，这也顺手修掉了升级前 verify 里"主档引擎 exe 缺失"那条红。control 0.1.97 的 BSAI 补丁（`app.js` / `index.html` / `bsai-logo.png` / `webfiles.py` 皮肤 / `server.py` 视觉上报 3 处）已重打，`apply-patches -Check` 六个 control 全部一致。
+
+全程只写文件，**不启动、不重启任何服务**（本机 Strata 端口 8080/8081/8083/8086/8087/8088/8089/8090/8091 在升级前后都无监听，ComfyUI 8181 未被触碰）。验收用 `python tools/upstream_sync.py verify`：0.2.45 的 27 项检查首次全绿，含"主引擎 / 各形状引擎 / dsv41 对齐 feed""架构覆盖 sm_120 ⊂ [75,86,89,120]""驱动 621.24 ≥ 580.65""主档引擎 exe 可解析：全部存在"。
+
+**怎么重放**：`python tools/upstream_sync.py apply --targets control engine shapes dsv41 --shapes q4_lite glimmer hy4 nemochonk`。本机到 GitHub 的直连与各 gh 代理都被限速在 10–120 KB/s，3.57 GB 单线程要 8 小时以上，实际做法是先用 `aria2c -j 6 -x 10` 走 `gh-proxy.com` 六路并发拉进 `tools/.cache/downloads/`（约 25 分钟、2.7 MB/s），`apply` 认到 sha256 命中就直接解包、不再下载——这条经验对任何要用 `upstream_sync` 拉大包的机器都适用。
+
+**English**: upstream `v0.2.45` (app `0.2.45`, control / engine / shape engines `0.1.97`) is a full-suite release: Hy4.1-Flash rewritten across all four vendors with Q8 `DFly2.1` lossless drafting on by default, a redesigned desktop app with Harness `0.4.0`, a built-in four-stage Benchmark with offline share cards, download mirror failover, a WinGet package, and a 70% CPU-Vision cap. This plugin lands every component from the feed; the **desktop app and Benchmark belong to the upstream app and are not installed here** — the workbench is still `serve/web` inside control.
+
+| component | before | 0.1.97 | installed | build |
+|---|---|---|---|---|
+| control | 0.1.96 | **0.1.97** `Strata-0.1.97` | 62 MB zip | — |
+| main `strata.exe` | 0.1.94 | **0.1.97** | 1.03 GB | `233fe3b3d560+cuda13.0` |
+| q4_lite | 0.1.94 | **0.1.97** | 1.08 GB | same |
+| glimmer | 0.1.94 | **0.1.97** | 0.69 GB | same |
+| hy4 | 0.1.95 | **0.1.97** | 1.08 GB | `f3e4f21b32+cuda13.0-win-x86_64` |
+| nemochonk | 0.1.96 | **0.1.97** | 0.68 GB | `233fe3b3d560+cuda13.0-win-x86_64` |
+| dsv41 | 0.1.94 | **0.1.97** | 0.67 GB | same |
+
+On the video's "Ada 40-series engine": upstream ships **no separate `ada` package** — windows builds are only `cuda12 / cuda13 / hip / sycl`, and Ada (sm_89) has always been compiled into the cuda13 build. What 0.1.97 actually widens is the **shape engines'** arch coverage: glimmer / hy4 / nemochonk go from `[75,86,89,120]` to `[75,80,86,89,90,120]` (A100 sm_80 and Hopper sm_90 added); the main engine and q4_lite stay `[75,86,89,120]`. A 40-series box keeps using the cuda13 build.
+
+The upgrade is purely additive: new versions land in new directories, the old ones (0.1.94 / 0.1.95 / 0.1.96, control 0.1.89…0.1.96) stay untouched for rollback, and `bind_main_engine()` repointed the four main-tier run configs (`strata-iq2_xs / iq3_s / iq3_xxs / q2_0.json`) at 0.1.97 — which also clears the pre-upgrade verify failure "main-tier engine exe missing". BSAI patches were re-applied to control 0.1.97 (`app.js` / `index.html` / `bsai-logo.png` / `webfiles.py` skin / three spots in `server.py`), and `apply-patches -Check` is clean on all six controls.
+
+Nothing was started or restarted: Strata ports 8080/8081/8083/8086/8087/8088/8089/8090/8091 were unbound before and after, and ComfyUI on 8181 was left alone. `python tools/upstream_sync.py verify` reports **27/27 green**, including feed alignment for every component, `sm_120 ⊂ [75,86,89,120]`, driver 621.24 ≥ 580.65 and "main-tier engine exe resolvable: all present".
+
+To replay: `python tools/upstream_sync.py apply --targets control engine shapes dsv41 --shapes q4_lite glimmer hy4 nemochonk`. Direct GitHub and every gh proxy tested here are throttled to 10–120 KB/s (3.57 GB would take 8+ hours single-threaded), so the practical route is `aria2c -j 6 -x 10` through `gh-proxy.com` into `tools/.cache/downloads/` (~25 min at 2.7 MB/s); `apply` then finds the sha256-verified files and skips downloading.
+
 ### Basalt 三家族自适应：50 / 40 / 30 系按本机算力自动换引擎（2026-12-27）/ Basalt picks its engine family from the GPU's compute capability
 
 **中文**：Basalt 以前只编了 Blackwell（sm_120），40 系 / 30 系机器装上能启动、一 alloc 就报 `no kernel image`。现在 `engines/` 里同时装三份引擎，管理器按**本机算力**挑：

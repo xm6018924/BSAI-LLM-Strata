@@ -1,47 +1,55 @@
 {
   "schema": 1,
-  "checked_at": "2026-12-28 19:49:36",
+  "checked_at": "2026-12-29 22:26:00",
   "feed": {
-    "app": "0.2.44",
-    "control": "0.1.96",
-    "engine": "0.1.94",
+    "app": "0.2.45",
+    "control": "0.1.97",
+    "engine": "0.1.97",
     "shapes": {
-      "dsv41": "0.1.94",
-      "glimmer": "0.1.94",
-      "hy4": "0.1.95",
+      "dsv41": "0.1.97",
+      "glimmer": "0.1.97",
+      "hy4": "0.1.97",
       "inkling2": "0.1.83",
       "ling32": "0.1.83",
-      "nemochonk": "0.1.96",
-      "q4_lite": "0.1.94"
+      "nemochonk": "0.1.97",
+      "q4_lite": "0.1.97"
     },
-    "dsv41": "0.1.94"
+    "dsv41": "0.1.97"
   },
   "roles": {
     "main": {
-      "control_dir": "Strata-0.1.96",
-      "control": "0.1.96",
+      "control_dir": "Strata-0.1.97",
+      "control": "0.1.97",
       "deepseek_supported": true
     },
     "q4s": {
-      "control_dir": "Strata-0.1.96",
-      "control": "0.1.96",
+      "control_dir": "Strata-0.1.97",
+      "control": "0.1.97",
       "deepseek_supported": true
     },
     "deepseek": {
-      "control_dir": "Strata-0.1.96",
-      "control": "0.1.96",
+      "control_dir": "Strata-0.1.97",
+      "control": "0.1.97",
       "deepseek_supported": true
     }
   },
   "actions": [
-    "主档引擎绑定: strata-iq2_xs.json → ..\\engines\\engine\\0.1.94-windows-x86_64-cuda-cuda13\\strata.exe",
-    "主档引擎绑定: strata-iq3_xxs.json → ..\\engines\\engine\\0.1.94-windows-x86_64-cuda-cuda13\\strata.exe",
-    "dsv41 0.1.94 → Strata\\engine-dsv41\\0.1.94-windows-x86_64-cuda-cuda13",
+    "主引擎 0.1.97 → engines\\engine\\0.1.97-windows-x86_64-cuda-cuda13",
+    "q4_lite 引擎 0.1.97 → engines\\shapes\\q4_lite\\engine\\0.1.97-windows-x86_64-cuda-cuda13",
+    "glimmer 引擎 0.1.97 → engines\\shapes\\glimmer\\engine\\0.1.97-windows-x86_64-cuda-cuda13",
+    "hy4 引擎 0.1.97 → engines\\shapes\\hy4\\engine\\0.1.97-windows-x86_64-cuda-cuda13",
+    "nemochonk 引擎 0.1.97 → engines\\shapes\\nemochonk\\engine\\0.1.97-windows-x86_64-cuda-cuda13",
+    "主档引擎绑定: strata-iq2_xs.json → ..\\engines\\engine\\0.1.97-windows-x86_64-cuda-cuda13\\strata.exe",
+    "主档引擎绑定: strata-iq3_s.json → ..\\engines\\engine\\0.1.97-windows-x86_64-cuda-cuda13\\strata.exe",
+    "主档引擎绑定: strata-iq3_xxs.json → ..\\engines\\engine\\0.1.97-windows-x86_64-cuda-cuda13\\strata.exe",
+    "主档引擎绑定: strata-q2_0.json → ..\\engines\\engine\\0.1.97-windows-x86_64-cuda-cuda13\\strata.exe",
+    "dsv41 0.1.97 → Strata\\engine-dsv41\\0.1.97-windows-x86_64-cuda-cuda13",
     "补丁 Strata-0.1.89: server.py 视觉上报: 已打过",
     "补丁 Strata-0.1.92: server.py 视觉上报: 已打过",
     "补丁 Strata-0.1.93: server.py 视觉上报: 已打过",
     "补丁 Strata-0.1.94: server.py 视觉上报: 已打过",
-    "补丁 Strata-0.1.96: server.py 视觉上报: 已打过"
+    "补丁 Strata-0.1.96: server.py 视觉上报: 已打过",
+    "补丁 Strata-0.1.97: serve-web-app.js→serve\\web\\app.js，serve-web-index.html→serve\\web\\index.html，serve-web-bsai-logo.png→serve\\web\\bsai-logo.png，webfiles.py（共享皮肤），server.py 视觉上报: 已打 3 处"
   ],
   "controls": [
     {
@@ -71,6 +79,12 @@
     {
       "dir": "Strata-0.1.96",
       "version": "0.1.96",
+      "kind": "bundle",
+      "deepseek": true
+    },
+    {
+      "dir": "Strata-0.1.97",
+      "version": "0.1.97",
       "kind": "bundle",
       "deepseek": true
     }
