@@ -29,6 +29,9 @@ UPSTREAM_HOST = "127.0.0.1"
 UPSTREAM_PORT = int(os.environ.get("BSAI_SEPPIA_ENGINE_PORT", "8094"))
 WEB_DIR = os.environ.get("BSAI_SEPPIA_WEB", "")
 PORT = int(os.environ.get("BSAI_SEPPIA_UI_PORT", "8093"))
+# 视觉能力由管理器在拉起代理时按 SeppiaManager.vision_enabled() 注入；
+# 引擎自己的 /health 不带 images 字段，工作台靠这个布尔决定图片发不发。
+IMAGES_ENABLED = os.environ.get("BSAI_SEPPIA_IMAGES", "0") == "1"
 
 STUB_JSON = {
     "/config": {},
@@ -276,6 +279,39 @@ class Handler(BaseHTTPRequestHandler):
                                               "/api-monitor", "/docs", "/openapi.json",
                                               "/api/stats", "/stats/stream"))
 
+    def _serve_health(self):
+        """把引擎 /health 透传回来，并补一个工作台要的 images 布尔。"""
+        try:
+            conn = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=5)
+            conn.request("GET", "/health")
+            resp = conn.getresponse()
+            raw = resp.read()
+            try:
+                data = json.loads(raw.decode("utf-8", "replace"))
+            except Exception:
+                data = {}
+            if isinstance(data, dict):
+                data["images"] = bool(IMAGES_ENABLED)
+                data.setdefault("video", False)
+            else:
+                data = {"status": "ok", "images": bool(IMAGES_ENABLED)}
+            out = json.dumps(data).encode()
+            self.send_response(resp.status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(out)
+        except Exception as exc:
+            data = json.dumps({"status": "error", "images": False,
+                               "error": f"seppia engine unreachable: {exc}"}).encode()
+            self.send_response(502)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
     def _serve_metrics(self):
         # 引擎若自己就带 JSON /metrics（同源口径），优先透传；否则用代理现算的那份。
         data = None
@@ -301,6 +337,8 @@ class Handler(BaseHTTPRequestHandler):
         p = self.path.split("?", 1)[0]
         if p.rstrip("/") == "/metrics":
             self._serve_metrics()
+        elif p in ("/health", "/healthz"):
+            self._serve_health()
         elif self._is_upstream(self.path):
             _proxy(self, "GET")
         elif p in STUB_JSON:

@@ -1323,17 +1323,19 @@ def seppia_model():
         desc = f"运行中 @{SEPPIA_PORT} · {prof.get('quant') or 'GGUF'}"
     elif ready:
         desc = (f"{prof.get('quant') or 'GGUF'} · {prof.get('size_gb') or '?'} GB · "
-                f"kv={prof.get('kv')} · drafter={prof.get('drafter')}")
+                f"kv={prof.get('kv')} · drafter={prof.get('drafter')}"
+                + (" · vision" if prof.get("vision") else " · text only"))
     else:
         desc = f"Seppia · 不可用：{prof.get('reason') or '未知原因'}"
     argv = list(prof.get("argv") or [])
     return {
         "label": "🐚 Seppia · Qwen4-35B-A3B",
         "desc": desc,
-        "hint": ("引擎 {0} · 端口 {1}（工作台 {2}）· 上下文 {3} · KV {4}\n{5}".format(
+        "hint": ("引擎 {0} · 端口 {1}（工作台 {2}）· 上下文 {3} · KV {4} · 视觉 {5}\n{6}".format(
             prof.get("engine_version") or "?", SEPPIA_PORT, SEPPIA_UI_PORT,
-            prof.get("ctx"), prof.get("kv"), " ".join(argv))),
-        "ready": ready, "live": live,
+            prof.get("ctx"), prof.get("kv"), prof.get("vision_mode") or "off",
+            " ".join(argv))),
+        "ready": ready, "live": live, "images": bool(prof.get("vision")),
         "model_dir": prof.get("model_dir"), "model_file": prof.get("model_file"),
         "size_gb": prof.get("size_gb"), "quant": prof.get("quant"),
         "drafter": prof.get("drafter"), "engine_version": prof.get("engine_version"),
@@ -3613,6 +3615,7 @@ class ManagerHandler(http.server.BaseHTTPRequestHandler):
                 d0 = data[0] if isinstance(data[0], dict) else {}
                 out["model"] = out["model"] or str(d0.get("id") or "")
                 mods = ((d0.get("architecture") or {}).get("input_modalities")
+                        or d0.get("input_modalities")
                         or (d0.get("modalities") or {}).get("input") or [])
                 mods = [str(x).lower() for x in (mods or [])]
                 if any("image" in x for x in mods):
@@ -3694,6 +3697,9 @@ class ManagerHandler(http.server.BaseHTTPRequestHandler):
             wait_port = HY4_PORT
         elif _tier == "nemochonk":
             wait_port = NEMOCHONK_PORT
+        elif _tier == "seppia":
+            # 落地 8093 工作台代理（/v1 反代 8094），探针同样打 8093 的 /v1/models
+            wait_port = SEPPIA_UI_PORT
         elif _tier == "ninfer":
             # 引擎自选端口，且只有 OpenAI 接口没有自带网页：探针打真实端口，落地回工作台
             wait_port = _current_engine_port() or NINFER_FALLBACK_PORT

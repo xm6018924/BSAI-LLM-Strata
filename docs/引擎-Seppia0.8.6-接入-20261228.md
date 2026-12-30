@@ -122,3 +122,19 @@ seppia.exe serve <...-00001-of-00002.gguf>
 3. 权重：`ComfyUI\models\LLM\Qwen4-35B-A3B-Seppia\`（IQ4_XS 单文件或 `-00001-of-00002.gguf` 两片装）或沿用已有 `UD-Q4_K_S\` 两片装；DFlash2 草稿放 `Qwen4-35B-A3B-Seppia\DFlash2\`（`model.safetensors` + `config.json`，约 790 MB）。
 4. 显卡：24 GB 跑 Q4_K_S + 32K（默认，~187 tok/s）；要 128K 就把 `BSAI_SEPPIA_CTX=131072`，接受 ~35 tok/s；12–16 GB 建议换 IQ4_XS 单文件 + `BSAI_SEPPIA_KV=fp8` + `BSAI_SEPPIA_CTX=16384`。
 5. `_logs\seppia-<quant>.log` 是唯一现场；报 `insufficient VRAM for minimum live slots and requested context` 就先关掉别的引擎/ComfyUI 占卡。
+
+## 八、视觉与听觉（2026-12-30 开通）
+
+### 视觉（图片）
+- Qwen4-35B-A3B 本身是 VLM，视觉塔走独立 mmproj 侧车；Seppia 0.8.6 用 `--vision <mode> --vision-path <mmproj-*.gguf>` 挂视觉塔，`mode` 默认 `dynamic`（按需流式，首图才上显存；`resident` 常驻）。
+- 侧车本机复用 `models\LLM\Qwen4-35B-A3B-Strata\mmproj-Qwen4-35B-A3B-BF16.gguf`（861 MB，不重复下载）；`.strata` 是 Strata 私有格式，seppia 不认，已排除。
+- **视觉塔加载量化（24GB 卡必开）**：BF16 侧车 861MB 直接上显存，发图 prefill 会撞 `vram_reclaim: request exceeds configured VRAM limit` 准入门。默认 `--quant vision=w4a8`（上游 24GB 卡带视觉实测整机 20.6 GiB）；环境变量 `BSAI_SEPPIA_VISION_QUANT` 可改 `fp8/int8/int4/nvfp4/w4a8`，`off/bf16/auto` 退回不压量化。实测 w4a8 后整机占用 20.83/23.86 GiB、165.9 tok/s。
+- 环境变量：`BSAI_SEPPIA_VISION`（`auto`/`off`/`0` 强制纯文本）、`BSAI_SEPPIA_VISION_PATH`（手指侧车文件）、`BSAI_SEPPIA_VISION_MODE`（默认 `dynamic`，可选 `resident`）、`BSAI_SEPPIA_VISION_QUANT`（默认 `w4a8`）。
+- 能力上报：引擎 `/v1/models` 在模型对象**顶层**返回 `input_modalities:["text","image"]`；代理 8093 的 `/health` 补 `images` 布尔。管理器与工作台解析都加了顶层字段兜底，不再误报 `health.images=false`。
+- ComfyUI 多模态节点把 Seppia 归为 HTTP 后端（非纯文本），图片转 data URL 后原样透传，节点侧无需另开开关。
+
+### 听觉（音频）
+- Seppia 二进制**没有音频模态**（help 全文无 audio/speech/whisper/asr），不做 input_audio 直传。
+- 听觉理解沿用既有本地链路：工作台/节点先把音频交管理器本地 ASR（FunASR paraformer-zh，失败退 Whisper）转成文字，作为消息正文发给 LLM；波形图另以图片附件形式交给视觉通道。纯音乐/音效 ASR 框不到人声时，依据波形图分析节奏、音色、动态。
+- 因此「听觉」在 Seppia 档 = 本地 ASR 文本 + 波形图（视觉），不需要引擎侧另开音频通道。
+

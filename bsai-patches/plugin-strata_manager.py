@@ -7576,6 +7576,18 @@ SEPPIA_DEFAULT_CTX = int(os.environ.get("BSAI_SEPPIA_CTX", "32768") or 32768)
 SEPPIA_MAX_CTX = 1048576
 SEPPIA_KV_QUANT = (os.environ.get("BSAI_SEPPIA_KV", "seal2") or "seal2").strip()
 SEPPIA_DRAFTER = (os.environ.get("BSAI_SEPPIA_DRAFTER", "auto") or "auto").strip()
+#: 视觉：Qwen4-35B-A3B 本身是 VLM，视觉塔走独立 mmproj-*.gguf 侧车（本机复用
+#: Qwen4-35B-A3B-Strata 目录里那份 BF16 mmproj，不重复下载）。BSAI_SEPPIA_VISION=off
+#: 可纯文本启动；BSAI_SEPPIA_VISION_PATH 可直接指到侧车文件。模式默认 dynamic（按需
+#: 流式，不常驻 VRAM）；resident 把视觉塔常驻显存。
+SEPPIA_VISION_ENV = "BSAI_SEPPIA_VISION"
+SEPPIA_VISION_PATH_ENV = "BSAI_SEPPIA_VISION_PATH"
+SEPPIA_VISION_MODE = (os.environ.get("BSAI_SEPPIA_VISION_MODE", "dynamic") or "dynamic").strip()
+#: 视觉塔加载时量化：上游 24GB 卡带视觉实测走 W4A8（整机 20.6 GiB）。BF16 侧车 861MB
+#: 直接常驻/上显存会在发图 prefill 时撞 vram_reclaim 准入门。off/bf16/auto 表示不压量化。
+#: 可选：auto,bf16,fp8,mxfp8,int8,nvfp4,int4,w4a8。
+SEPPIA_VISION_QUANT = (os.environ.get("BSAI_SEPPIA_VISION_QUANT", "w4a8") or "w4a8").strip()
+SEPPIA_VISION_DIRS = ("Qwen4-35B-A3B-Strata", "UD-Q4_K_S", SEPPIA_MODEL_DIRNAME)
 SEPPIA_DEFAULT_ALIAS = "qwen4-35b-a3b"
 SEPPIA_ENGINE_EXES = ("seppia.exe", "seppia")
 
@@ -7714,6 +7726,51 @@ class SeppiaManager:
                 return cand
         return None
 
+    # ---------- 视觉侧车 ----------
+    @classmethod
+    def vision_path(cls):
+        """mmproj-*.gguf 视觉投影文件；找不到返回 None。
+
+        顺序：BSAI_SEPPIA_VISION_PATH 直给 → 模型同目录 → Seppia 专属目录 →
+        UD-Q4_K_S → Qwen4-35B-A3B-Strata（本机复用那份 BF16 mmproj）。
+        .strata 是 Strata 引擎私有格式，seppia 读不了，一律排除。
+        """
+        env = (os.environ.get(SEPPIA_VISION_PATH_ENV) or "").strip()
+        if env:
+            return env if os.path.isfile(env) else None
+        roots = []
+        md = cls.model_dir()
+        if md:
+            roots.append(md)
+        for name in SEPPIA_VISION_DIRS:
+            roots.append(os.path.join(SEPPIA_LLM_DIR, name))
+        for root in roots:
+            if not root or not os.path.isdir(root):
+                continue
+            try:
+                cands = [f for f in os.listdir(root)
+                         if f.lower().startswith("mmproj") and f.lower().endswith(".gguf")]
+            except OSError:
+                continue
+            cands.sort(key=lambda f: (0 if "qwen4" in f.lower() else 1, len(f)))
+            if cands:
+                return os.path.join(root, cands[0])
+        return None
+
+    @classmethod
+    def vision_enabled(cls):
+        """是否挂视觉塔：BSAI_SEPPIA_VISION=off/0 强制关，否则有侧车才算开。"""
+        env = (os.environ.get(SEPPIA_VISION_ENV, "auto") or "auto").strip().lower()
+        if env in ("off", "none", "0", "false"):
+            return False
+        return bool(cls.vision_path())
+
+    @classmethod
+    def vision_label(cls):
+        if not cls.vision_enabled():
+            return "off"
+        return SEPPIA_VISION_MODE
+
     @classmethod
     def quant_label(cls, path=None):
         p = path or cls.main_gguf()
@@ -7770,6 +7827,16 @@ class SeppiaManager:
             budget_mib = 0
         if budget_mib >= 8 * 1024:
             args += ["--vram-budget", f"{budget_mib // 1024}gb"]
+        # 视觉塔：有 mmproj 侧车就挂 --vision <mode> + --vision-path；没有侧车绝不硬开。
+        if cls.vision_enabled():
+            vpath = cls.vision_path()
+            args += ["--vision", SEPPIA_VISION_MODE]
+            if vpath:
+                args += ["--vision-path", vpath]
+            # 视觉塔加载时量化（w4a8/fp8/int8…）；BF16 塔在 24GB 卡上发图会撞显存准入门。
+            vq = SEPPIA_VISION_QUANT.lower()
+            if vq and vq not in ("off", "bf16", "auto", "none"):
+                args += ["--quant", f"vision={vq}"]
         want = (SEPPIA_DRAFTER or "auto").lower()
         dft = cls.drafter_dir()
         if want == "none":
@@ -7854,6 +7921,10 @@ class SeppiaManager:
             "size_gb": size_gb,
             "drafter": cls.drafter_label(),
             "drafter_dir": dft,
+            "vision": cls.vision_enabled(),
+            "vision_mode": cls.vision_label(),
+            "vision_path": cls.vision_path(),
+            "vision_quant": SEPPIA_VISION_QUANT,
             "ctx": SEPPIA_DEFAULT_CTX,
             "kv": SEPPIA_KV_QUANT,
             "port": SEPPIA_PORT,
@@ -7916,6 +7987,7 @@ class SeppiaManager:
         env = os.environ.copy()
         env["BSAI_SEPPIA_ENGINE_PORT"] = str(SEPPIA_PORT)
         env["BSAI_SEPPIA_UI_PORT"] = str(SEPPIA_UI_PORT)
+        env["BSAI_SEPPIA_IMAGES"] = "1" if cls.vision_enabled() else "0"
         try:
             cls._proxy_proc = subprocess.Popen(
                 [sys.executable, proxy], cwd=_PLUGIN_DIR, env=env,

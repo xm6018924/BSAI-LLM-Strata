@@ -123,7 +123,8 @@ async function refreshCaps(force = false) {
   try {
     const m = await (await fetch("v1/models", {cache: "no-store"})).json();
     const first = (m.data || m.models || [])[0] || {};
-    const mods = (first.architecture && first.architecture.input_modalities) || [];
+    const mods = first.input_modalities ||
+      (first.architecture && first.architecture.input_modalities) || [];
     caps.model = first.id || health.model || caps.model;
     caps.images = health.images === true || mods.includes("image");
     caps.video = mods.includes("video");
