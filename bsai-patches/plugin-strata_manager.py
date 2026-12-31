@@ -7588,6 +7588,11 @@ SEPPIA_VISION_MODE = (os.environ.get("BSAI_SEPPIA_VISION_MODE", "dynamic") or "d
 #: 可选：auto,bf16,fp8,mxfp8,int8,nvfp4,int4,w4a8。
 SEPPIA_VISION_QUANT = (os.environ.get("BSAI_SEPPIA_VISION_QUANT", "w4a8") or "w4a8").strip()
 SEPPIA_VISION_DIRS = ("Qwen4-35B-A3B-Strata", "UD-Q4_K_S", SEPPIA_MODEL_DIRNAME)
+#: PLE n-gram 表（10.73 GiB）I/O：ram 要逐片 pin 进 host，启动约 42s；mmap 按需映射，
+#: 实测 2026-12-31 本机 5090 Laptop：PLE 阶段 0.4s（ram 42s），ready 89.4s（ram 121s），
+#: tok/s 162.2（ram ~135），owned 19.34GB（ram 19.88GB），未掉速。可选 auto/direct/mmap/ram。
+SEPPIA_PLE_IO = (os.environ.get("BSAI_SEPPIA_PLE_IO", "mmap") or "mmap").strip().lower()
+SEPPIA_PLE_IO_CHOICES = ("auto", "direct", "mmap", "ram")
 SEPPIA_DEFAULT_ALIAS = "qwen4-35b-a3b"
 SEPPIA_ENGINE_EXES = ("seppia.exe", "seppia")
 
@@ -7804,6 +7809,9 @@ class SeppiaManager:
                 "--quant", f"kv={SEPPIA_KV_QUANT}",
                 "--ctx", str(ctx),
                 "--max-queue", "32"]
+        # PLE 表 I/O：默认 mmap（省 host 钉装时间）；ram 回退用 BSAI_SEPPIA_PLE_IO=ram。
+        if SEPPIA_PLE_IO in SEPPIA_PLE_IO_CHOICES:
+            args += ["--ple-io", SEPPIA_PLE_IO]
         if SEPPIA_CACHE_ROOT:
             # 量化权重缓存跟着 Cache Root 走（本机 G 盘），别默认落 C:\Users\...\.cache
             args += ["--qcache-dir", os.path.join(SEPPIA_CACHE_ROOT, "qcache")]

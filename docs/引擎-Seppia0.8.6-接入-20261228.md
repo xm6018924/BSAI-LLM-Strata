@@ -138,3 +138,11 @@ seppia.exe serve <...-00001-of-00002.gguf>
 - 听觉理解沿用既有本地链路：工作台/节点先把音频交管理器本地 ASR（FunASR paraformer-zh，失败退 Whisper）转成文字，作为消息正文发给 LLM；波形图另以图片附件形式交给视觉通道。纯音乐/音效 ASR 框不到人声时，依据波形图分析节奏、音色、动态。
 - 因此「听觉」在 Seppia 档 = 本地 ASR 文本 + 波形图（视觉），不需要引擎侧另开音频通道。
 
+## 九、启动提速：PLE 表 mmap（2026-12-31 实测）
+
+- PLE n-gram 表 10.73 GiB，引擎默认 `ram` 逐片 pin 进 host，冷启动这一段约 42s；改 `--ple-io mmap` 按需映射，本机 5090 Laptop 实测：
+  - PLE 阶段 **0.4s**（ram 42s）；ready **89.4s**（ram 121s，净省约 32–41s）。
+  - 解码未掉速：tok/s **162.2**（ram ~135）；owned **19.34GB**（ram 19.88GB），显存还略低。
+- 管理器默认 `BSAI_SEPPIA_PLE_IO=mmap`；要回退钉装（个别机器 mmap 缺页抖）设 `BSAI_SEPPIA_PLE_IO=ram`。可选值 `auto/direct/mmap/ram`。
+- 其余启动耗时主要是专家槽填充（读 GGUF + 钉 18.39GB host，带宽活），flag 空间小；再要压启动只能拿投机解码/图回放/长上下文换（关 dflash2、关 CUDA Graph、ctx 降 16384），不作为默认。
+
