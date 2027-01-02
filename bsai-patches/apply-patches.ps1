@@ -86,6 +86,45 @@ if (Test-Path -LiteralPath $mgr) {
     else { "管理器缺能力: $($miss -join ', ') —— 跑一次不带 -Check 的本脚本回写"; $drift++ }
 }
 
+# —— 主档运行配置的引擎绑定自愈 ——
+# Strata\ 整目录被 .gitignore（不进版本库），上游升级/换电脑会把 strata-*.json 里的
+# exe / vision.exe / lib_dirs 还原成旧值（如 engine\strata.exe，该目录早已不存在），
+# 表现就是 tools\upstream_sync.py verify 报「主档引擎 exe 可解析: 缺失」。
+# 只在“该路径确实不存在”时才改写，幂等，不碰已生效的绑定。
+$engRoot = Join-Path $root 'engines\engine'
+$bestEng = $null
+if (Test-Path -LiteralPath $engRoot) {
+    $bestEng = Get-ChildItem -LiteralPath $engRoot -Directory -ErrorAction SilentlyContinue |
+        Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'strata.exe') } |
+        Sort-Object -Descending { $v = [version]'0.0.0'; if ($_.Name -match '^(\d+\.\d+\.\d+)') { try { $v = [version]$matches[1] } catch { } }; $v } |
+        Select-Object -First 1
+}
+if ($bestEng) {
+    $strataDir = Join-Path $root 'Strata'
+    $bestRel = '..\engines\engine\' + $bestEng.Name
+    $fixExe = {
+        param($m)
+        $old = $m.Groups[1].Value
+        if ($old -match '^[A-Za-z]:') { return $m.Value }
+        if (Test-Path -LiteralPath (Join-Path $strataDir $old)) { return $m.Value }
+        $leaf = Split-Path -Leaf $old
+        if ($leaf -notmatch '\.exe$') { return $m.Value }
+        $rel = $bestRel + '\' + $leaf
+        if (-not (Test-Path -LiteralPath (Join-Path $strataDir $rel))) { return $m.Value }
+        $m.Value.Replace('"' + $old + '"', '"' + $rel + '"')
+    }.GetNewClosure()
+    foreach ($cf in (Get-ChildItem -LiteralPath $strataDir -Filter 'strata-*.json' -File -ErrorAction SilentlyContinue)) {
+        $raw = Get-Content -LiteralPath $cf.FullName -Raw
+        $out = [regex]::Replace($raw, '"exe"\s*:\s*"([^"]*)"', $fixExe)
+        # lib_dirs 不碰：Strata\engine 是上游存放依赖 DLL 的目录，存在即合法
+        if ($out -ne $raw) {
+            if ($Check) { "绑定待修: Strata\$($cf.Name)（exe/lib_dirs 指向不存在的旧引擎目录）"; $drift++; continue }
+            [IO.File]::WriteAllText($cf.FullName, $out, (New-Object Text.UTF8Encoding($false)))
+            "已修绑定: Strata\$($cf.Name) -> $($bestEng.Name)"
+        }
+    }
+} else { "跳过引擎绑定自愈: engines\engine 下找不到 strata.exe" }
+
 if ($Check -and $drift -gt 0) { "`n共 $drift 项待回写（去掉 -Check 执行）。"; exit 1 }
 if (-not $Check) {
     "`n改完要重启 8081 管理器才生效（python bsai_model_manager.py <model>）。"

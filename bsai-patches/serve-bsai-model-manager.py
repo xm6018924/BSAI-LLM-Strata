@@ -3137,9 +3137,12 @@ def start_strata(model_name):
         _eng = _engines_dir()
         if _eng is not None:
             _glm_env.setdefault("STRATA_COMPONENTS_DIR", str(_eng))
+        # BSAI: --lazy 让 8089 只是一层工作台界面（UI 立刻可用、不吃显存），
+        # 30B 引擎和视觉编码器等第一次真正的请求才加载。画布入口不该为了「有个页面」
+        # 先吃掉 19 GB 显存 —— 那会把 Seppia / ComfyUI 渲染挤到起不来。
         glimmer_process = subprocess.Popen(
             [_vp, str(server_py), "--engine", "strata", "--config", str(json_file),
-             "--port", str(GLIMMER_PORT)],
+             "--port", str(GLIMMER_PORT), "--lazy"],
             cwd=str(INSTALL_DIR), env=_glm_env,
             creationflags=subprocess.CREATE_NEW_CONSOLE,
         )

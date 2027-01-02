@@ -8490,6 +8490,29 @@ def _stop_port_orphan(port, timeout=15.0):
         return False
 
 
+# 工作台页面就长在这些端口上（8089 = Glimmer 的 serve/server.py，它同时 serve BSAI Workbench）：
+# 杀掉进程 = 把用户界面一起杀掉，而且 model manager 会立刻重拉 —— 显存一秒没还。
+_UI_HOST_PORTS = {GLIMMER_PORT}
+
+
+def _http_unload(base_url, timeout=8.0):
+    """只交还模型/显存、保留 HTTP 服务与页面（strata server.py 的 POST /unload）。
+
+    成功返回 True；服务不支持 /unload（llama-server 等）时返回 False，调用方再走停进程。
+    """
+    import json as _json
+    from urllib.request import Request as _Request, urlopen as _urlopen
+    try:
+        req = _Request(str(base_url).rstrip("/") + "/unload",
+                       data=_json.dumps({}).encode(),
+                       headers={"Content-Type": "application/json"},
+                       method="POST")
+        with _urlopen(req, timeout=timeout) as resp:
+            return 200 <= getattr(resp, "status", 200) < 300
+    except Exception:
+        return False
+
+
 def stop_all_running_engines(except_label=None, release_cache=True, verbose=True):
     """停掉所有当前在运行的 BSAI 本地 HTTP LLM 引擎，并可选回收显存/内存。
 
@@ -8535,6 +8558,12 @@ def stop_all_running_engines(except_label=None, release_cache=True, verbose=True
                 port = _urlparse(mgr.base_url()).port or fallback_port
             except Exception:
                 port = fallback_port
+            # 先试「只卸模型、留服务」：8089 上同时还挂着 BSAI Workbench 页面。
+            if _http_unload(mgr.base_url()):
+                stopped.append(label + " (model)")
+                if verbose:
+                    print(f"[BSAI-LLM-Strata] Unloaded {label} model (VRAM freed, service kept).")
+                continue
             mgr.stop()
             stopped.append(label)
             if verbose:
@@ -8543,6 +8572,9 @@ def stop_all_running_engines(except_label=None, release_cache=True, verbose=True
             # health/stop 抛异常视为引擎未运行，跳过；不阻断后续清理。
             pass
         try:
+            if port in _UI_HOST_PORTS:
+                # 工作台页面宿主：只卸模型，绝不 taskkill（见 _UI_HOST_PORTS）
+                continue
             if _stop_port_orphan(port) and verbose:
                 print(f"[BSAI-LLM-Strata] Killed orphan engine on port {port}.")
         except Exception:

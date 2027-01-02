@@ -30,6 +30,29 @@ Strata 升级或重装会把现网文件覆盖回官方版，覆盖后跑一次 
 | `serve-web-bsai-logo.png` | `Strata\serve\web\bsai-logo.png` |
 | `Strata-setup.py` / `Strata-requirements.txt` / `Strata-tools-ddg_websearch_mcp.py` | `Strata\` 下同名文件 |
 
+## 2027-01-02（四）画布入口不再加载任何推理模型：8089 改 `--lazy`，只留工作台界面
+
+**问题**：双击 `BSAI Super Canvas超级画布.bat` → 看门狗 `scripts\open_canvas_workbench.ps1` 的 `WorkbenchBat` 默认是 `BSAI_glimmer-NSFW服务.bat` → 8081 的 `bsai_model_manager.py glimmer-nsfw` 把 **Muse-Glimmer 30B NSFW（IQ3_S / ctx 131072 / vision gpu）** 整颗加载起来。实测总显存 24463 MiB、**used 19690 / free 4448**，而进门只是要看画布页 —— 这一个模型把 Seppia 档（准入 6144 MiB）挤到只剩 5827 MiB，差别 317 MiB 就整条工作流 `ConnectionError`，ComfyUI 渲染也只能走 block_swap。
+
+**另有一个假释放**：`BSAI_QwenNodes._bsai_stop_all_http_engines` 打印 `Auto-unloaded BSAI Glimmer engine (VRAM freed)`，但 `GlimmerManager._stop()` 只杀它自己 `cls._proc`，而这颗引擎是 8081 的 model manager 拉起的 → `_proc is None`，**空操作却报成功**；紧随其后的 orphan 兜底按端口 `taskkill /F /T` 8089，杀的是 `serve/server.py`（**同时把工作台页面一起杀掉**），supervisor 立刻重拉（日志 PID 42968 → 32324 → 22912），显存一秒没还。
+
+**改动**：
+
+| 落点 | 内容 |
+| --- | --- |
+| `serve-bsai-model-manager.py` → `Strata\bsai_model_manager.py` | glimmer 两档起 control `serve/server.py` 时加 **`--lazy`**：API 与工作台页面先起、**引擎与视觉编码器等第一次真正请求才加载**（上游自带参数） |
+| `plugin-strata_manager.py` → `strata_manager.py` | `stop_all_running_engines()` 同病：原来 health 命中就 `mgr.stop()`（对 model manager 起的实例是空操作）再 `_stop_port_orphan(8089)` —— **每次渲染前清理都把工作台页面杀掉**。改为新增 `_http_unload()` 先 `POST /unload` 只卸模型（成功即 `continue`），并新增 `_UI_HOST_PORTS = {GLIMMER_PORT}`，端口兜底永不 taskkill 工作台宿主 |
+| `BSAI_ComfyUI_Nodes\BSAI_QwenNodes.py`（自有插件，不在本补丁层） | 同一模式的第二份实现：新增 `_bsai_http_unload()`；`_bsai_stop_all_http_engines` 先 `POST {base}/unload` 只卸模型（成功即 `continue`，不再 `stop()`）；新增 `_BSAI_UI_HOST_PORTS = {8089}`，端口兜底永不 taskkill 工作台宿主 |
+
+**验证（2027-01-02）**：
+
+- 8097 探针（`server.py --lazy`，同 config 不同端口）：`/health` 立刻 ok 且 `loaded:false`、无 `strata-glimmer.exe` 子进程、页面 `title=BSAI Workbench`。
+- 现网 8089 重启后：`{"loaded":false,"model":"glimmer-gsq-rco-chips-iq3_s"}`，**used 1998 / free 22140 MiB**（改前 19690 / 4448），`strata-glimmer.exe` 不存在，`GET /?page=canvas` 仍是 BSAI Workbench，`/v1/models` 报 `status.value=unloaded`。
+- `apply-patches.ps1 -Check` → `已一致: Strata\bsai_model_manager.py`，exit 0；`tools\upstream_sync.py verify` → 全绿「全部同步」。
+- 注意：lazy 未加载时 `/health` 的 `max_context` 报占位 4096，第一次请求加载后回到 config 的 131072。
+
+**口径**：画布入口（8181 + 工作台页面）不该占推理显存；要 LLM 就在工作台点对话/切档，那时才加载。
+
 ## 2027-01-02（三）画布改走专用启动器 `BSAI Super Canvas超级画布.bat`：只嵌 iframe，不再弹独立窗口
 
 **问题**：画布拉起 8181 用的是通用启动器 `BSAI-Python3.13.12+pytorch2.11+Cu130-8181.bat`，它带 `--windows-standalone-build` 却没带 `--disable-auto-launch` —— ComfyUI 起来后会 `webbrowser.open(...)` 自己开一个 Edge/Chrome 窗口（`comfy\cli_args.py:303-305` 先把 `auto_launch` 置 True，`:317` 只有给了 `--disable-auto-launch` 才压回 False）。用户要的是**页面只在工作台 BSAI Super Canvas超级画布 iframe 里开**。
