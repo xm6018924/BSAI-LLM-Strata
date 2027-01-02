@@ -3995,9 +3995,16 @@ def main():
     manager_thread.start()
     
     # Open waiting page immediately（带目标模型参数：Flint 会跳 8082，Strata 跳 8080）
+    # BSAI：画布启动器只想要 8089 的画布页，不要多弹一个 8081 的 /wait 标签页。
+    #   BSAI_SUPPRESS_UI_OPEN=1 → 完全不弹（由中转页/启动器负责落点）
+    #   BSAI_UI_URL 有值        → 改弹这个地址（例如 http://127.0.0.1:8089/?page=canvas）
     import webbrowser
-    webbrowser.open(f"http://127.0.0.1:{MANAGER_PORT}/wait?model={initial_model}")
-    
+    _suppress = str(os.environ.get("BSAI_SUPPRESS_UI_OPEN", "") or "").strip().lower() in ("1", "true", "yes", "on")
+    _ui_url = str(os.environ.get("BSAI_UI_URL", "") or "").strip()
+    if _suppress:
+        print("[BSAI Manager] BSAI_SUPPRESS_UI_OPEN=1: skip opening the /wait page")
+    else:
+        webbrowser.open(_ui_url or f"http://127.0.0.1:{MANAGER_PORT}/wait?model={initial_model}")
     # Start Strata engine in background
     threading.Thread(target=start_strata, args=(initial_model,), daemon=True).start()
     
