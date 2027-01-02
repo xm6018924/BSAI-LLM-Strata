@@ -7593,6 +7593,58 @@ SEPPIA_VISION_DIRS = ("Qwen4-35B-A3B-Strata", "UD-Q4_K_S", SEPPIA_MODEL_DIRNAME)
 #: tok/s 162.2（ram ~135），owned 19.34GB（ram 19.88GB），未掉速。可选 auto/direct/mmap/ram。
 SEPPIA_PLE_IO = (os.environ.get("BSAI_SEPPIA_PLE_IO", "mmap") or "mmap").strip().lower()
 SEPPIA_PLE_IO_CHOICES = ("auto", "direct", "mmap", "ram")
+# ---------------------------------------------------------------------------
+# 启动提速（2027-01-02）
+#   本机 ComfyUI\models\LLM 联接到 G 盘（USB 外置盒）：实测顺序读 372–441 MB/s，
+#   4 线程并发各 ~110 MB/s、合计仍 441 MB/s（链路已饱和）。21.10 GiB 主分片冷读
+#   固定要 ~57–73s，这就是启动日志里 `moe-cache 18.39 GiB` 那 73s 的来源。
+#   内部盘（YMTC NVMe）写入实测 1269 MB/s，同一段文件读到页面缓存后复读 6716 MB/s。
+#   所以这里只做两件事，都在插件内部、不改启动器、不改引擎参数口径：
+#   1) 显存回收等待分段化：不再一上来就空等 240s 再报「显存不够」；
+#      超时就按「现场真实空闲」算预算直接起（引擎不会再去抢满 22.6 GB）。
+#   2) 拉起前先把主分片顺序读进页面缓存：这段 I/O 与「等显存回收」全程并行，
+#      命中缓存后 moe-cache 阶段的磁盘读从 73s 掉到几秒。
+#: 首次等显储存量回收的秒数（上一档刚被杀时 WDDM 异步释放，通常 5–40s 内到位）
+SEPPIA_WAIT_FREE_S = float(os.environ.get("BSAI_SEPPIA_WAIT_FREE_S", "30") or 30)
+#: 重试轮的最长等待（超过就降预算直接起，绝不空等到 4 分钟再失败）
+SEPPIA_WAIT_FREE_MAX_S = float(os.environ.get("BSAI_SEPPIA_WAIT_FREE_MAX_S", "90") or 90)
+#: 降到多少 MiB 空闲就不再硬起（低于这条线起了也会被显存准入拒掉）
+SEPPIA_MIN_START_MIB = int(os.environ.get("BSAI_SEPPIA_MIN_START_MIB", "6144") or 6144)
+#: 页面缓存预热开关（0 关掉）
+SEPPIA_PREFETCH = ((os.environ.get("BSAI_SEPPIA_PREFETCH", "1") or "1").strip().lower()
+                   not in ("0", "off", "false", "no", "none"))
+#: 预热前要求的可用物理内存（GiB）：低于这条线说明引擎的 18.39 GiB pin 会把整机拖进换页
+SEPPIA_PREFETCH_MIN_FREE_GB = float(os.environ.get("BSAI_SEPPIA_PREFETCH_MIN_FREE_GB", "18") or 18)
+#: CUDA graph 捕获开关：开着解码快，但启动期要为 draft/commit 图做捕获；off 可换启动时间
+SEPPIA_CUDA_GRAPHS = (os.environ.get("BSAI_SEPPIA_CUDA_GRAPHS", "on") or "on").strip().lower()
+#: 草稿模型量化档（引擎 --quant drafter=int4|int8|bf16）；留空=引擎默认 int8/int4。
+#: bf16 省掉加载期的量化/换算，但草稿步更吃显存与算力。
+SEPPIA_QUANT_DRAFTER = (os.environ.get("BSAI_SEPPIA_QUANT_DRAFTER") or "").strip()
+#: 就绪后在后台把主分片重新写回页面缓存（下次切回来 moe-cache 直接走内存）。
+#: 只在「没人渲染」且内存够时做，避免和 ComfyUI 抢同一条 G 盘 USB 链路。
+SEPPIA_KEEPWARM = ((os.environ.get("BSAI_SEPPIA_KEEPWARM", "1") or "1").strip().lower()
+                   not in ("0", "off", "false", "no", "none"))
+
+
+def _free_ram_gib():
+    """可用物理内存（GiB）；拿不到返回 None，不猜。"""
+    try:
+        import ctypes
+
+        class _MS(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+        st = _MS()
+        st.dwLength = ctypes.sizeof(st)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            return None
+        return st.ullAvailPhys / float(1 << 30)
+    except Exception:
+        return None
 SEPPIA_DEFAULT_ALIAS = "qwen4-35b-a3b"
 SEPPIA_ENGINE_EXES = ("seppia.exe", "seppia")
 
@@ -7637,6 +7689,14 @@ class SeppiaManager:
     _model_ids = []
     _log_path = ""
     _active_quant = ""
+    #: 启动预热线程（把主分片灌进 Windows 页面缓存），与「等显存回收」并行
+    _prefetch_th = None
+    _prefetch_stop = None
+    _prefetch_total = 0
+    _prefetch_bytes = 0
+    _prefetch_state = ""
+    #: 就绪后的后台回填线程
+    _keepwarm_th = None
 
     # ---------- 引擎发现 ----------
     @classmethod
@@ -7853,6 +7913,12 @@ class SeppiaManager:
             args += ["--drafter", "mtp"]
         elif dft:
             args += ["--drafter", "dflash2", "--drafter-path", dft]
+        # 草稿模型量化档（启动提速：bf16 不走上台量化；int8/int4 省显存）
+        if SEPPIA_QUANT_DRAFTER and want in ("auto", "dflash2"):
+            args += ["--quant", f"drafter={SEPPIA_QUANT_DRAFTER}"]
+        # CUDA graph：默认开（解码快）；BSAI_SEPPIA_CUDA_GRAPHS=off 换启动时间
+        if SEPPIA_CUDA_GRAPHS in ("0", "off", "false", "no", "none"):
+            args += ["--cuda-graphs", "off"]
         return args
 
     @classmethod
@@ -8023,6 +8089,159 @@ class SeppiaManager:
             return None
 
     @classmethod
+    def _prefetch_targets(cls, gguf=None):
+        """要预热的文件：主分片（会被 moe-cache 整片 pin 进 host）+ 草稿模型权重。
+
+        PLE 表走 mmap 按需映射，预热 10.73 GiB 只会白占内存，不带进来。
+        """
+        out = []
+        gguf = gguf or cls.main_gguf()
+        if gguf and os.path.isfile(gguf):
+            out.append(gguf)
+        dft = cls.drafter_dir()
+        if dft and os.path.isdir(dft):
+            for name in sorted(os.listdir(dft)):
+                p = os.path.join(dft, name)
+                if name.lower().endswith((".safetensors", ".gguf", ".bin")) and os.path.isfile(p):
+                    out.append(p)
+        return out
+
+    @classmethod
+    def _prefetch_worker(cls, paths):
+        buf = bytearray(8 << 20)
+        view = memoryview(buf)
+        done = 0
+        try:
+            for p in paths:
+                if cls._prefetch_stop is not None and cls._prefetch_stop.is_set():
+                    break
+                try:
+                    with open(p, "rb", buffering=0) as fh:
+                        while cls._prefetch_stop is None or not cls._prefetch_stop.is_set():
+                            n = fh.readinto(view)
+                            if not n:
+                                break
+                            done += n
+                            cls._prefetch_bytes = done
+                except OSError:
+                    continue
+        finally:
+            cls._prefetch_state = ("done" if done >= cls._prefetch_total else "stopped")
+
+    @classmethod
+    def prefetch(cls, gguf=None):
+        """把主分片顺序读进 Windows 页面缓存（daemon 线程，可随时叫停）。"""
+        if not SEPPIA_PREFETCH:
+            return None
+        th = cls._prefetch_th
+        if th is not None and th.is_alive():
+            return th
+        paths = cls._prefetch_targets(gguf)
+        if not paths:
+            return None
+        try:
+            total = sum(os.path.getsize(p) for p in paths)
+        except OSError:
+            return None
+        # 内存不够就不预热：引擎自己要 pin 18.39 GiB 进 host，再拿 21 GiB 灌页面缓存会把整机拖进换页
+        free_gib = _free_ram_gib()
+        if free_gib is not None and free_gib < SEPPIA_PREFETCH_MIN_FREE_GB:
+            print(f"[BSAI-LLM-Strata] 跳过预热：可用内存只有 {free_gib:.1f} GiB"
+                  f"（门槛 {SEPPIA_PREFETCH_MIN_FREE_GB:.0f} GiB），交给引擎自己读")
+            return None
+        cls._prefetch_stop = threading.Event()
+        cls._prefetch_total = total
+        cls._prefetch_bytes = 0
+        cls._prefetch_state = "running"
+        th = threading.Thread(target=cls._prefetch_worker, args=(paths,),
+                              name="seppia-prefetch", daemon=True)
+        cls._prefetch_th = th
+        th.start()
+        print(f"[BSAI-LLM-Strata] Seppia 预热：{len(paths)} 个文件 / {total / (1 << 30):.2f} GiB 进页面缓存"
+              f"（与显存回收并行，命中后 moe-cache 阶段直接走内存）")
+        return th
+
+    @classmethod
+    def prefetch_progress(cls):
+        """(完成比例 0–1, 状态, 已读 GiB)"""
+        total = cls._prefetch_total or 0
+        if not total:
+            return 0.0, "off", 0.0
+        return (min(1.0, (cls._prefetch_bytes or 0) / total),
+                cls._prefetch_state or "idle",
+                (cls._prefetch_bytes or 0) / (1 << 30))
+
+    @classmethod
+    def keepwarm(cls, gguf=None):
+        """就绪后在后台把主分片重新写回 Windows 页面缓存。
+
+        为什么要这步：引擎起来时会把 18.39 GiB 专家表 pin 进 host RAM，这一步本身会把
+        刚读进来的页面缓存挤掉一部分；等用户下次「切走再切回」时 moe-cache 又得从 USB
+        重读 21 GiB（cold 48–73s）。趁模型正在用、没人渲染的空档把它读回缓存，
+        下次启动 moe-cache 只剩 8s 级拷贝。
+
+        三条退让线：没人渲染（GPU 利用率低）、内存够（≥ 门槛）、随时可被叫停。
+        """
+        import threading as _th
+
+        paths = cls._prefetch_targets(gguf)
+        if not paths:
+            return None
+
+        def _worker():
+            try:
+                time.sleep(8.0)  # 让首轮对话先跑起来，别跟 prefill 抢
+                free_gib = _free_ram_gib()
+                if free_gib is None or free_gib < SEPPIA_PREFETCH_MIN_FREE_GB:
+                    print(f"[BSAI-LLM-Strata] 跳过回填缓存：可用内存 {free_gib} GiB 不够")
+                    return
+                try:
+                    r = subprocess.run(["nvidia-smi", "--query-gpu=utilization.gpu",
+                                        "--format=csv,noheader,nounits"],
+                                       capture_output=True, timeout=10)
+                    util = int(float((r.stdout or b"0").decode("utf-8", "replace").strip().splitlines()[0]))
+                except Exception:
+                    util = 0
+                if util >= 25:
+                    print(f"[BSAI-LLM-Strata] 跳过回填缓存：显卡利用率 {util}%（有人在渲染，不抢 G 盘）")
+                    return
+                total = 0
+                got = 0
+                t0 = time.time()
+                for p in paths:
+                    try:
+                        total += os.path.getsize(p)
+                    except OSError:
+                        pass
+                for p in paths:
+                    try:
+                        with open(p, "rb", buffering=0) as fh:
+                            while True:
+                                buf = fh.read(8 << 20)
+                                if not buf:
+                                    break
+                                got += len(buf)
+                    except OSError:
+                        continue
+                print(f"[BSAI-LLM-Strata] 回填缓存完成：{got / (1 << 30):.2f} GiB / {time.time() - t0:.1f}s"
+                      f"（下次切回本档 moe-cache 直接走内存）")
+            except Exception as e:
+                print(f"[BSAI-LLM-Strata] 回填缓存异常（忽略）: {e}")
+
+        th = _th.Thread(target=_worker, name="seppia-keepwarm", daemon=True)
+        th.start()
+        cls._keepwarm_th = th
+        return th
+
+    @classmethod
+    def _prefetch_stop_wait(cls):
+        if cls._prefetch_stop is not None:
+            cls._prefetch_stop.set()
+        th = cls._prefetch_th
+        if th is not None and th.is_alive():
+            th.join(timeout=2.0)
+
+    @classmethod
     def _wait_gpu_free(cls, want_mib=None, timeout=240.0):
         """等显存真的回收再加载；等不到就明确说不够。
 
@@ -8035,16 +8254,27 @@ class SeppiaManager:
         """
         want = int(want_mib or os.environ.get("BSAI_SEPPIA_MIN_FREE_MIB", "20000") or 20000)
         deadline = time.time() + timeout
+        t0 = time.time()
         last = None
-        while time.time() < deadline:
+        next_note = 10.0
+        while True:
             free = cls._gpu_free_mib()
             if free is None:
                 return None
             last = free
             if free >= want:
                 return free
-            time.sleep(5)
-        return last
+            elapsed = time.time() - t0
+            if time.time() >= deadline:
+                return last
+            # 等的这段时间正好给预热用：报进度，别让用户看着页面干等
+            if elapsed >= next_note:
+                pct, st, gb = cls.prefetch_progress()
+                print(f"[BSAI-LLM-Strata] 等显存回收 {int(elapsed)}s/{int(timeout)}s"
+                      f"（现空闲 {free} MiB / 需要 {want} MiB）；预热 {gb:.1f} GiB"
+                      f"（{pct * 100:.0f}% {st}）")
+                next_note += 15.0
+            time.sleep(2.0)
 
     @classmethod
     def ensure_running(cls, ctx=None, wait_timeout=1800):
@@ -8076,13 +8306,35 @@ class SeppiaManager:
 
         ok = False
         detail = ""
+        want = int(os.environ.get("BSAI_SEPPIA_MIN_FREE_MIB", "20000") or 20000)
+        min_start = int(SEPPIA_MIN_START_MIB)
+        # 只有「真要等显存回收」时才预热：这段时间本来就没活干。
+        # 显存一次到位（不用等）就不预热——否则只是和引擎抢同一条 USB 链路。
+        free_now = cls._gpu_free_mib()
+        if free_now is not None and free_now < want:
+            cls.prefetch(gguf)
         for attempt in (1, 2):
-            free = cls._wait_gpu_free(timeout=240.0 if attempt == 1 else 120.0)
-            want = int(os.environ.get("BSAI_SEPPIA_MIN_FREE_MIB", "20000") or 20000)
-            if attempt == 1 and free is not None and free < want:
-                return False, (f"显存不够：当前只有 {free} MiB 空闲，Seppia 至少要 {want} MiB。"
-                               f"先停掉正在渲染的 ComfyUI 或其它引擎，再切这一档。")
-            args = cls.build_argv(ctx=ctx)
+            wait_s = SEPPIA_WAIT_FREE_S if attempt == 1 else SEPPIA_WAIT_FREE_MAX_S
+            free = cls._wait_gpu_free(timeout=wait_s)
+            budget_mib = None
+            if free is not None and free < want:
+                if free < min_start:
+                    cls._prefetch_stop_wait()
+                    return False, (f"显存不够：当前只有 {free} MiB 空闲，Seppia 至少要 {min_start} MiB 才能起。"
+                                   f"先停掉正在渲染的 ComfyUI 或其它引擎，再切这一档。")
+                # 不再空等到 240s 再报错：按现场真实空闲算预算直接起，
+                # 少驻留几层专家总比「5 分钟什么都没发生」强。
+                budget_mib = free - int(os.environ.get("BSAI_SEPPIA_VRAM_RESERVE_MIB", "2048") or 2048)
+                print(f"[BSAI-LLM-Strata] 显存没回收到 {want} MiB（现 {free} MiB），"
+                      f"不等了：按现场空闲降预算直接起（--vram-budget {max(0, budget_mib) // 1024}gb）")
+            args = cls.build_argv(ctx=ctx, vram_budget_mib=budget_mib)
+            # 起引擎前收掉预热线程：能藏的已经藏进页面缓存了，剩下交给引擎自己读，
+            # 两边同时读同一条 USB 链路只会互相拖慢（且会多占 21 GiB 页面缓存）。
+            pct, _st, gb = cls.prefetch_progress()
+            if cls._prefetch_th is not None and cls._prefetch_th.is_alive():
+                cls._prefetch_stop_wait()
+                print(f"[BSAI-LLM-Strata] 预热收线：已读 {gb:.1f} GiB（{pct * 100:.0f}%），"
+                      f"这部分 moe-cache 阶段直接走内存")
             with cls._lock:
                 print(f"[BSAI-LLM-Strata] Seppia 启动（第 {attempt} 次）: {' '.join(args)}")
                 print(f"[BSAI-LLM-Strata] Seppia 日志: {cls._log_path}")
@@ -8142,12 +8394,16 @@ class SeppiaManager:
             return False, detail or cls._last_error or "seppia 未就绪"
         cls.models()
         cls._ensure_proxy()
+        # 就绪后趁没人渲染，把主分片回填页面缓存 → 下次切回来 moe-cache 直接走内存
+        if SEPPIA_KEEPWARM:
+            cls.keepwarm(gguf)
         return True, (f"seppia 就绪 @{SEPPIA_PORT}"
                       f"（quant={cls._active_quant}, kv={SEPPIA_KV_QUANT},"
                       f" drafter={cls.drafter_label()}）")
 
     @classmethod
     def stop(cls):
+        cls._prefetch_stop_wait()
         proc, cls._proc = cls._proc, None
         if proc is not None and proc.poll() is None:
             try:
