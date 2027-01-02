@@ -1,54 +1,67 @@
 {
   "schema": 1,
-  "checked_at": "2027-01-01 00:37:42",
+  "checked_at": "2027-01-02 18:18:05",
   "feed": {
-    "app": "0.2.48",
-    "control": "0.1.100",
+    "app": "0.2.49",
+    "control": "0.1.101",
     "engine": "0.1.97",
     "shapes": {
       "dsv41": "0.1.99",
-      "glimmer": "0.1.99",
+      "glimmer": "0.1.101",
       "hy4": "0.1.100",
-      "inkling2": "0.1.99",
+      "inkling2": "0.1.101",
       "ling32": "0.1.99",
-      "nemochonk": "0.1.100",
-      "q4_lite": "0.1.100"
+      "nemochonk": "0.1.101",
+      "q4_lite": "0.1.101"
     },
     "dsv41": "0.1.99"
   },
   "roles": {
     "main": {
-      "control_dir": "Strata-0.1.100",
-      "control": "0.1.100",
+      "control_dir": "Strata-0.1.101",
+      "control": "0.1.101",
       "deepseek_supported": true
     },
     "q4s": {
-      "control_dir": "Strata-0.1.100",
-      "control": "0.1.100",
+      "control_dir": "Strata-0.1.101",
+      "control": "0.1.101",
       "deepseek_supported": true
     },
     "deepseek": {
-      "control_dir": "Strata-0.1.100",
-      "control": "0.1.100",
+      "control_dir": "Strata-0.1.101",
+      "control": "0.1.101",
       "deepseek_supported": true
     }
   },
   "actions": [
-    "q4_lite 引擎 0.1.100 → engines\\shapes\\q4_lite\\engine\\0.1.100-windows-x86_64-cuda-cuda13",
-    "补丁 Strata-0.1.100: server.py 视觉上报: 已打过",
-    "补丁 Strata-0.1.89: server.py 视觉上报: 已打过",
-    "补丁 Strata-0.1.92: server.py 视觉上报: 已打过",
-    "补丁 Strata-0.1.93: server.py 视觉上报: 已打过",
-    "补丁 Strata-0.1.94: server.py 视觉上报: 已打过",
-    "补丁 Strata-0.1.96: server.py 视觉上报: 已打过",
-    "补丁 Strata-0.1.97: server.py 视觉上报: 已打过",
-    "补丁 Strata-0.1.98: server.py 视觉上报: 已打过",
-    "补丁 Strata-0.1.99: server.py 视觉上报: 已打过"
+    "q4_lite 引擎 0.1.101 → engines\\shapes\\q4_lite\\engine\\0.1.101-windows-x86_64-cuda-cuda13",
+    "glimmer 引擎 0.1.101 → engines\\shapes\\glimmer\\engine\\0.1.101-windows-x86_64-cuda-cuda13",
+    "hy4 引擎 0.1.100 → engines\\shapes\\hy4\\engine\\0.1.100-windows-x86_64-cuda-cuda13",
+    "nemochonk 引擎 0.1.101 → engines\\shapes\\nemochonk\\engine\\0.1.101-windows-x86_64-cuda-cuda13",
+    "主档引擎绑定: strata-iq3_xxs.json → ..\\engines\\engine\\0.1.97-windows-x86_64-cuda-cuda13\\strata.exe",
+    "dsv41 0.1.99 → Strata\\engine-dsv41\\0.1.99-windows-x86_64-cuda-cuda13",
+    "补丁 Strata-0.1.100: server.py 视觉上报: 已打过，serve PAGE_CSP 画布放行: 已打过，serve 画布启动器: 钩子已打过 v2",
+    "补丁 Strata-0.1.101: server.py 视觉上报: 已打过，serve PAGE_CSP 画布放行: 已打过，serve 画布启动器: 钩子已打过 v2",
+    "补丁 Strata-0.1.89: server.py 视觉上报: 已打过，serve PAGE_CSP 画布放行: 已打过，serve 画布启动器: bsai_canvas_launch.py、钩子已打过 v2",
+    "补丁 Strata-0.1.92: server.py 视觉上报: 已打过，serve PAGE_CSP 画布放行: 已打过，serve 画布启动器: bsai_canvas_launch.py、钩子已打过 v2",
+    "补丁 Strata-0.1.93: server.py 视觉上报: 已打过，serve PAGE_CSP 画布放行: 已打过，serve 画布启动器: bsai_canvas_launch.py、钩子已打过 v2",
+    "补丁 Strata-0.1.94: server.py 视觉上报: 已打过，serve PAGE_CSP 画布放行: 已打过，serve 画布启动器: bsai_canvas_launch.py、钩子已打过 v2",
+    "补丁 Strata-0.1.96: server.py 视觉上报: 已打过，serve PAGE_CSP 画布放行: 已打过，serve 画布启动器: bsai_canvas_launch.py、钩子已打过 v2",
+    "补丁 Strata-0.1.97: server.py 视觉上报: 已打过，serve PAGE_CSP 画布放行: 已打过，serve 画布启动器: bsai_canvas_launch.py、钩子已打过 v2",
+    "补丁 Strata-0.1.98: server.py 视觉上报: 已打过，serve PAGE_CSP 画布放行: 已打过，serve 画布启动器: bsai_canvas_launch.py、钩子已打过 v2",
+    "补丁 Strata-0.1.99: server.py 视觉上报: 已打过，serve PAGE_CSP 画布放行: 已打过，serve 画布启动器: bsai_canvas_launch.py、钩子已打过 v2",
+    "根目录补丁: 换回正本 Strata/bsai_model_manager.py（现网 193490 B / 补丁 198552 B）"
   ],
   "controls": [
     {
       "dir": "Strata-0.1.100",
       "version": "0.1.100",
+      "kind": "bundle",
+      "deepseek": true
+    },
+    {
+      "dir": "Strata-0.1.101",
+      "version": "0.1.101",
       "kind": "bundle",
       "deepseek": true
     },

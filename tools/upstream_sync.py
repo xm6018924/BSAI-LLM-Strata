@@ -70,6 +70,11 @@ CSP_MARKER = "# BSAI: canvas frame-src"
 CANVAS_MARKER = "# BSAI: canvas launcher"
 CANVAS_SRC = "serve-bsai_canvas_launch.py"
 LAUNCHER_DEFAULT = ".\\BSAI Super Canvas超级画布.bat"   # BSAI Super Canvas 专用启动器，相对 kano 整合包根
+# 校验只能按「补丁源码里的写法」比对：源文件里写的是 ".\\BSAI ..."（两个字符的转义）
+# 与 127.0.0.1:8181，拿 LAUNCHER_DEFAULT 的字符串值去 in 源码文本永远为 False，
+# 会让 10 个 control 全部误报「画布自动启动未打」。
+LAUNCHER_SRC_HINT = "BSAI Super Canvas超级画布.bat"
+CANVAS_URL_SRC_HINT = "127.0.0.1:8181"
 
 
 # --------------------------------------------------------------------------------------------------- 小工具
@@ -590,6 +595,8 @@ def bind_main_engine(engine_dir: Path) -> list[str]:
         return [f"跳过：{exe} 不存在"]
     manager_dir = ROOT / "Strata"
     rel = os.path.relpath(exe, manager_dir)
+    vis = engine_dir / "strata-vision.exe"
+    rel_vis = os.path.relpath(vis, manager_dir) if vis.is_file() else ""
     changed = []
     for cfg_path in sorted(manager_dir.glob("strata-*.json")):
         low = cfg_path.name.lower()
@@ -605,14 +612,86 @@ def bind_main_engine(engine_dir: Path) -> list[str]:
             continue
         if str(cfg.get("exe") or "").startswith("component:"):
             continue
-        if str(cfg.get("exe") or "") == rel:
+        dirty = False
+        if str(cfg.get("exe") or "") != rel:
+            cfg["exe"] = rel
+            dirty = True
+        # vision 侧车一起对齐：只改 exe 会让 vision 还指向上一个版本的目录（该目录删掉后就是隐性缺件）
+        vision = cfg.get("vision")
+        if (rel_vis and isinstance(vision, dict)
+                and str(vision.get("exe") or "") not in ("", rel_vis)
+                and not str(vision.get("exe") or "").startswith("component:")):
+            vision["exe"] = rel_vis
+            dirty = True
+        if not dirty:
             continue
         backup = cfg_path.with_suffix(cfg_path.suffix + ".bak_before_engine_bind")
         if not backup.exists():
             backup.write_bytes(cfg_path.read_bytes())
-        cfg["exe"] = rel
         cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=4), encoding="utf-8")
         changed.append(f"{cfg_path.name} → {rel}")
+    return changed
+
+
+def _newest_shape_ver(shape: str) -> str:
+    eng = ROOT / "engines" / "shapes" / shape / "engine"
+    if not eng.is_dir():
+        return ""
+    vers = [d.name for d in eng.iterdir() if d.is_dir() and (d / "strata.exe").is_file()]
+    return max(vers, key=ver_tuple, default="")
+
+
+def bind_shape_runs() -> list[str]:
+    """把「exe 直接指到 engines\\shapes\\<shape>\\engine\\<ver>\\strata.exe」的 run config
+    重绑到该形状的**最新已装版本**（8086 的 `strata-q4-run-8086.json` 就是这种）。
+
+    只改 exe / vision.exe / lib_dirs 里同一段版本目录名，args 与其它字段一律不动；
+    主引擎、deepseek 与 component: 形式的 config 都不碰。
+    """
+    manager_dir = ROOT / "Strata"
+    changed = []
+    cfg_paths = sorted(manager_dir.glob("strata-*.json")) + sorted(ROOT.glob("strata-*.json"))
+    for cfg_path in cfg_paths:
+        low = cfg_path.name.lower()
+        if "deepseek" in low or ".bak" in low:
+            continue
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+        except Exception:                 # noqa: BLE001
+            continue
+        exe = str(cfg.get("exe") or "")
+        if exe.startswith("component:") or "\\shapes\\" not in exe:
+            continue
+        parts = exe.split("\\")
+        try:
+            i = parts.index("engines")
+        except ValueError:
+            continue
+        if len(parts) < i + 5 or parts[i + 1] != "shapes" or parts[i + 3] != "engine":
+            continue
+        shape, old = parts[i + 2], parts[i + 4]
+        new = _newest_shape_ver(shape)
+        if not new or new == old:
+            continue
+
+        def swap(value) -> str:
+            ps = str(value).split("\\")
+            if (len(ps) > i + 4 and ps[i + 1] == "shapes" and ps[i + 2] == shape
+                    and ps[i + 3] == "engine" and ps[i + 4] == old):
+                ps[i + 4] = new
+            return "\\".join(ps)
+
+        cfg["exe"] = swap(cfg["exe"])
+        vision = cfg.get("vision")
+        if isinstance(vision, dict) and vision.get("exe"):
+            vision["exe"] = swap(vision["exe"])
+        if isinstance(cfg.get("lib_dirs"), list):
+            cfg["lib_dirs"] = [swap(x) for x in cfg["lib_dirs"]]
+        backup = cfg_path.with_suffix(cfg_path.suffix + ".bak_before_shape_bind")
+        if not backup.exists():
+            backup.write_bytes(cfg_path.read_bytes())
+        cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=4), encoding="utf-8")
+        changed.append(f"{cfg_path.name} {shape} {old} → {new}")
     return changed
 
 
@@ -842,6 +921,11 @@ def cmd_apply(args) -> int:
         for note in bind_main_engine(best_main["path"]):
             log("主档引擎绑定: " + note)
             actions.append("主档引擎绑定: " + note)
+        # 形状档自己的 run config（8086 的 q4_lite 等）不归主引擎管，单独跟到该形状最新版，
+        # 否则升完 q4_lite 0.1.101 后 8086 还指着 0.1.100 的旧目录。
+        for note in bind_shape_runs():
+            log("形状档引擎绑定: " + note)
+            actions.append("形状档引擎绑定: " + note)
 
     # 4) dsv41（默认不动：DeepSeek 档由旧 control 托管，引擎升不升都可能影响 8083）
     #    0.2.39 起 DeepSeek 引擎走 shape_engines[shape=dsv41]（0.1.91→0.1.94），
@@ -946,8 +1030,9 @@ def cmd_verify(args) -> int:
             checks.append((f"{c['dir']} 画布 frame-src 放行", has_csp,
                            "已打" if has_csp else "未打（工作台 BSAI 画布会「已阻止此内容」）"))
             bcl = c["path"] / "serve" / "bsai_canvas_launch.py"
+            bcl_txt = bcl.read_text(encoding="utf-8", errors="replace") if bcl.is_file() else ""
             has_bcl = (bcl.is_file() and CANVAS_MARKER in txt
-                       and LAUNCHER_DEFAULT in bcl.read_text(encoding="utf-8", errors="replace"))
+                       and LAUNCHER_SRC_HINT in bcl_txt and CANVAS_URL_SRC_HINT in bcl_txt)
             checks.append((f"{c['dir']} 画布自动启动 ComfyUI", has_bcl,
                            "已打（相对路径启动器）" if has_bcl else "未打（点开画布不会自动起 ComfyUI）"))
         elif not has_marker:
