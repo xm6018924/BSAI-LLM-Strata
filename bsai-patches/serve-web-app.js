@@ -1685,9 +1685,14 @@ function modelPortOf(model) {
 function paintModelState(model, force) {
   const m = model || null;
   const text = m ? labelOf(m) : "管理服务未运行";
+  // 当前停在哪个页面：非对话页（如 BSAI Super Canvas）时模型档位不再用蓝底高亮，
+  // 否则左栏导航和底下模型列表两处都在「亮」，看起来像选中的是模型而不是页面。
+  const quiet = !!(BSAI_PAGE.current && BSAI_PAGE.current !== "chat");
   // 3 秒一次轮询，状态没变就别重写 DOM（否则会把下拉项上的 hover 高亮抹掉）
-  if (!force && m === MODEL_STATE.current && text === paintModelState._lastText) return;
+  if (!force && m === MODEL_STATE.current && text === paintModelState._lastText
+      && quiet === paintModelState._lastQuiet) return;
   paintModelState._lastText = text;
+  paintModelState._lastQuiet = quiet;
   MODEL_STATE.current = m;
   MODEL_STATE.at = Date.now();
   const bottom = document.getElementById("bsai-current-model");
@@ -1699,9 +1704,9 @@ function paintModelState(model, force) {
   if (status) status.textContent = `Current model: ${text}`;
   document.querySelectorAll(".bsai-quick-model").forEach(el => {
     const on = !!model && el.dataset.model === model;
-    el.style.background = on ? "rgba(0,212,255,0.15)" : "rgba(255,255,255,0.06)";
-    el.style.borderColor = on ? "rgba(0,212,255,0.3)" : "rgba(255,255,255,0.1)";
-    el.style.color = on ? "#00d4ff" : "#ccc";
+    el.style.background = on && !quiet ? "rgba(0,212,255,0.15)" : "rgba(255,255,255,0.06)";
+    el.style.borderColor = on && !quiet ? "rgba(0,212,255,0.3)" : "rgba(255,255,255,0.1)";
+    el.style.color = on && !quiet ? "#00d4ff" : "#ccc";
   });
   document.querySelectorAll(".bsai-dd-item").forEach(el => {
     const on = !!model && el.dataset.model === model;
@@ -1710,6 +1715,21 @@ function paintModelState(model, force) {
     el.style.fontWeight = on ? "600" : "400";
   });
 }
+
+// 当前页面（左栏导航口径）。写在这里是因为 paintModelState / 侧栏 / 画布都要读它。
+const BSAI_PAGE = { current: "chat" };
+
+// 把左栏某一项点亮，其余归零。以前只有 click 时才点，刷新/带参进来就一个都不亮。
+function setMenuActive(page) {
+  document.querySelectorAll(".bsai-menu-item").forEach(i => {
+    const on = i.dataset.page === page;
+    i.classList.toggle("active", on);
+    i.style.background = on ? "rgba(0, 212, 255, 0.15)" : "transparent";
+    i.style.color = on ? "#00d4ff" : "#ccc";
+  });
+  BSAI_PAGE.current = page || "chat";
+}
+
 
 function highlightCurrentModel(model) { paintModelState(model); }
 
@@ -2307,17 +2327,34 @@ function startModelStatePolling() {
   window.addEventListener("focus", () => loadCurrentModel(true));
 }
 
+// 入口参数：启动器/中转页跳过来时带 ?page=canvas，直接落到 BSAI Super Canvas 并点亮左栏那一项
+function applyInitialPage() {
+  let page = "chat";
+  try {
+    // index.html 顶部先存了一份快照（上游 showTab 会 replaceState 洗掉查询串）
+    let p = (window.__BSAI_ENTRY_PAGE || "").trim();
+    if (!p) p = (new URLSearchParams(location.search).get("page") || "").trim();
+    if (!p) p = (new URLSearchParams(location.search).get("bsai_page") || "").trim();
+    if (p) page = p;
+  } catch (e) {}
+  const item = document.querySelector('.bsai-menu-item[data-page="' + page + '"]');
+  if (item) item.click();
+  else setMenuActive("chat");
+}
+
 // Init when DOM ready
 if (document.readyState === "loading") {
   document.addEventListener("DOMContentLoaded", () => {
     initBottomModelSwitcher();
     initBsaiSidebar();
     startModelStatePolling();
+    applyInitialPage();
   });
 } else {
   initBottomModelSwitcher();
   initBsaiSidebar();
   startModelStatePolling();
+  applyInitialPage();
 }
 
 // ===== BSAI Super Canvas超级画布（超级 ComfyUI 画布）=====
@@ -2481,16 +2518,10 @@ function initBsaiSidebar() {
   
   menuItems.forEach(item => {
     item.addEventListener("click", () => {
-      // Remove active from all
-      menuItems.forEach(i => {
-        i.classList.remove("active");
-        i.style.background = "transparent";
-        i.style.color = "#ccc";
-      });
-      // Add active to current
-      item.classList.add("active");
-      item.style.background = "rgba(0, 212, 255, 0.15)";
-      item.style.color = "#00d4ff";
+      // 点亮的只有左栏这一项（canvas 就是 BSAI Super Canvas，其它页同理）
+      setMenuActive(item.dataset.page);
+      // 换了页面，模型档位的高亮口径（对话页才用蓝底）要跟着重算
+      paintModelState(MODEL_STATE.current, true);
       
       const page = item.dataset.page;
       console.log("Switch to page:", page);

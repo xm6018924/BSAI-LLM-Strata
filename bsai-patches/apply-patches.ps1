@@ -1,4 +1,4 @@
-# 把 bsai-patches\ 里的补丁回写到现网文件。
+﻿# 把 bsai-patches\ 里的补丁回写到现网文件。
 # Strata 升级/重装/换电脑后用：  pwsh -File .\apply-patches.ps1
 # 加 -Check  只比对不写入，用来确认现网是否已经是最新补丁（退出码 1 = 有漂移）。
 # 加 -Update 把「我们自己改在现网上的文件」存回 bsai-patches（只在本机改完、准备升上游前用）。

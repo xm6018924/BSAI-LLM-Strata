@@ -7,6 +7,9 @@
 <meta http-equiv="Pragma" content="no-cache">
 <meta http-equiv="Expires" content="0">
 <title>BSAI Workbench</title>
+<!-- BSAI: 入口参数快照。上游的 showTab() 会 history.replaceState 把 ?page= 洗掉，
+     app.js 里判断「进来该落在哪一页」必须在它之前先记下来。 -->
+<script>window.__BSAI_ENTRY_PAGE=(function(){try{return (new URLSearchParams(location.search).get("page")||"").trim()}catch(e){return ""}})();</script>
 <link rel="icon" href="web/bsai-logo.png?v=bsai" type="image/png">
 <link rel="stylesheet" href="web/tokens.css?v=bsai">
 <link rel="stylesheet" href="web/components.css?v=bsai">
@@ -921,6 +924,6 @@
 <div class="scrim" id="scrim" hidden></div>
 <div class="st-toasts" id="toasts" aria-live="polite"></div>
 </div><!-- End of main content wrapper -->
-<script src="web/app.js?v=bsai12"></script>
+<script src="web/app.js?v=bsai14"></script>
 </body>
 </html>
