@@ -1728,6 +1728,13 @@ function setMenuActive(page) {
     i.style.color = on ? "#00d4ff" : "#ccc";
   });
   BSAI_PAGE.current = page || "chat";
+  // 地址栏跟着当前页走：在画布页刷新后还在画布页，切回对话页就把 ?page= 去掉
+  try {
+    if (location.protocol === "http:" || location.protocol === "https:") {
+      const want = (!page || page === "chat") ? location.pathname : location.pathname + "?page=" + encodeURIComponent(page);
+      if (location.pathname + location.search !== want) history.replaceState(null, "", want);
+    }
+  } catch (e) {}
 }
 
 
@@ -2417,6 +2424,7 @@ async function canvasEnsureFrame() {
   const cfg = await canvasConfig();
   const u = (((input && input.value) || canvasUrlStored()).trim()) || (cfg.url || CANVAS_DEFAULT_URL);
   canvasStatus("检测 " + u + " …");
+  canvasShowBoot("ComfyUI（" + u + "）正在启动，画布就绪后自动进入…");
   if (await canvasProbe(u)) {
     canvasStatus("已连接 " + u);
     frame.src = canvasFlaggedUrl(u);
@@ -2460,7 +2468,50 @@ function loadCanvasFrame() {
   if (!frame) return;
   const u = (((input && input.value) || canvasUrlStored()).trim()) || CANVAS_DEFAULT_URL;
   canvasStatus("载入 " + u);
+  canvasShowBoot("ComfyUI（" + u + "）正在载入画布…");
   frame.src = canvasFlaggedUrl(u);
+}
+
+// ComfyUI 前端 mount 要 30~60 秒（要加载上百个自定义节点），这段时间 iframe 里只有 Comfy
+// 水印，看着就像"起不来"。这里在画布页盖一层带 logo 的等待提示，画布插件用 postMessage
+// 报 bsai-canvas-ready 后再揭开；揭开后每次重新载入 iframe 会再盖上。
+function canvasBootEl() {
+  const view = document.getElementById("view-canvas");
+  if (!view) return null;
+  let boot = document.getElementById("canvas-boot");
+  if (!boot) {
+    boot = document.createElement("div");
+    boot.id = "canvas-boot";
+    boot.style.cssText = "position:absolute;inset:0;z-index:9;display:flex;flex-direction:column;" +
+      "align-items:center;justify-content:center;gap:14px;background:rgba(13,16,22,.94);" +
+      "color:#e6edf3;font:14px/1.6 system-ui,'Microsoft YaHei',sans-serif;text-align:center;padding:24px";
+    boot.innerHTML =
+      '<img src="web/bsai-logo.png" alt="BSAI" style="width:84px;height:84px;border-radius:20px;' +
+      "box-shadow:0 0 28px rgba(0,212,255,.3)\">" +
+      '<div style="font-size:18px;font-weight:600;color:#00d4ff">BSAI Super Canvas 超级画布</div>' +
+      '<div id="canvas-boot-msg" style="max-width:480px;color:#a8b3c1">ComfyUI（本机 8181）正在启动，画布就绪后自动进入…</div>' +
+      '<div style="color:#6b7684;font-size:12px">首次启动要 30~60 秒：上百个自定义节点要逐个加载，进度只打在控制台</div>';
+    view.appendChild(boot);
+    if (getComputedStyle(view).position === "static") view.style.position = "relative";
+  }
+  return boot;
+}
+
+function canvasShowBoot(msg) {
+  const boot = canvasBootEl();
+  if (!boot) return;
+  boot.style.display = "flex";
+  boot.style.opacity = "1";
+  const m = document.getElementById("canvas-boot-msg");
+  if (m && msg) m.textContent = msg;
+}
+
+function canvasHideBoot() {
+  const boot = document.getElementById("canvas-boot");
+  if (!boot || boot.style.display === "none") return;
+  boot.style.transition = "opacity .3s";
+  boot.style.opacity = "0";
+  setTimeout(() => { boot.style.display = "none"; }, 320);
 }
 
 function mountCanvasPage() {
@@ -2495,6 +2546,19 @@ function mountCanvasPage() {
     });
     frame.addEventListener("load", () => canvasStatus("已连接 " + (input.value || "")));
     frame.addEventListener("error", () => canvasStatus("载入失败：确认 ComfyUI 已启动"));
+    // 画布插件就绪信号 → 揭掉等待遮罩；父页再回 ping 一次，防止信号早于监听到达
+    window.addEventListener("message", (ev) => {
+      const d = ev.data || {};
+      if (!d || d.type !== "bsai-canvas-ready") return;
+      canvasHideBoot();
+      canvasStatus("画布已就绪 " + (d.href || ""));
+    });
+    mountCanvasPage.bootPoll = setInterval(() => {
+      const boot = document.getElementById("canvas-boot");
+      if (!boot || boot.style.display === "none") return;
+      const f = document.getElementById("canvas-frame");
+      try { if (f && f.contentWindow) f.contentWindow.postMessage({ type: "bsai-canvas-ping" }, "*"); } catch (e) {}
+    }, 2000);
     const start = document.getElementById("canvas-start");
     if (start) start.addEventListener("click", () => { canvasStatus("手动启动 ComfyUI …"); canvasEnsureFrame(); });
     // 工作台页面的 CSP（PAGE_CSP）在旧版里是 frame-src 'none'，iframe 会被挡成「已阻止此内容」；
