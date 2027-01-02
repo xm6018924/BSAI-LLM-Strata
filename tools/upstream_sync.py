@@ -66,6 +66,10 @@ VARIANT = os.environ.get("BSAI_STRATA_VARIANT", "cuda13")
 # BSAI 的补丁源：改动这 4 个文件后，apply 会把它们回写到每个 control 目录
 WEB_FILES = ("serve-web-app.js", "serve-web-index.html", "serve-web-bsai-logo.png")
 NATIVE_MARKER = "# BSAI: native vision advertising"
+CSP_MARKER = "# BSAI: canvas frame-src"
+CANVAS_MARKER = "# BSAI: canvas launcher"
+CANVAS_SRC = "serve-bsai_canvas_launch.py"
+LAUNCHER_DEFAULT = ".\\BSAI Super Canvas超级画布.bat"   # BSAI Super Canvas 专用启动器，相对 kano 整合包根
 
 
 # --------------------------------------------------------------------------------------------------- 小工具
@@ -456,6 +460,125 @@ def native_patch(server_py: Path, in_use: bool = True) -> tuple[bool, str]:
     return True, f"已打 {hit} 处"
 
 
+def csp_patch(control: Path) -> tuple[bool, str]:
+    """给 serve/server_parts/engines.py 的 PAGE_CSP 打幂等补丁：frame-src 只放行本机地址。
+
+    上游原本是 `PAGE_CSP = "frame-src 'none'"`（挡聊天预览帧导航到外网）。工作台的「BSAI Super Canvas超级画布」页
+    要在工作台里 iframe 嵌本机 ComfyUI（默认 http://127.0.0.1:8181/），被 'none' 挡成
+    「已阻止此内容，请与网站所有者联系以解决此问题」。放行 127.0.0.1 / localhost 的任意端口，
+    外网照旧不许，预览帧防导航的原意不变。改完必须重启 serve 进程才生效（CSP 是启动时读的常量）。
+    """
+    p = control / "serve" / "server_parts" / "engines.py"
+    if not p.is_file():
+        return False, "没有 serve/server_parts/engines.py（版式较老，PAGE_CSP 可能还在 server.py 里）"
+    try:
+        text = p.read_text(encoding="utf-8")
+    except OSError as e:
+        return False, f"读取失败 {e}"
+    if CSP_MARKER in text:
+        # `http://[::1]:*` 不是合法 CSP source（浏览器会忽略并报 “invalid source”），早期版本写进去过，顺手修掉
+        if "http://[::1]:*" in text:
+            try:
+                p.write_text(text.replace(" http://[::1]:*", ""), encoding="utf-8")
+            except OSError as e:
+                return False, f"写入失败 {e}"
+            return True, "已去掉非法 [::1] 源（重启 serve 生效）"
+        return True, "已打过"
+    old = 'PAGE_CSP = "frame-src \'none\'"'
+    if old not in text:
+        return False, "PAGE_CSP 锚点不认识（上游又变了），需人工确认"
+    new = ('PAGE_CSP = "frame-src \'self\' http://127.0.0.1:* http://localhost:*"'
+           "   " + CSP_MARKER)
+    try:
+        p.write_text(text.replace(old, new, 1), encoding="utf-8")
+    except OSError as e:
+        return False, f"写入失败 {e}"
+    return True, "已打 1 处（重启 serve 生效）"
+
+
+def canvas_launch_patch(control: Path) -> tuple[bool, str]:
+    """把「点开 BSAI Super Canvas超级画布 就按相对路径启动器拉起 ComfyUI」装进 serve。
+
+    两部分：
+      1) serve/bsai_canvas_launch.py —— 正本在 bsai-patches/serve-bsai_canvas_launch.py，
+         默认 LAUNCHER = ".\\BSAI Super Canvas超级画布.bat"、CANVAS_URL = 8181，
+         相对路径的基准是「往上找得到这个 bat 的那层目录」（kano 整合包根），跟进程 cwd 无关。
+      2) serve/server.py 的 do_GET / _post 各插一句带 CANVAS_MARKER 的钩子，命中 /api/bsai/canvas/*
+         就交给上面那个模块回包，未命中返回 False 继续走上游逻辑。
+    锚点用两处各不相同的上下文，避免误伤第 11522 行那句同类 path 赋值。
+    """
+    global CANVAS_MARKER
+    serve = control / "serve"
+    src = PATCHES / CANVAS_SRC
+    notes = []
+    if not src.is_file():
+        return False, "补丁本缺 serve-bsai_canvas_launch.py"
+    if not serve.is_dir():
+        return False, "没有 serve 目录"
+    mod = serve / "bsai_canvas_launch.py"
+    if (not mod.is_file()) or sha256_file(mod) != sha256_file(src):
+        shutil.copy2(src, mod)
+        notes.append("bsai_canvas_launch.py")
+    sp = serve / "server.py"
+    if not sp.is_file():
+        return False, "没有 serve/server.py"
+    text = sp.read_text(encoding="utf-8")
+    # v2 钩子：模块按 __file__ 绝对路径加载，不依赖进程 sys.path（上游第 71-72 行把 ROOT 插到 path[0]，
+    # 直连 import 在有同名/顺序差异时会静默失败，表现就是 /api/bsai/canvas/* 全 404）。
+    hook = ('\n            try:                                                    ' + CANVAS_MARKER + '\n'
+            '                _bc = globals().get("_BSAI_CANVAS_LAUNCH")           ' + CANVAS_MARKER + '\n'
+            '                if _bc is None:                                      ' + CANVAS_MARKER + '\n'
+            '                    import importlib.util as _iu, os as _os, sys as _sys   ' + CANVAS_MARKER + '\n'
+            '                    _f = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "bsai_canvas_launch.py")   ' + CANVAS_MARKER + '\n'
+            '                    _s = _iu.spec_from_file_location("bsai_canvas_launch", _f)   ' + CANVAS_MARKER + '\n'
+            '                    _bc = _iu.module_from_spec(_s)                   ' + CANVAS_MARKER + '\n'
+            '                    _s.loader.exec_module(_bc)                       ' + CANVAS_MARKER + '\n'
+            '                    _sys.modules["bsai_canvas_launch"] = _bc         ' + CANVAS_MARKER + '\n'
+            '                    globals()["_BSAI_CANVAS_LAUNCH"] = _bc           ' + CANVAS_MARKER + '\n'
+            '                if _bc.handle(self, path):                           ' + CANVAS_MARKER + '\n'
+            '                    return                                           ' + CANVAS_MARKER + '\n'
+            '            except Exception:                                        ' + CANVAS_MARKER + '\n'
+            '                if path.startswith("/api/bsai/canvas"):              ' + CANVAS_MARKER + '\n'
+            '                    self._json(500, {"ok": False, "error": {"message": "canvas launcher hook failed: " + str(__import__("sys").exc_info()[1])}})   ' + CANVAS_MARKER)
+    old_hook = ('\n            try:                                   ' + CANVAS_MARKER + '\n'
+                '                import bsai_canvas_launch as _bc   ' + CANVAS_MARKER + '\n'
+                '                if _bc.handle(self, path):         ' + CANVAS_MARKER + '\n'
+                '                    return                         ' + CANVAS_MARKER + '\n'
+                '            except Exception:                      ' + CANVAS_MARKER + '\n'
+                '                pass                               ' + CANVAS_MARKER)
+    if CANVAS_MARKER in text:
+        if "_BSAI_CANVAS_LAUNCH" in text:
+            notes.append("钩子已打过 v2")
+            return True, "、".join(notes)
+        if old_hook in text:
+            text = text.replace(old_hook, hook)
+            sp.write_text(text, encoding="utf-8")
+            notes.append("钩子升级 v1→v2")
+            return True, "、".join(notes) + "（重启 serve 生效）"
+        notes.append("钩子已有但不是认识的版本")
+        return True, "、".join(notes)
+    a_get = ('path = self.path.split("?")[0].rstrip("/")\n'
+             '            if path.startswith("/v1/") and self._foreign_page(body=False):')
+    a_post = ('path = self.path.split("?")[0].rstrip("/")'
+              '   # issue #55: Claude Code posts /v1/messages?beta=true')
+    hit = 0
+    if a_get in text:
+        text = text.replace(a_get, 'path = self.path.split("?")[0].rstrip("/")' + hook + '\n'
+                                  '            if path.startswith("/v1/") and self._foreign_page(body=False):', 1)
+        hit += 1
+    if a_post in text:
+        text = text.replace(a_post, a_post + hook, 1)
+        hit += 1
+    if hit < 2:
+        return False, f"server.py 钩子锚点只认到 {hit}/2 处（上游又变了），需人工确认"
+    backup = sp.with_suffix(".py.bak_before_canvas_launcher")
+    if not backup.exists():
+        backup.write_bytes(sp.read_bytes())
+    sp.write_text(text, encoding="utf-8")
+    notes.append(f"server.py 钩子 {hit} 处")
+    return True, "、".join(notes) + "（重启 serve 生效）"
+
+
 def bind_main_engine(engine_dir: Path) -> list[str]:
     """把主档 run config 的 exe 指到新引擎（相对路径，整包搬盘仍有效）。
 
@@ -519,6 +642,10 @@ def patch_control(control: Path, in_use: bool = True) -> list[str]:
             notes.append("tools/qwen4_tokenizer.py")
     ok, msg = native_patch(control / "serve" / "server.py", in_use=in_use)
     notes.append(f"server.py 视觉上报: {msg}")
+    ok_csp, msg_csp = csp_patch(control)
+    notes.append(f"serve PAGE_CSP 画布放行: {msg_csp}")
+    ok_bc, msg_bc = canvas_launch_patch(control)
+    notes.append(f"serve 画布启动器: {msg_bc}")
     return notes
 
 
@@ -813,6 +940,16 @@ def cmd_verify(args) -> int:
         if c["dir"] in role_dirs:
             checks.append((f"{c['dir']} 视觉上报补丁", has_marker,
                            "已打" if has_marker else "未打（q4_lite/dsv41 会谎报无视觉）"))
+            csp_file = c["path"] / "serve" / "server_parts" / "engines.py"
+            csp_txt = csp_file.read_text(encoding="utf-8", errors="replace") if csp_file.is_file() else ""
+            has_csp = CSP_MARKER in csp_txt
+            checks.append((f"{c['dir']} 画布 frame-src 放行", has_csp,
+                           "已打" if has_csp else "未打（工作台 BSAI 画布会「已阻止此内容」）"))
+            bcl = c["path"] / "serve" / "bsai_canvas_launch.py"
+            has_bcl = (bcl.is_file() and CANVAS_MARKER in txt
+                       and LAUNCHER_DEFAULT in bcl.read_text(encoding="utf-8", errors="replace"))
+            checks.append((f"{c['dir']} 画布自动启动 ComfyUI", has_bcl,
+                           "已打（相对路径启动器）" if has_bcl else "未打（点开画布不会自动起 ComfyUI）"))
         elif not has_marker:
             # 历史副本（角色已不指向它）版式不同属正常，不算失败项，别把它混进 ❌
             checks.append((f"{c['dir']} 视觉上报补丁（历史副本）", True, "非在用 control，跳过"))

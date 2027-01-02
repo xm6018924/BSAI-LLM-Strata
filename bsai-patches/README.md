@@ -3,6 +3,15 @@
 这个目录存放本插件对 Strata 运行时 / 工作台前端 / 管理器所做的**全部改动**。
 Strata 升级或重装会把现网文件覆盖回官方版，覆盖后跑一次 `apply-patches.ps1` 即可恢复。
 
+> 命名口径：这张「超级 ComfyUI 画布」统一叫 **BSAI Super Canvas**（英文场景：仓库名、代码标识、PR 说明）；
+> 面向用户的中文场景统一写 **BSAI Super Canvas超级画布**（工作台左侧菜单、页面标题、ComfyUI 侧栏、
+> 启动器文件名 `BSAI Super Canvas超级画布.bat`）。不要再出现「BSAI 画布」这种旧叫法。
+>
+> 侧栏文案口径（2027-01-02）：工作台左侧菜单项与模型快捷按钮一律走**短名**——菜单项只写
+> `BSAI Super Canvas`；DeepSeek 三档写 `DeepSeek V4.1-1214dspark / -1214pro / -1214stream`
+> （量化 2.00 bpw、专家数、流式等长说明只留在 `hint` 悬停里）；`Muse Glimmer30B NSFW`、
+> `Ninfer 2.0 - Muse 30B · 512K`。画布页内标题仍用全名。
+
 ## 文件对照
 
 | 补丁文件 | 回写目标（相对插件根） |
@@ -16,9 +25,72 @@ Strata 升级或重装会把现网文件覆盖回官方版，覆盖后跑一次 
 | `serve-webfiles.py` | `Strata-0.1.78\serve\webfiles.py`（BSAI 共享皮肤 locales/vendor 回退） |
 | `tools-qwen4_tokenizer.py` | `Strata-0.1.78\tools\qwen4_tokenizer.py`（tokenizer 四件套生成器） |
 | `serve-web-app.js` | `Strata\serve\web\app.js` |
+| `serve-bsai_canvas_launch.py` | `Strata-<版本>\serve\bsai_canvas_launch.py`（「BSAI Super Canvas超级画布」按相对路径启动器拉起 ComfyUI） |
 | `serve-web-index.html` | `Strata\serve\web\index.html` |
 | `serve-web-bsai-logo.png` | `Strata\serve\web\bsai-logo.png` |
 | `Strata-setup.py` / `Strata-requirements.txt` / `Strata-tools-ddg_websearch_mcp.py` | `Strata\` 下同名文件 |
+
+## 2027-01-02（三）画布改走专用启动器 `BSAI Super Canvas超级画布.bat`：只嵌 iframe，不再弹独立窗口
+
+**问题**：画布拉起 8181 用的是通用启动器 `BSAI-Python3.13.12+pytorch2.11+Cu130-8181.bat`，它带 `--windows-standalone-build` 却没带 `--disable-auto-launch` —— ComfyUI 起来后会 `webbrowser.open(...)` 自己开一个 Edge/Chrome 窗口（`comfy\cli_args.py:303-305` 先把 `auto_launch` 置 True，`:317` 只有给了 `--disable-auto-launch` 才压回 False）。用户要的是**页面只在工作台 BSAI Super Canvas超级画布 iframe 里开**。
+
+**改动**：
+
+| 落点 | 内容 |
+| --- | --- |
+| 新增 `BSAI Super Canvas超级画布.bat`（kano 根，和 `BSAI_Strata服务.bat` 等放一起） | 与 8181 启动器同一套 env / 同一份 `ComfyUI\main.py` / 同一端口 8181，命令行多一个 `--disable-auto-launch`；末尾不 `pause`（隐藏窗口下会挂住），退出码写 `_logs\bsai_canvas_comfy_exit.log` |
+| `serve/bsai_canvas_launch.py` | `LAUNCHER` 改 `".\\BSAI Super Canvas超级画布.bat"`；新增同目录 `bsai_canvas_launch.json` 覆盖（`{"launcher": ".\\xxx.bat", "url": "http://127.0.0.1:18181/"}`），每次现读，**换口径不用重启 serve** |
+| `tools/upstream_sync.py` | `LAUNCHER_DEFAULT` 同步成新启动器，`verify` 那条检查跟着走 |
+
+**验证（2027-01-02）**：8181 全关后 `POST /api/bsai/canvas/launch` → `state=starting`，**120s 后 8181 起来**（ComfyUI 0.50.0，两个 Canvas 扩展都在），期间 **msedge 进程数 19 → 17、没有任何新窗口**（唯一窗口是用户自己的「BSAI Workbench」）。启动日志 `_logs\bsai_canvas_launch.log` 100KB+ 正常。
+
+**注意**：`--disable-auto-launch` 只对「画布拉起的这个实例」生效；用户自己双击 8181 通用启动器起的实例仍会自己开浏览器窗口，那是他手动启动的行为，不用改。
+
+## 2027-01-02（二）画布点开即自动拉起 ComfyUI（相对路径启动器 8181）
+
+**需求**：点开工作台左侧「BSAI Super Canvas超级画布」就直接能画，不用先去起 ComfyUI；默认启动器用相对路径 `.\BSAI-Python3.13.12+pytorch2.11+Cu130-8181.bat`，以后所有 BSAI 相关默认都按相对路径。
+
+**做法**（正本都在本目录，`apply-patches` / `upstream_sync apply` 会自动回写）：
+
+| 落点 | 内容 |
+| --- | --- |
+| `serve-bsai_canvas_launch.py` → `serve/bsai_canvas_launch.py` | 新模块。`LAUNCHER=".\\BSAI-…8181.bat"`、`CANVAS_URL="http://127.0.0.1:8181/"`；相对基准=`往上找得到这个 bat 的目录`（kano 根），与进程 cwd 无关。三个接口：`GET /api/bsai/canvas/config`、`GET …/status`、`POST …/launch`（端口不通才起，20s 冷却防连点） |
+| `serve/server.py` | `do_GET` / `_post` 各插一段 `# BSAI: canvas launcher` 钩子：按 `__file__` 绝对路径加载上面那个模块（不依赖 sys.path，上游第 71-72 行会把 ROOT 插到 path[0]），命中就回包，未命中 `return False` 继续走上游逻辑 |
+| `serve-web-app.js` | `CANVAS_DEFAULT_URL` 改 8181（老的 8188 存储值按「未设置」迁移）；新增 `canvasConfig/canvasProbe/canvasEnsureFrame`：先探端口 → 没开就 POST launch → 每 2s 轮询到「已连接」再设 `iframe.src`；「打开/刷新」「启动 ComfyUI」都走这条链路 |
+| `serve-web-index.html` | 地址框默认值 8181、新增「启动 ComfyUI」按钮、工具栏说明加「点开即按相对路径启动器拉起本机 ComfyUI（8181）」、`app.js?v=bsai7 → bsai8` |
+| `tools/upstream_sync.py` | 新增 `CANVAS_MARKER` / `CANVAS_SRC` / `canvas_launch_patch()`（含 v1→v2 钩子升级），`patch_control()` 里自动打回，`verify` 多一条「画布自动启动 ComfyUI」检查；`csp_patch()` 顺手清掉非法的 `http://[::1]:*` 源 |
+
+**两个坑（都已修，改这块必看）**：
+1. 钩子里不能写 `import bsai_canvas_launch`：`server.py` 第 71-72 行把 `ROOT` 插到 `sys.path[0]`，直连 import 会静默失败，表现是 `/api/bsai/canvas/*` 全 **404**（不是 500）。改用 `importlib.util.spec_from_file_location(...__file__ 同目录...)` 并缓存到 `globals()["_BSAI_CANVAS_LAUNCH"]`。
+2. 起进程不能传 list 给 `Popen`，也别用 `DETACHED_PROCESS`：前者会给路径再套一层引号，cmd 报「不是内部或外部命令」；后者 cmd.exe 没控制台立刻退出（连日志文件都不建）。正确写法：`Popen(f'cmd.exe /c call "{bat}"', creationflags=CREATE_NO_WINDOW|CREATE_NEW_PROCESS_GROUP, stdout=<_logs 里的日志文件句柄>, stderr=STDOUT)`。
+
+**生效条件**：模块与钩子都在 serve 进程内存里，**必须重启 serve**（`taskkill` 8089 → `POST 127.0.0.1:8081/api/switch {"model":"glimmer-nsfw"}`）。web 文件每次请求现读，`Ctrl+F5` 即可。
+
+**验证结果（2027-01-02，headless Chrome + CDP）**：点「BSAI Super Canvas超级画布」→ 状态依次「ComfyUI 没在跑，按相对路径启动器拉起 .\BSAI-Python3.13.12+pytorch2.11+Cu130-8181.bat」→「正在启动（Ns）」→ **111s 后「已连接 http://127.0.0.1:8181/」，iframe `src=http://127.0.0.1:8181/?bsai_canvas=1`**，ComfyUI 0.50.0 起来且 `BSAI-ComfyUI-Canvas` 两个扩展都在；启动日志落在 `C:\BSAI\BSAI-ComfyUI-kano\_logs\bsai_canvas_launch.log`。
+
+## 2027-01-02 工作台「BSAI Super Canvas超级画布」页 —— CSP 放行 iframe + 新窗口兜底
+
+**现象**：工作台左侧「BSAI Super Canvas超级画布」打开后，中间一片空白 + Chrome 提示「已阻止此内容，请与网站所有者联系以解决此问题。」
+
+**根因**：工作台页面头 `PAGE_CSP = "frame-src 'none'"`（`serve\server_parts\engines.py`，0.1.100 起从 `server.py` 拆出来）。
+它本来是为了挡聊天预览帧（srcdoc）导航到外部地址，但把画布用 iframe 嵌本机 ComfyUI（`http://127.0.0.1:8188/`）也一起挡了。
+现场复现的浏览器日志一字不差：`Framing 'http://127.0.0.1:8188/' violates the following Content Security Policy directive: "frame-src 'none'".`。
+注意这个拦截发生在本地、网络请求根本没发出，所以 ComfyUI 没启动时看到的也是同一句话——别误判成 ComfyUI 挂了。
+
+**改动**（3 处）：
+
+| 落点 | 内容 |
+| --- | --- |
+| `Strata-0.1.100\serve\server_parts\engines.py` | `PAGE_CSP = "frame-src 'self' http://127.0.0.1:* http://localhost:*"` + 标记 `# BSAI: canvas frame-src`；外网仍一律不许（预览帧防导航原意不变） |
+| `tools\upstream_sync.py` | 新增 `CSP_MARKER` 与 `csp_patch()`，`patch_control()` 里跟在 `native_patch()` 后面自动打回；`verify` 多一条「画布 frame-src 放行」检查 —— 上游升级不会静默退回 `'none'` |
+| `serve-web-index.html` / `serve-web-app.js` | 画布工具栏加「新窗口打开」（`#canvas-popout` → `window.open(<url>?bsai_canvas=1)`），新窗口不受父页 CSP 约束；`app.js?v=bsai6 → bsai7` 破缓存 |
+
+**生效条件**：`PAGE_CSP` 是启动时读的常量 → 必须重启 serve 进程（web 文件倒是每次请求现读，改完立即生效）。
+管理器对「当前档再点一次」是**明确跳过重启**的（Glimmer 30B 重载 5–8 分钟），所以重启走：
+`Stop-Process` 掉 8089 的 pid → `POST 127.0.0.1:8081/api/switch {"model":"glimmer-nsfw"}` → 轮询 `/health` 的 `loaded`。
+
+**自检**：`GET 8089/` 的响应头应为 `frame-src 'self' http://127.0.0.1:* http://localhost:*`；
+`apply-patches.ps1 -Check` rc=0。
 
 ## 2026-12-28 Seppia 0.8.6 新引擎接入（引擎 8094 / 工作台 8093）
 

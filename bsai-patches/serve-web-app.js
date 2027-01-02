@@ -1851,13 +1851,13 @@ const BS_MODELS = {
   "IQ3_XXS": "🎯 IQ3_XXS better",
   "IQ3_S": "💎 IQ3_S best",
   "flint": "🔧 Flint 40B coding",
-  "deepseek": "🧠 DeepSeek V4.1 · 1214 · 2.00 bpw",
+  "deepseek": "🧠 DeepSeek V4.1-1214",
   "qwen4": "🧠 Qwen4-35B-A3B GGUF",
   "qwen4s": "⚡ Qwen4-35B-A3B Strata",
   "basalt": "🪨 Basalt (.basalt)",
   "glimmer": "✨ Muse Glimmer 1.5 · 30B",
-  "glimmer-nsfw": "🔓 Muse Glimmer 30B · NSFW 最开放",
-  "ninfer": "⚡ NInfer 2.0 · Muse 30B · 512K · 视觉+视频",
+  "glimmer-nsfw": "🔓 Muse Glimmer30B NSFW",
+  "ninfer": "⚡ Ninfer 2.0 - Muse 30B · 512K",
   "hy4": "🔥 腾讯 Hy4.1-Flash · 220B-A12B",
   "nemochonk": "🐋 Mistral 5 Nano · NemoChonk 95B-A7B",
   "seppia": "🐚 Seppia · Qwen4-35B-A3B GGUF",
@@ -1892,7 +1892,7 @@ function labelOf(key, models) {
   // 再补一个「长输出」后缀：dspark 那档写着「短输出加速」，主档不写就会让人以为
   // 两档是同一个东西，切过去「看不出变化」。
   if (key === "deepseek" && (info.label || info.desc)) {
-    return `🧠 ${info.label || info.desc} · 长输出（无投机）${tail}`;
+    return `🧠 ${info.label || info.desc} · 长输出${tail}`;
   }
   return (BS_MODELS[key] || info.label || info.desc || key) + tail;
 }
@@ -2320,6 +2320,160 @@ if (document.readyState === "loading") {
   startModelStatePolling();
 }
 
+// ===== BSAI Super Canvas超级画布（超级 ComfyUI 画布）=====
+// 一个 Iframe 里跑 ComfyUI，带 ?bsai_canvas=1：该模式由插件 BSAI-ComfyUI-Canvas
+// 接管，拖入 .json 工作流自动折叠成单个子图节点，左下角有「折叠 / 展开 / 自动折叠」控件。
+//
+// 默认地址跟启动器走**相对/本机口径**：画布指向本机 8181，端口没开时由工作台后端按
+// 相对路径启动器（.\\BSAI-Python3.13.12+pytorch2.11+Cu130-8181.bat）现场拉起 ComfyUI。
+// 启动器与地址的正本在 serve/bsai_canvas_launch.py（前端只跟 /api/bsai/canvas/config 拿，不写死路径）。
+const CANVAS_DEFAULT_URL = "http://127.0.0.1:8181/";
+const CANVAS_LEGACY_URLS = ["http://127.0.0.1:8188/"];   // 老默认值，命中就当作没设置过
+
+function canvasUrlStored() {
+  try {
+    const v = (localStorage.getItem("strata.canvas.url") || "").trim();
+    if (v && CANVAS_LEGACY_URLS.indexOf(v) < 0) return v;
+  } catch (e) {}
+  return CANVAS_DEFAULT_URL;
+}
+
+function canvasFlaggedUrl(u) {
+  return u + (u.includes("?") ? "&" : "?") + "bsai_canvas=1";
+}
+
+function canvasStatus(text) {
+  const el = document.getElementById("canvas-status");
+  if (el) el.textContent = text || "";
+}
+
+let canvasCfgCache = null;
+
+async function canvasConfig() {
+  if (canvasCfgCache) return canvasCfgCache;
+  try {
+    const r = await fetch("/api/bsai/canvas/config", { cache: "no-store" });
+    if (r.ok) canvasCfgCache = await r.json();
+  } catch (e) {}
+  return canvasCfgCache || { url: CANVAS_DEFAULT_URL, launcher: "", launcher_exists: true };
+}
+
+// ComfyUI 不带 CORS 头，用 no-cors：opaque 响应也算「连得通」，连不上就是 reject。
+function canvasProbe(url, ms) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (ok) => { if (!done) { done = true; resolve(ok); } };
+    let ctl = null;
+    try { if ("AbortController" in window) ctl = new AbortController(); } catch (e) {}
+    const timer = setTimeout(() => { try { if (ctl) ctl.abort(); } catch (e) {} finish(false); }, ms || 2500);
+    fetch(url, { mode: "no-cors", cache: "no-store", signal: ctl ? ctl.signal : undefined })
+      .then(() => { clearTimeout(timer); finish(true); })
+      .catch(() => { clearTimeout(timer); finish(false); });
+  });
+}
+
+// 打开画布的统一入口：先探端口，没开就让后端起启动器，再轮询到起来为止。
+async function canvasEnsureFrame() {
+  const frame = document.getElementById("canvas-frame");
+  const input = document.getElementById("canvas-url");
+  if (!frame) return;
+  const cfg = await canvasConfig();
+  const u = (((input && input.value) || canvasUrlStored()).trim()) || (cfg.url || CANVAS_DEFAULT_URL);
+  canvasStatus("检测 " + u + " …");
+  if (await canvasProbe(u)) {
+    canvasStatus("已连接 " + u);
+    frame.src = canvasFlaggedUrl(u);
+    return;
+  }
+  canvasStatus("ComfyUI 没在跑，按相对路径启动器拉起 " + (cfg.launcher || "…"));
+  let r = null;
+  try {
+    const resp = await fetch("/api/bsai/canvas/launch", {
+      method: "POST", cache: "no-store",
+      headers: { "Content-Type": "application/json" }, body: "{}",
+    });
+    r = await resp.json().catch(() => null);
+  } catch (e) {}
+  if (r && r.state === "error") {
+    canvasStatus("启动失败：" + (r.reason || "未知") + (r.log ? "（日志 " + r.log + "）" : ""));
+    return;
+  }
+  const t0 = Date.now();
+  const limit = ((r && r.ready_timeout) || 420) * 1000;
+  const tick = async () => {
+    if (await canvasProbe(u, 2000)) {
+      canvasStatus("已连接 " + u);
+      frame.src = canvasFlaggedUrl(u);
+      return;
+    }
+    const secs = Math.round((Date.now() - t0) / 1000);
+    if (Date.now() - t0 > limit) {
+      canvasStatus("等了 " + secs + "s 还没起来，看日志：" + ((r && r.log) || ""));
+      return;
+    }
+    canvasStatus("ComfyUI 正在启动（" + secs + "s，首次含 venv 自愈会久一点）…");
+    setTimeout(tick, 2000);
+  };
+  setTimeout(tick, 2500);
+}
+
+function loadCanvasFrame() {
+  const frame = document.getElementById("canvas-frame");
+  const input = document.getElementById("canvas-url");
+  if (!frame) return;
+  const u = (((input && input.value) || canvasUrlStored()).trim()) || CANVAS_DEFAULT_URL;
+  canvasStatus("载入 " + u);
+  frame.src = canvasFlaggedUrl(u);
+}
+
+function mountCanvasPage() {
+  const frame = document.getElementById("canvas-frame");
+  const input = document.getElementById("canvas-url");
+  const btn = document.getElementById("canvas-reload");
+  if (!frame || !input || !btn) return;
+  // 画布页要刚好铺满窗口可视区：留 64px 的 calc 在有些外壳下会差一截（底下露白条），
+  // 所以按实际可视高度算，窗口尺寸变化时再算一次。
+  const fitCanvasView = () => {
+    const view = document.getElementById("view-canvas");
+    if (!view || view.style.display === "none") return;
+    const top = view.getBoundingClientRect().top;
+    view.style.height = Math.max(320, Math.round(window.innerHeight - top)) + "px";
+  };
+  // 刚切成 flex 时布局还没结算，直接量到的 top 会偏大（少算一截高度），所以等两帧再量。
+  requestAnimationFrame(() => requestAnimationFrame(fitCanvasView));
+  if (!mountCanvasPage.fitted) {
+    mountCanvasPage.fitted = true;
+    window.addEventListener("resize", fitCanvasView);
+  }
+  if (!mountCanvasPage.wired) {
+    mountCanvasPage.wired = true;
+    input.value = canvasUrlStored();
+    btn.addEventListener("click", () => {
+      const u = ((input.value || "").trim()) || CANVAS_DEFAULT_URL;
+      try { localStorage.setItem("strata.canvas.url", u); } catch (e) {}
+      canvasEnsureFrame();   // 打开/刷新 = 探端口 → 没起就拉启动器 → 起来再载入
+    });
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); btn.click(); }
+    });
+    frame.addEventListener("load", () => canvasStatus("已连接 " + (input.value || "")));
+    frame.addEventListener("error", () => canvasStatus("载入失败：确认 ComfyUI 已启动"));
+    const start = document.getElementById("canvas-start");
+    if (start) start.addEventListener("click", () => { canvasStatus("手动启动 ComfyUI …"); canvasEnsureFrame(); });
+    // 工作台页面的 CSP（PAGE_CSP）在旧版里是 frame-src 'none'，iframe 会被挡成「已阻止此内容」；
+    // 放行版要重启工作台才生效，这个按钮让用户当下也能进画布（新窗口不受父页 CSP 约束）。
+    const pop = document.getElementById("canvas-popout");
+    if (pop) {
+      pop.addEventListener("click", () => {
+        const u = ((input.value || "").trim()) || CANVAS_DEFAULT_URL;
+        try { localStorage.setItem("strata.canvas.url", u); } catch (e) {}
+        window.open(canvasFlaggedUrl(u), "_blank", "noopener");
+      });
+    }
+  }
+  if (!frame.getAttribute("src")) canvasEnsureFrame();
+}
+
 // ===== BSAI Sidebar Logic =====
 function initBsaiSidebar() {
   const menuItems = document.querySelectorAll(".bsai-menu-item");
@@ -2344,7 +2498,7 @@ function initBsaiSidebar() {
       // Hide all views first
       const allViews = [
         "view-chat", "view-work", "view-plugins", "view-assistant",
-        "view-automation", "view-templates", "view-outputs"
+        "view-automation", "view-templates", "view-outputs", "view-canvas"
       ];
       allViews.forEach(v => {
         const el = document.getElementById(v);
@@ -2359,16 +2513,22 @@ function initBsaiSidebar() {
         assistant: "view-assistant",
         automation: "view-automation",
         templates: "view-templates",
-        outputs: "view-outputs"
+        outputs: "view-outputs",
+        canvas: "view-canvas"
       };
       const targetView = document.getElementById(viewMap[page]);
       if (targetView) {
         targetView.style.display = "";
+        // BSAI Super Canvas超级画布：整页做成上下两段（工具条 + iframe 撑满剩余高度）
+        if (page === "canvas") targetView.style.display = "flex";
       }
+
+      // BSAI Super Canvas超级画布：首次进入时装载 ComfyUI（带 ?bsai_canvas=1）
+      if (page === "canvas") mountCanvasPage();
       
       // Hide top header on work page
       const header = document.querySelector(".st-header");
-      if (page === "work") {
+      if (page === "work" || page === "canvas") {
         header.style.display = "none";
       } else {
         header.style.display = "";

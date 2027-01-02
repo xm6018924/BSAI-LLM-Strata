@@ -992,23 +992,29 @@ def _scan_deepseek_builds():
 
 
 def _deepseek_display(label):
+    """档位短名（左侧栏/model 按钮上显示的那一列）。
+
+    侧栏按钮宽度有限，一律压成 `DeepSeek V4.1-<版本><档位>`，长句子搬到 hint（悬停可见）：
+        1214-...2.00bpw        -> DeepSeek V4.1-1214
+        1214-dspark-...        -> DeepSeek V4.1-1214dspark
+        1214-exp4-...          -> DeepSeek V4.1-1214pro
+        1214-exp4-stream-...   -> DeepSeek V4.1-1214stream
+    dspark / 专家档与同代普通档共用权重，只有推理参数不同：短名后仍必须一眼分开，
+    否则「同名两档」正是之前版本号混淆的老问题。
+    """
     low = label.lower()
     rel = "1214" if low.startswith("1214-") else "1017"
-    if "q8" in low:
-        quant = "Q8 8bit"
-    else:
-        quant = label.split("-")[-1].replace("bpw", " bpw")
-    # dspark / 专家档与同代普通档共用权重，只有推理参数不同：显示上必须能一眼分开，
-    # 否则「同名两档」正是之前版本号混淆的老问题。
     if "dspark" in low:
-        tail = " · dspark 短输出加速"
+        tag = "dspark"
     elif "exp4-stream" in low:
-        tail = " · 4 专家 + 流式加速"
+        tag = "stream"
     elif "exp4" in low:
-        tail = " · 4 专家加速"
+        tag = "pro"
+    elif "q8" in low:
+        tag = "Q8"
     else:
-        tail = ""
-    return f"DeepSeek V4.1 · {rel} · {quant}{tail}"
+        tag = ""
+    return f"DeepSeek V4.1-{rel}{tag}"
 
 
 def _deepseek_hint(label):
