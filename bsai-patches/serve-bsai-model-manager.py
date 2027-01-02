@@ -3685,6 +3685,10 @@ class ManagerHandler(http.server.BaseHTTPRequestHandler):
         if parsed.path.startswith("/web/"):
             self._serve_web_file(parsed.path[len("/web/"):])
             return
+        # 上游自动更新状态（只读）：工作台/排查用，不触发任何下载
+        if parsed.path in ("/upstream", "/upstream/status"):
+            self.send_json(_autoupdate_state())
+            return
         # Flint -> 等 8082；DeepSeek（含 deepseek:<variant>）-> 等 8083；其余（Strata）-> 等 8080
         _tier = str(target_model or "").split(":")[0]
         if _tier == "flint":
@@ -3961,6 +3965,122 @@ class ManagerHandler(http.server.BaseHTTPRequestHandler):
         pass
 
 
+# ---------------------------------------------------------------- 上游自动更新（Strata 有新版就自动跟上）
+# 口径：只做「下载 → 解包 → 打 BSAI 补丁 → 重绑 run config → 校验」，
+#   绝不启动、绝不重启、绝不杀任何进程；引擎按版本并存目录，新版本解到新目录，
+#   正在跑的引擎/渲染进程完全不受影响（新引擎与角色映射都在下一次启动才生效）。
+# 总开关与间隔都由本文件默认值 + 环境变量提供，不依赖任何外部启动脚本。
+_UPSTREAM_AUTOUPDATE_ENABLED = str(os.environ.get("BSAI_STRATA_AUTOUPDATE", "1") or "1").strip().lower() \
+    not in ("0", "false", "no", "off")
+try:
+    _UPSTREAM_AUTOUPDATE_HOURS = max(1.0, float(os.environ.get("BSAI_STRATA_AUTOUPDATE_HOURS") or 6))
+except (TypeError, ValueError):
+    _UPSTREAM_AUTOUPDATE_HOURS = 6.0
+try:
+    _UPSTREAM_AUTOUPDATE_DELAY = max(10.0, float(os.environ.get("BSAI_STRATA_AUTOUPDATE_DELAY") or 120))
+except (TypeError, ValueError):
+    _UPSTREAM_AUTOUPDATE_DELAY = 120.0
+
+
+def _plugin_root() -> Path:
+    """插件根（管理器从 Strata\\ 里跑时就是上一级）。"""
+    p = Path(__file__).resolve().parent
+    return p.parent if p.name.lower() == "strata" else p
+
+
+def _autoupdate_tool() -> Path:
+    return _plugin_root() / "tools" / "upstream_autoupdate.py"
+
+
+def _autoupdate_state() -> dict:
+    """给工作台/排查用的只读状态：上次跑的结果 + 当前 feed 口径。"""
+    out = {"enabled": _UPSTREAM_AUTOUPDATE_ENABLED,
+           "hours": _UPSTREAM_AUTOUPDATE_HOURS,
+           "tool": str(_autoupdate_tool()),
+           "tool_ok": _autoupdate_tool().is_file(),
+           "last": None,
+           "state": None}
+    try:
+        out["last"] = json.loads((_plugin_root() / "_logs" / "upstream_autoupdate_last.json")
+                                 .read_text(encoding="utf-8"))
+    except Exception:                      # noqa: BLE001 - 还没跑过
+        pass
+    try:
+        st = json.loads((_plugin_root() / "tools" / "upstream_state.json").read_text(encoding="utf-8"))
+        out["state"] = {"checked_at": st.get("checked_at"),
+                        "feed_app": (st.get("feed") or {}).get("app"),
+                        "verify_ok": (st.get("verify") or {}).get("ok"),
+                        "roles": st.get("roles")}
+    except Exception:                      # noqa: BLE001
+        pass
+    return out
+
+
+def _autoupdate_python() -> str:
+    """跑自动更新脚本用的解释器。
+
+    管理器若被打成 exe（PyInstaller，见 启动BSAI_Strata服务.spec），sys.executable 指向
+    管理器本体，拿它去跑脚本等于再起一个管理器 —— 必须换成整合包自带 python。
+    """
+    if not getattr(sys, "frozen", False):
+        return sys.executable
+    kano_root = _plugin_root().parent.parent.parent
+    for cand in (kano_root / "python" / "python.exe",
+                 kano_root / "python_embeded" / "python.exe"):
+        if cand.is_file():
+            return str(cand)
+    return ""
+
+
+def _upstream_autoupdate_once() -> None:
+    tool = _autoupdate_tool()
+    if not tool.is_file():
+        print("[BSAI Manager] 自动更新: 缺 tools\\upstream_autoupdate.py，跳过")
+        return
+    py = _autoupdate_python()
+    if not py:
+        print("[BSAI Manager] 自动更新: 打包态下找不到整合包 python，本轮跳过（避免重复拉管理器）")
+        return
+    flags = 0x08000000 if os.name == "nt" else 0     # CREATE_NO_WINDOW：别再弹一个黑窗
+    try:
+        proc = subprocess.run([py, str(tool), "run", "--quiet"],
+                              cwd=str(_plugin_root()), capture_output=True, text=True,
+                              timeout=6 * 3600, creationflags=flags)
+    except Exception as e:                 # noqa: BLE001 - 自动任务不许把管理器带崩
+        print(f"[BSAI Manager] 自动更新失败: {type(e).__name__}: {e}")
+        return
+    tail = [ln for ln in (proc.stdout or "").splitlines() if ln.strip()][-6:]
+    for ln in tail:
+        print("[BSAI Manager] " + ln)
+    if proc.returncode != 0:
+        print(f"[BSAI Manager] 自动更新退出码 {proc.returncode}")
+        for ln in (proc.stderr or "").splitlines()[-4:]:
+            print("[BSAI Manager]   " + ln)
+
+
+def _start_upstream_autoupdate() -> None:
+    """后台线程：启动后延迟一轮，之后按间隔检查 feed，有新版就装上（不停任何服务）。"""
+    if not _UPSTREAM_AUTOUPDATE_ENABLED:
+        print("[BSAI Manager] 自动更新: BSAI_STRATA_AUTOUPDATE=0，已关闭")
+        return
+    if not _autoupdate_tool().is_file():
+        print("[BSAI Manager] 自动更新: 缺 tools\\upstream_autoupdate.py，跳过")
+        return
+
+    def _loop():
+        time.sleep(_UPSTREAM_AUTOUPDATE_DELAY)
+        while True:
+            try:
+                _upstream_autoupdate_once()
+            except Exception as e:         # noqa: BLE001
+                print(f"[BSAI Manager] 自动更新异常: {type(e).__name__}: {e}")
+            time.sleep(_UPSTREAM_AUTOUPDATE_HOURS * 3600)
+
+    print(f"[BSAI Manager] 自动更新: 已开（每 {_UPSTREAM_AUTOUPDATE_HOURS:g} 小时查一次，"
+          f"{_UPSTREAM_AUTOUPDATE_DELAY:g}s 后首查；只装不停服务）")
+    threading.Thread(target=_loop, daemon=True, name="upstream-autoupdate").start()
+
+
 def main():
     global current_model
 
@@ -3993,6 +4113,9 @@ def main():
     httpd.allow_reuse_address = True
     manager_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     manager_thread.start()
+
+    # 上游自动更新（Strata 出新版就装上；只装不停服务，下一轮启动吃到新引擎/新工作台）
+    _start_upstream_autoupdate()
     
     # Open waiting page immediately（带目标模型参数：Flint 会跳 8082，Strata 跳 8080）
     # BSAI：画布启动器只想要 8089 的画布页，不要多弹一个 8081 的 /wait 标签页。

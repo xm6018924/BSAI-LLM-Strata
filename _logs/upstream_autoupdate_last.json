@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "at": "2027-01-02 18:22:39",
+  "ok": true,
+  "dry_run": false,
+  "stage_only": false,
+  "feed_app": "0.2.49",
+  "behind": [],
+  "actions": [],
+  "verify_ok": null,
+  "seconds": 4.5,
+  "error": ""
+}

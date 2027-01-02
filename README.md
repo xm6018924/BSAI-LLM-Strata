@@ -8,6 +8,39 @@
 
 ## Latest release / 最新版本
 
+### Strata 0.2.49 全家桶升级 + **上游自动更新模块**（2027-01-02）/ full-suite 0.2.49 and a self-driving upstream updater
+
+**中文**：上游 `v0.2.49`（published 2027-01-01T19:27:33Z，app 0.2.49）把 control 与各形状引擎刷到 `0.1.101`，**主引擎仍是 0.1.97**（feed 无新主引擎包）。本插件按 feed 全量落地，并把这套动作做成了**常驻自动更新模块**——以后 Strata 出新版，管理器自己跟上，不需要再手工跑一遍。
+
+| 组件 | 旧 | 新 | 装完体积 | 关键点 |
+|---|---|---|---|---|
+| control（工作台 / 主控） | 0.1.99 | **0.1.101** `Strata-0.1.101` | 64.6 MB 包 | 四补丁 + 视觉上报 3 处 + 画布启动器 v2 钩子 |
+| 主引擎 `strata.exe` | 0.1.97 | **0.1.97（feed 最新，未动）** | 1,059 MB | 版本目录原地保留 |
+| q4_lite（Qwen4-35B-A3B，8086） | 0.1.100 | **0.1.101** | 1,126.7 MB | 8086 run config 已自动重绑 |
+| glimmer（Muse-Glimmer 1.5） | 0.1.97 | **0.1.101** | 762.8 MB | archs 扩到 `[75,80,86,89,90,120,121]` |
+| hy4（Hy4.1-Flash） | 0.1.97 | **0.1.100** | 1,156.3 MB | 本版该档停在 0.1.100 |
+| nemochonk（Mistral 5 Nano） | 0.1.97 | **0.1.101** | 764 MB | — |
+| dsv41（DeepSeek-V4.1） | 0.1.97 | **0.1.99** | 691.2 MB | `Strata\engine-dsv41\` |
+
+**自动更新模块**：`tools/upstream_autoupdate.py`，由管理器的后台线程每 **6 小时**（启动 120 s 后首查）调一次 `run`：
+
+- 只做「取 feed → 算落后 → 下载/解包/打补丁/重绑 → verify」，**不启动、不重启、不杀任何进程**；引擎按版本并存目录，新版本解到新目录，正在跑的渲染与推理完全不受影响，新引擎与新工作台在**下次启动**生效。
+- **幂等**：已对齐就零动作（不重打补丁、不重写 state）；单实例锁 `tools\.cache\autoupdate.lock`（3 h 过期）；本机没装的形状档不铺。
+- 手动入口：`python tools\upstream_autoupdate.py run|plan|status [--dry-run|--stage-only]`；只读接口 `GET http://127.0.0.1:8081/upstream`。
+- 开关全在插件自身：`BSAI_STRATA_AUTOUPDATE=0`、`BSAI_STRATA_AUTOUPDATE_HOURS=6`、`BSAI_STRATA_AUTOUPDATE_TARGETS`、`BSAI_STRATA_AUTOUPDATE_SHAPES`（默认 `q4_lite glimmer hy4 nemochonk`）。
+
+顺手修掉三处会让「自动跟上」落空的坑：① `bind_main_engine()` 现在连 `vision.exe` 一起对齐，四份主档统一到 0.1.97，并修掉 `strata-iq3_xxs.json` 仍指已不存在的 `engine\strata.exe`；② 新增 `bind_shape_runs()`，把 8086 这类直接指向 `engines\shapes\...` 的 run config 跟到该形状最新版（exe / lib_dirs / vision，args 不动）；③ `verify` 的「画布自动启动 ComfyUI」原先拿运行时字符串值去比补丁**源码文本**（`".\\BSAI ..."` 转义写法）永远 False，十个 control 全红，已改为按源码写法匹配。
+
+**验收**：`python tools\upstream_sync.py verify` **39/39 全绿**（组件对齐 feed、sm_120 覆盖、驱动 621.24 ≥ 580.65、三角色 control、四份主档 exe 可解析、三份根补丁一致）；五个包 sha256 与 feed 逐一核对；`py_compile` 对 `upstream_sync.py` / `upstream_autoupdate.py` / `serve-bsai-model-manager.py` 全 exit 0。**全程未启动也未重启任何服务**（8080/8081/8083/8086–8091/8093/8094 前后都无监听，无 strata/seppia/basalt 进程），运行期由你验收。详见 `docs\引擎-上游自动更新模块-20270102.md`。
+
+**English**: upstream `v0.2.49` bumps control and every shape engine to `0.1.101` while the **main engine stays at 0.1.97** (no new main package in the feed). This plugin lands all of it from the feed **and** turns the drill into a resident **auto-updater**: when Strata ships again, the manager follows on its own.
+
+The updater is `tools/upstream_autoupdate.py`, driven by a manager thread every **6 hours** (first run 120 s after start): fetch feed → diff against local → download / unpack / re-patch / rebind → `verify`. It **starts nothing, restarts nothing, kills nothing** — engines live in per-version directories, so a running render or LLM keeps its loaded binaries while the new ones land beside them and take effect on the next start. It is **idempotent** (nothing to do ⇒ zero writes), holds a single-instance lock (`tools\.cache\autoupdate.lock`, 3 h stale-out), and never installs a shape tier this machine doesn't already have. Manual entry points: `python tools\upstream_autoupdate.py run|plan|status [--dry-run|--stage-only]`, read-only `GET http://127.0.0.1:8081/upstream`. Switches live in the plugin itself: `BSAI_STRATA_AUTOUPDATE=0`, `BSAI_STRATA_AUTOUPDATE_HOURS`, `BSAI_STRATA_AUTOUPDATE_TARGETS`, `BSAI_STRATA_AUTOUPDATE_SHAPES`.
+
+Three holes that would have silently broken "always up to date" were closed: `bind_main_engine()` now also realigns `vision.exe` (all four main run configs on 0.1.97, fixing `strata-iq3_xxs.json` still pointing at the long-gone `engine\strata.exe`); a new `bind_shape_runs()` follows shape-owned run configs such as 8086's to that shape's newest version (exe / lib_dirs / vision, `args` untouched); and the `verify` check for the canvas auto-launcher compared a runtime string against the patch **source text** (`".\\BSAI ..."` escaped form) so it failed on all ten controls — now matched against the source form.
+
+**Verified**: `python tools\upstream_sync.py verify` is **39/39 green** (feed alignment, `sm_120` coverage, driver 621.24 ≥ 580.65, role controls, all four main exes resolvable, three root patches consistent); the five package sha256s match the feed; `py_compile` passes for `upstream_sync.py`, `upstream_autoupdate.py` and `serve-bsai-model-manager.py`. **No service was started or restarted** (8080/8081/8083/8086–8091/8093/8094 were unbound before and after; no strata/seppia/basalt process), runtime acceptance is yours. Details: `docs\引擎-上游自动更新模块-20270102.md`.
+
 ### Strata 0.2.45 全线升级：control / 主引擎 / 六个形状引擎全到 0.1.97（2026-12-29）/ every Strata component lands on 0.1.97
 
 **中文**：上游 `v0.2.45`（app `0.2.45`，control / engine / 各形状引擎 `0.1.97`）是一次"全家桶"发版：Hy4.1-Flash 四厂商（NVIDIA / AMD / Intel / Apple）全引擎重写并默认开 Q8 `DFly2.1` 无损草稿、全新桌面端 + Harness `0.4.0`、内置四阶段 Benchmark 与离线 Share Cards、下载镜像故障转移、WinGet 包、CPU Vision 70% 上限（桌面不再卡死）。本插件按 feed 全量落地，**桌面端 / Benchmark 属于上游自带 app，本仓库不装**，工作台仍由 control 的 `serve/web` 提供。
